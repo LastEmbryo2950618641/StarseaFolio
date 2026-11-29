@@ -1606,6 +1606,32 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(inputs[1]).not.toHaveProperty("reasoningEffort")
   })
 
+  it("lets explicit reasoningEffort=none override forceThinking", async () => {
+    const request = createRequest()
+    const fake = await new FakeAiModelAdapter(randomUUID).execute(request)
+    let completionInput: Parameters<DeepSeekCompletionClient["complete"]>[0] | undefined
+    const client: DeepSeekCompletionClient = {
+      complete: (input) => {
+        completionInput = input
+        return Promise.resolve({
+          content: JSON.stringify(toModelResult(fake.result)),
+          usage: { prompt_tokens: 10, completion_tokens: 5 },
+        })
+      },
+    }
+    const adapter = new DeepSeekAiModelAdapter(
+      { ...defaultDeepSeekRuntimeConfig, thinkingModeEnabled: true, reasoningEffort: "none" },
+      { getSecret: () => Promise.resolve("test-key") },
+      new NodePromptResourceAdapter(promptRoot),
+      client,
+    )
+
+    await adapter.execute(request, { forceThinking: true })
+
+    expect(completionInput).toMatchObject({ thinking: { type: "disabled" } })
+    expect(completionInput).not.toHaveProperty("reasoningEffort")
+  })
+
   it("omits empty provider reasoning from phase usage", async () => {
     const request = createRequest()
     const fake = await new FakeAiModelAdapter(randomUUID).execute(request)

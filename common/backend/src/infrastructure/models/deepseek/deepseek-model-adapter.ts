@@ -335,7 +335,10 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
           : Math.max(1, request.remainingBudget.modelRequestDeadlineAtMs - Date.now()),
         Math.max(1, request.remainingBudget.deadlineAtMs - Date.now()),
       )
-      const thinkingEnabled = options?.forceThinking === true || this.config.thinkingModeEnabled
+      // 「效果=无」(reasoningEffort=none) 是用户显式关闭思考的最强信号：
+      // 即使调用方传 forceThinking，也不能把它重新打开。
+      const thinkingEnabled = this.config.reasoningEffort !== "none"
+        && (options?.forceThinking === true || this.config.thinkingModeEnabled)
       const completionInput: DeepSeekCompletionInput = {
         model: this.config.model,
         messages,
