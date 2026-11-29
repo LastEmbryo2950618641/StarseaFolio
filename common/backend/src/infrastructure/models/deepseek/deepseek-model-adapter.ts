@@ -33,6 +33,7 @@ import type {
 import { ModelContextAppender, type UserMessageBrackets } from "../../../application/index.js"
 import {
   DISCUSS_PROVIDER_TOOLS,
+  isDiscussProviderToolName,
   parseDiscussNativeToolCall,
 } from "../../../application/chapters/discuss-provider-tools.js"
 import { renderRuntimePrompt } from "../../../core/runtime-prompt.js"
@@ -692,11 +693,9 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     return {
       complete: async (input) => {
         if (this.config.apiProtocol === "openai_responses") {
-          const readTools = input.tools?.flatMap((tool) => {
-            const definition = asRecord(asRecord(tool).function)
-            if (definition.name !== "request_read") return []
-            return [{ type: "function" as const, ...definition, strict: false }]
-          }) ?? []
+          // Same discuss tool surface as Chat Completions — do not filter to request_read only.
+          const responseTools = toOpenAiResponsesTools(input.tools)
+          const offeredNames = new Set(responseTools.map((tool) => tool.name))
           const body = {
             model: input.model,
             input: input.messages.map((message) => ({ role: message.role, content: message.content })),
@@ -707,7 +706,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
               : input.thinking?.type === "disabled"
                 ? { reasoning: { effort: "none" as const } }
                 : {}),
-            ...(readTools.length === 0 ? {} : { tools: readTools, tool_choice: "auto" as const }),
+            ...(responseTools.length === 0 ? {} : { tools: responseTools, tool_choice: "auto" as const }),
           } as OpenAI.Responses.ResponseCreateParamsNonStreaming
           const requestOptions = input.signal === undefined ? undefined : { signal: input.signal }
           if (input.onPartial !== undefined) {
@@ -726,7 +725,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
               } else if (event.type === "response.completed") {
                 // The terminal response includes the fully assembled function arguments for every output item.
                 runtimeLog("debug", "deepseek-model", "responses.stream_events", { eventCounts: Object.fromEntries(eventCounts) })
-                return readResponsesCompletion(event.response, readTools.length > 0)
+                return readResponsesCompletion(event.response, offeredNames)
               } else if (event.type === "error" || event.type === "response.failed" || event.type === "response.incomplete") {
                 throw new Error(`OpenAI Responses stream ended with ${event.type}`)
               }
@@ -734,7 +733,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
             throw new Error("OpenAI Responses stream closed without a completed response")
           }
           const response = await client.responses.create(body, requestOptions)
-          return readResponsesCompletion(response, readTools.length > 0)
+          return readResponsesCompletion(response, offeredNames)
         }
         // Node OpenAI SDK has no Python-style extra_body; DeepSeek expects `thinking` at the top level.
         const requestBody = {
@@ -868,7 +867,32 @@ function parseNativeReadArguments(raw: string): readonly unknown[] {
   return args.reads
 }
 
-function readResponsesCompletion(value: unknown, readToolOffered: boolean): DeepSeekCompletionResponse {
+function toOpenAiResponsesTools(tools: DeepSeekCompletionInput["tools"]): Array<{
+  type: "function"
+  name: string
+  description?: string
+  parameters?: unknown
+  strict: false
+}> {
+  if (tools === undefined) return []
+  return tools.flatMap((tool) => {
+    const definition = asRecord(asRecord(tool).function)
+    const name = readString(definition.name)
+    if (name === undefined) return []
+    return [{
+      type: "function" as const,
+      name,
+      ...(typeof definition.description === "string" ? { description: definition.description } : {}),
+      ...(definition.parameters === undefined ? {} : { parameters: definition.parameters }),
+      strict: false as const,
+    }]
+  })
+}
+
+function readResponsesCompletion(
+  value: unknown,
+  offeredToolNames: ReadonlySet<string>,
+): DeepSeekCompletionResponse {
   const response = asRecord(value)
   const output = Array.isArray(response.output) ? response.output.map(asRecord) : []
   const status = readString(response.status)
@@ -877,16 +901,25 @@ function readResponsesCompletion(value: unknown, readToolOffered: boolean): Deep
   const responseId = readString(response.id)
   const reasoningContent = nonEmptyReasoning(readResponsesReasoning(output))
   const usage = normalizeResponsesUsage(response.usage)
-  const toolCalls = readToolOffered ? output.flatMap((item) => {
-    if (item.type !== "function_call") return []
-    if (item.name !== "request_read") throw new Error("OpenAI Responses returned an unoffered function tool")
-    if (status !== "completed" || (item.status !== undefined && item.status !== "completed")) {
-      throw new Error("OpenAI Responses returned an incomplete request_read call")
-    }
-    const args = readString(item.arguments)
-    if (args === undefined) throw new Error("OpenAI Responses request_read call has no arguments")
-    return [{ name: item.name, arguments: args }]
-  }) : []
+  const toolCalls = offeredToolNames.size > 0 || output.some((item) => item.type === "function_call")
+    ? output.flatMap((item) => {
+      if (item.type !== "function_call") return []
+      const name = readString(item.name)
+      if (name === undefined) throw new SyntaxError("OpenAI Responses function_call missing name")
+      // Accept any discuss-provider tool even if a stale client filtered the offer list.
+      if (!offeredToolNames.has(name) && !isDiscussProviderToolName(name)) {
+        throw new SyntaxError(
+          `模型返回了未提供的工具「${name}」。请只调用宿主本轮挂载的讨论工具（含 write_* / edit_draft / request_read）。`,
+        )
+      }
+      if (status !== "completed" || (item.status !== undefined && item.status !== "completed")) {
+        throw new SyntaxError(`OpenAI Responses returned an incomplete ${name} call`)
+      }
+      const args = readString(item.arguments)
+      if (args === undefined) throw new SyntaxError(`OpenAI Responses ${name} call has no arguments`)
+      return [{ name, arguments: args }]
+    })
+    : []
   const outputText = readString(response.output_text) ?? output.flatMap((item) => (
     item.type === "message" && item.role === "assistant" && Array.isArray(item.content)
       ? item.content.map(asRecord).flatMap((part) => part.type === "output_text" && typeof part.text === "string" ? [part.text] : [])
@@ -1282,7 +1315,7 @@ export function isGraphReferenceValidationError(error: unknown): boolean {
   return message.includes("Graph references must be owner IDs read in this turn")
 }
 
-/** Native discuss tool-call JSON truncated or double-encoded badly. */
+/** Native discuss tool-call JSON truncated, incomplete, or otherwise recoverable in text mode. */
 export function isDiscussToolJsonSyntaxError(error: unknown): boolean {
   if (!(error instanceof SyntaxError) && !(error instanceof Error)) return false
   const message = error.message
@@ -1292,6 +1325,10 @@ export function isDiscussToolJsonSyntaxError(error: unknown): boolean {
     || message.includes("工具调用 arguments JSON 无法解析")
     || message.includes("嵌套 arguments JSON 无法解析")
     || message.includes("工具调用 arguments 必须是 JSON 对象")
+    || message.includes("未提供的工具")
+    || message.includes("function_call missing name")
+    || message.includes("returned an incomplete")
+    || message.includes("call has no arguments")
 }
 
 function parseFirstJsonObject(raw: string): unknown {

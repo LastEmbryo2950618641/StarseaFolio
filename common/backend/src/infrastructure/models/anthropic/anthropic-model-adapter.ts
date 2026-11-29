@@ -11,7 +11,10 @@ import type {
   PromptResourcePort,
 } from "../../../application/index.js"
 import type { PhaseRequestEnvelope } from "@starseafolio/contracts"
-import { DISCUSS_PROVIDER_TOOLS } from "../../../application/chapters/discuss-provider-tools.js"
+import {
+  DISCUSS_PROVIDER_TOOLS,
+  isDiscussProviderToolName,
+} from "../../../application/chapters/discuss-provider-tools.js"
 import { renderRuntimePrompt } from "../../../core/runtime-prompt.js"
 
 import {
@@ -109,17 +112,13 @@ async function completeAnthropicMessages(
   const budgetTokens = thinkingBudgetTokens(input.reasoningEffort)
   const maxTokens = Math.max(input.maxTokens ?? DEFAULT_MAX_TOKENS, thinkingEnabled ? budgetTokens + 1_024 : 1)
 
-  const readTool = input.tools?.some((tool) => asRecord(asRecord(tool).function).name === "request_read") !== true
-    ? undefined : DISCUSS_PROVIDER_TOOLS.find((tool) => tool.function.name === "request_read")
+  const anthropicTools = toAnthropicTools(input.tools)
+  const offeredToolNames = new Set(anthropicTools.map((tool) => tool.name))
   const body: Record<string, unknown> = {
     model: input.model,
     max_tokens: maxTokens,
     messages,
-    ...(readTool === undefined ? {} : { tools: [{
-      name: readTool.function.name,
-      description: readTool.function.description,
-      input_schema: readTool.function.parameters,
-    }] }),
+    ...(anthropicTools.length === 0 ? {} : { tools: anthropicTools }),
     ...(system.length === 0 ? {} : { system }),
     ...(thinkingEnabled
       ? { thinking: { type: "enabled", budget_tokens: budgetTokens } }
@@ -160,11 +159,44 @@ async function completeAnthropicMessages(
   }
 
   if (input.onPartial !== undefined) {
-    return readAnthropicStream(response, input.onPartial, readTool !== undefined)
+    return readAnthropicStream(response, input.onPartial, offeredToolNames)
   }
 
   const payload = asRecord(await response.json())
-  return parseAnthropicMessagePayload(payload, readTool !== undefined)
+  return parseAnthropicMessagePayload(payload, offeredToolNames)
+}
+
+function toAnthropicTools(tools: DeepSeekCompletionInput["tools"]): Array<{
+  name: string
+  description: string
+  input_schema: unknown
+}> {
+  if (tools === undefined) return []
+  const byName = new Map(DISCUSS_PROVIDER_TOOLS.map((tool) => [tool.function.name, tool]))
+  return tools.flatMap((tool) => {
+    const definition = asRecord(asRecord(tool).function)
+    const name = typeof definition.name === "string" ? definition.name : undefined
+    if (name === undefined) return []
+    const catalog = byName.get(name as typeof DISCUSS_PROVIDER_TOOLS[number]["function"]["name"])
+    const description = typeof definition.description === "string"
+      ? definition.description
+      : catalog?.function.description ?? name
+    const parameters = definition.parameters ?? catalog?.function.parameters ?? { type: "object", properties: {} }
+    return [{ name, description, input_schema: parameters }]
+  })
+}
+
+function assertAnthropicToolAllowed(name: unknown, offeredToolNames: ReadonlySet<string>): string {
+  if (typeof name !== "string" || name.trim().length === 0) {
+    throw new DeepSeekModelError("response", "Anthropic returned a tool call without a name")
+  }
+  if (!offeredToolNames.has(name) && !isDiscussProviderToolName(name)) {
+    throw new DeepSeekModelError(
+      "response",
+      `Anthropic returned an unoffered native tool call: ${name}`,
+    )
+  }
+  return name
 }
 
 function toAnthropicMessages(
@@ -227,7 +259,7 @@ function thinkingBudgetTokens(
 async function readAnthropicStream(
   response: Response,
   onPartial: NonNullable<DeepSeekCompletionInput["onPartial"]>,
-  readToolOffered: boolean,
+  offeredToolNames: ReadonlySet<string>,
 ): Promise<DeepSeekCompletionResponse> {
   if (response.body === null) {
     throw new DeepSeekModelError("response", "Anthropic stream response body is empty")
@@ -271,11 +303,9 @@ async function readAnthropicStream(
     if (type === "content_block_start") {
       const block = asRecord(payload.content_block)
       if (block.type === "tool_use") {
-        if (!readToolOffered || block.name !== "request_read") {
-          throw new DeepSeekModelError("response", "Anthropic returned an unoffered native tool call")
-        }
+        const name = assertAnthropicToolAllowed(block.name, offeredToolNames)
         if (typeof payload.index !== "number") throw new DeepSeekModelError("response", "Anthropic tool call index was missing")
-        toolCalls.set(payload.index, { name: block.name, initialInput: block.input, arguments: "" })
+        toolCalls.set(payload.index, { name, initialInput: block.input, arguments: "" })
       }
       return
     }
@@ -346,7 +376,10 @@ async function readAnthropicStream(
   }
 }
 
-function parseAnthropicMessagePayload(payload: Record<string, unknown>, readToolOffered: boolean): DeepSeekCompletionResponse {
+function parseAnthropicMessagePayload(
+  payload: Record<string, unknown>,
+  offeredToolNames: ReadonlySet<string>,
+): DeepSeekCompletionResponse {
   const contentBlocks = Array.isArray(payload.content) ? payload.content : []
   let content = ""
   let reasoningContent = ""
@@ -357,11 +390,7 @@ function parseAnthropicMessagePayload(payload: Record<string, unknown>, readTool
     if (type === "text" && typeof record.text === "string") content += record.text
     if (type === "thinking" && typeof record.thinking === "string") reasoningContent += record.thinking
     if (type === "tool_use") {
-      if (!readToolOffered || record.name !== "request_read") {
-        throw new DeepSeekModelError("response", "Anthropic returned an unoffered native tool call")
-      }
-      const name = readString(record.name)
-      if (name === undefined) throw new DeepSeekModelError("response", "Anthropic returned a tool call without a name")
+      const name = assertAnthropicToolAllowed(record.name, offeredToolNames)
       toolCalls.push({ name, arguments: JSON.stringify(record.input ?? {}) })
     }
   }

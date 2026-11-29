@@ -22,6 +22,12 @@ export const DISCUSS_PROVIDER_TOOL_NAMES = [
 
 export type DiscussProviderToolName = (typeof DISCUSS_PROVIDER_TOOL_NAMES)[number]
 
+const DISCUSS_PROVIDER_TOOL_NAME_SET = new Set<string>(DISCUSS_PROVIDER_TOOL_NAMES)
+
+export function isDiscussProviderToolName(name: string): name is DiscussProviderToolName {
+  return DISCUSS_PROVIDER_TOOL_NAME_SET.has(name)
+}
+
 const TOOL_SUMMARIES: Readonly<Record<DiscussProviderToolName, string>> = {
   request_read: "读取讨论所需资料；一次可提交多个读取请求",
   character_update: "人物字段读取或更新",

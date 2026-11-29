@@ -1999,7 +1999,11 @@ describe("DeepSeekAiModelAdapter", () => {
     const options = { outputMode: "text" as const, onSchemaRepair, ...(stream ? { onPartial: chunksReceived } : {}) }
     try {
       const execution = await adapter.execute(request, options)
-      expect(received.tools).toEqual([expect.objectContaining({ type: "function", name: "request_read", strict: false })])
+      expect(received.tools).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: "function", name: "request_read", strict: false }),
+        expect.objectContaining({ type: "function", name: "write_draft", strict: false }),
+        expect.objectContaining({ type: "function", name: "edit_draft", strict: false }),
+      ]))
       expect(received.tool_choice).toBe("auto")
       expect(received.stream === true).toBe(stream)
       expect(received).not.toHaveProperty("text")
@@ -2017,6 +2021,59 @@ describe("DeepSeekAiModelAdapter", () => {
         await expect(adapter.execute(request, options)).rejects.toThrow("without a completed response")
       }
       expect(onSchemaRepair).not.toHaveBeenCalled()
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => { if (error === undefined) resolve(); else reject(error) })
+      })
+    }
+  })
+
+  it("accepts write_draft on OpenAI Responses the same as Chat Completions", async () => {
+    let received: Record<string, unknown> = {}
+    const server = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on("data", (chunk: Buffer) => { chunks.push(chunk) })
+      request.on("end", () => {
+        received = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>
+        response.writeHead(200, { "content-type": "application/json" })
+        response.end(JSON.stringify({
+          id: "resp_write",
+          object: "response",
+          status: "completed",
+          usage: { input_tokens: 8, output_tokens: 4, total_tokens: 12 },
+          output: [{
+            type: "function_call",
+            name: "write_draft",
+            arguments: JSON.stringify({ action: "invoke", body: "分块前的短正文。", heading: "开端" }),
+            status: "completed",
+          }, {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "正在写入草稿。" }],
+          }],
+        }))
+      })
+    })
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve) })
+    const { port } = server.address() as AddressInfo
+    const adapter = new DeepSeekAiModelAdapter(
+      { ...defaultDeepSeekRuntimeConfig, apiProtocol: "openai_responses", baseUrl: `http://127.0.0.1:${String(port)}`, maxAttempts: 1 },
+      { getSecret: () => Promise.resolve("test-key") },
+      new NodePromptResourceAdapter(promptRoot),
+    )
+    try {
+      const execution = await adapter.execute(createRequest({ phase: "synopsis_discuss" }), { outputMode: "text" })
+      expect(received.tools).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: "write_draft" }),
+      ]))
+      expect(execution.result.artifact).toMatchObject({
+        toolRequest: {
+          name: "write_draft",
+          action: "invoke",
+          arguments: JSON.stringify({ body: "分块前的短正文。", heading: "开端" }),
+        },
+      })
     } finally {
       server.closeAllConnections()
       await new Promise<void>((resolve, reject) => {
