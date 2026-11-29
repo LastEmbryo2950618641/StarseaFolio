@@ -3926,7 +3926,7 @@ export class SynopsisConversationService {
                       ...retainedWithoutOutline,
                       bodyEdits: {
                         target: "outline" as const,
-                        ops,
+                        ops: ops.map((op) => ({ oldText: op.oldText, newText: op.newText })),
                         ...(request.baseDigest === undefined ? {} : { baseDigest: request.baseDigest }),
                       },
                       planningWriteIntent: {
@@ -5002,8 +5002,9 @@ export class SynopsisConversationService {
             latestToolDraft = toolResult.result as SynopsisWorkflowToolResult
             focusedDraftMarkdown = assembleChapterDocument(latestToolDraft.heading, latestToolDraft.body)
             if (toolResult.status === "draft_written") {
-              const notices = Array.isArray((latestToolDraft as { notices?: unknown }).notices)
-                ? (latestToolDraft as { notices: readonly string[] }).notices
+              const draftNotices = (latestToolDraft as unknown as { notices?: unknown }).notices
+              const notices = Array.isArray(draftNotices)
+                ? draftNotices.filter((notice): notice is string => typeof notice === "string")
                 : []
               latestToolDraftUnchanged = notices.some((notice) => notice.includes("草稿未变"))
               if (pendingWrites !== undefined) {
@@ -8718,7 +8719,8 @@ function scopedComposeIntent(scope: DiscussTurnWriteScope | undefined): Readonly
   }
   return {
     ...(scope.synopsis === undefined ? {} : { synopsis: scope.synopsis }),
-    ...(scope.outline === undefined || scope.outline === "patch" ? {} : { outline: scope.outline }),
+    // patch already returned above; remaining outline values are create | rewrite.
+    ...(scope.outline === undefined ? {} : { outline: scope.outline }),
     ...(scope.draft === undefined ? {} : { draft: scope.draft }),
   }
 }
