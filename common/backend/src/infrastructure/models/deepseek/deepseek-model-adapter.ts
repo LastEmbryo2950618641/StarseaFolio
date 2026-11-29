@@ -31,7 +31,10 @@ import type {
   PromptResourcePort,
 } from "../../../application/index.js"
 import { ModelContextAppender, type UserMessageBrackets } from "../../../application/index.js"
-import { DISCUSS_PROVIDER_TOOLS } from "../../../application/chapters/discuss-provider-tools.js"
+import {
+  DISCUSS_PROVIDER_TOOLS,
+  parseDiscussNativeToolCall,
+} from "../../../application/chapters/discuss-provider-tools.js"
 import { renderRuntimePrompt } from "../../../core/runtime-prompt.js"
 import {
   assembleModelPhaseResult,
@@ -419,22 +422,28 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       } as const
       try {
         if (textOutput) {
-          if (response.finishReason === "length" || response.finishReason === "content_filter") {
-            throw new Error("讨论输出未完整结束，本次响应不会写入。")
-          }
           const raw = (response.content ?? "").trim()
           if (/^(?:```(?:json)?\s*)?\{\s*"(?:outcome|artifact|requestedReads|assistantMessage)"\s*:/iu.test(raw)) {
             throw new Error("讨论响应必须使用纯文本或约定标签，本次响应不会写入。")
           }
           const toolCalls = response.toolCalls ?? []
           const toolCall = toolCalls[0]
+          if (response.finishReason === "length" || response.finishReason === "content_filter") {
+            // Partial native tool JSON should repair into smaller write_draft chunks, not hard-stop.
+            if (toolCall !== undefined && toolCall.name !== "request_read") {
+              throw new SyntaxError(
+                `工具调用在输出截断前未完成（finishReason=${response.finishReason}）。请改用更短的 write_draft mode=chunk 分块续传。`,
+              )
+            }
+            throw new Error("讨论输出未完整结束，本次响应不会写入。")
+          }
           const readCalls = toolCalls.filter((call) => call.name === "request_read")
           if (readCalls.length > 0 && readCalls.length !== toolCalls.length) {
             throw new Error("request_read cannot be combined with other tools in one response")
           }
           const toolArgs = toolCall === undefined || readCalls.length > 0
             ? undefined
-            : JSON.parse(toolCall.arguments) as { action?: "describe" | "invoke"; arguments?: string }
+            : parseDiscussNativeToolCall(toolCall.name, toolCall.arguments)
           const readMessage = raw || "正在读取资料。"
           if (raw.length === 0 && toolCall === undefined) throw new Error("Pure-text compose response was empty")
           const textResult = readCalls.length > 0
@@ -599,9 +608,15 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
           && request.phase === "synopsis_discuss" && error instanceof UnreadableCitationError && !citationRepairUsed
         const dedicatedGraphReferenceRepair = repairAttempt >= this.config.maxSchemaRepairAttempts
           && isGraphReferenceValidationError(error) && !graphReferenceRepairUsed
-        const canRepair = !textOutput && (repairAttempt < this.config.maxSchemaRepairAttempts
-          || dedicatedCitationRepair
-          || dedicatedGraphReferenceRepair)
+        const toolJsonBroken = isDiscussToolJsonSyntaxError(error)
+        const textToolJsonRepair = textOutput && toolJsonBroken
+          && repairAttempt < this.config.maxSchemaRepairAttempts
+        const canRepair = (
+          (!textOutput && (repairAttempt < this.config.maxSchemaRepairAttempts
+            || dedicatedCitationRepair
+            || dedicatedGraphReferenceRepair))
+          || textToolJsonRepair
+        )
           && repairAttempt + 1 < request.remainingBudget.remainingCalls
           && Date.now() < request.remainingBudget.deadlineAtMs
           && Date.now() < (request.remainingBudget.modelRequestDeadlineAtMs ?? Infinity)
@@ -623,19 +638,23 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         const modelValidationText = referenceView.toModelText(validationText)
         const repairReason = error instanceof FictionDeliveryError
           ? "fiction-delivery-failure"
-          : error instanceof SyntaxError
-            ? "incomplete-response"
-            : validationText.includes("toolRequest 不可与")
-              ? "exclusive-tool-request"
-              : isGraphReferenceValidationError(error)
-                ? "invalid-graph-reference"
-                : "validation-failure"
+          : toolJsonBroken
+            ? "truncated-tool-arguments"
+            : error instanceof SyntaxError
+              ? "incomplete-response"
+              : validationText.includes("toolRequest 不可与")
+                ? "exclusive-tool-request"
+                : isGraphReferenceValidationError(error)
+                  ? "invalid-graph-reference"
+                  : "validation-failure"
         const repairMessage = {
           role: "user" as const,
           content: [
             renderRuntimePrompt("provider-repair", repairReason),
             renderRuntimePrompt("provider-repair", "validation-error", { error: modelValidationText }),
-            buildRepairReminder(request, error, modelValidationText, referenceView),
+            textToolJsonRepair
+              ? renderRuntimePrompt("provider-repair", "write-draft-chunk-hint")
+              : buildRepairReminder(request, error, modelValidationText, referenceView),
           ].join("\n"),
         }
         messages.push(repairMessage)
@@ -1261,6 +1280,18 @@ function buildRepairReminder(
 export function isGraphReferenceValidationError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error)
   return message.includes("Graph references must be owner IDs read in this turn")
+}
+
+/** Native discuss tool-call JSON truncated or double-encoded badly. */
+export function isDiscussToolJsonSyntaxError(error: unknown): boolean {
+  if (!(error instanceof SyntaxError) && !(error instanceof Error)) return false
+  const message = error.message
+  return message.includes("Unterminated string")
+    || message.includes("Unexpected end of JSON")
+    || message.includes("Unexpected token")
+    || message.includes("工具调用 arguments JSON 无法解析")
+    || message.includes("嵌套 arguments JSON 无法解析")
+    || message.includes("工具调用 arguments 必须是 JSON 对象")
 }
 
 function parseFirstJsonObject(raw: string): unknown {

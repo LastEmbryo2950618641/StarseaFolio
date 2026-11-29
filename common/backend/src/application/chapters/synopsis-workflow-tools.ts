@@ -169,9 +169,30 @@ export type SynopsisWriteOutlineResult = Readonly<{
 export type SynopsisWriteDraftInput = SynopsisToolContext & Readonly<{
   body: string
   heading?: string
+  /** full (default) = one-shot body; chunk = append to host buffer until done. */
+  mode?: "full" | "chunk"
+  chunkIndex?: number
+  done?: boolean
 }>
-export type SynopsisWriteDraftResult = SynopsisWorkflowToolResult & Readonly<{
+export type SynopsisWriteDraftChunkProgress = Readonly<{
+  index: number
+  nextIndex: number
+  receivedChars: number
+  done: boolean
+}>
+export type SynopsisWriteDraftResult = Readonly<{
   notices: readonly string[]
+  chunk?: SynopsisWriteDraftChunkProgress
+  /** Present when a draft version was appended (full or final chunk). */
+  revisionTaskId?: string
+  chapterId?: string
+  draftVersionId?: string
+  draftLabel?: string
+  heading?: string
+  body?: string
+  chapterSequence?: number
+  summary?: string
+  drafts?: SynopsisWorkflowToolResult["drafts"]
 }>
 export type SynopsisWorkflowToolCallbacks = Readonly<{
   updateCharacter?: (input: SynopsisToolContext & { update: CharacterUpdate }) => Promise<{ relativePath: string; content: string }>
@@ -264,8 +285,11 @@ const descriptions = {
   },
   write_draft: {
     parameters: {
+      mode: renderRuntimePrompt("discuss-tools", "write-draft-parameter-mode"),
       body: renderRuntimePrompt("discuss-tools", "write-draft-parameter-body"),
       heading: renderRuntimePrompt("discuss-tools", "write-draft-parameter-heading"),
+      chunkIndex: renderRuntimePrompt("discuss-tools", "write-draft-parameter-chunk-index"),
+      done: renderRuntimePrompt("discuss-tools", "write-draft-parameter-done"),
     },
     writingGuide: renderRuntimePrompt("discuss-tools", "write-draft-guide"),
   },
@@ -535,6 +559,14 @@ function requiredBoolean(args: Record<string, unknown>, key: string): boolean {
   return value
 }
 
+function optionalNonNegativeInt(value: unknown): number | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new Error("chunkIndex 必须为非负整数")
+  }
+  return value
+}
+
 function optionalPositiveIntArray(value: unknown): readonly number[] | undefined {
   if (value === undefined) return undefined
   if (!Array.isArray(value) || value.length === 0) {
@@ -694,14 +726,23 @@ export async function executeSynopsisTool(input: Readonly<{
       return { ...envelope, status: "outline_written", result }
     }
     if (request.name === "write_draft") {
-      const args = parseArguments(request.arguments, ["body", "heading"])
+      const args = parseArguments(request.arguments, ["mode", "body", "heading", "chunkIndex", "done"])
       if (callbacks.writeDraft === undefined) throw new Error("写入草稿工具不可用")
+      const mode = args.mode === "chunk" ? "chunk" as const : "full" as const
+      const chunkIndex = optionalNonNegativeInt(args.chunkIndex)
+      const done = args.done === true || args.done === "true"
       const result = await callbacks.writeDraft({
         ...context,
         body: requiredMarkdownBody(args, "body"),
+        mode,
         ...(args.heading === undefined ? {} : { heading: requiredText(args, "heading") }),
+        ...(chunkIndex === undefined ? {} : { chunkIndex }),
+        ...(mode === "chunk" ? { done } : {}),
       })
       context.signal?.throwIfAborted()
+      if (result.chunk !== undefined && result.chunk.done !== true) {
+        return { ...envelope, status: "draft_chunk_accepted", result }
+      }
       return { ...envelope, status: "draft_written", result }
     }
     if (request.name === "edit_draft") {

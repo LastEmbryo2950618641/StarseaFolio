@@ -30,7 +30,7 @@
 
 ## write-draft-guide
 
-【write_draft】追加**当前焦点章**完整草稿版本。body 为小说正文；可选 heading（不含「第N章」前缀）。完整构思时须在 write_synopsis → write_outline 之后调用。宿主会追加草稿版本，不覆盖历史。整章新写／重写走本工具或 chapter_workflow；已有草稿的局部改用 edit_draft。上下文已有 outline-to-draft 指南或「宿主已注入」时勿再 load；缺失时先 load_skill(outline-to-draft)。不要再用 `<compose-draft>` 标签交付。
+【write_draft】追加**当前焦点章**完整草稿版本。body 为小说正文；可选 heading（不含「第N章」前缀）。完整构思时须在 write_synopsis → write_outline 之后调用。宿主会追加草稿版本，不覆盖历史。整章新写／重写走本工具或 chapter_workflow；已有草稿的局部改用 edit_draft。正文过长（约超过 1200 字）或曾因工具 JSON 截断失败时：用 `mode=chunk`，`chunkIndex` 从 0 递增，每块较短正文，最后一块 `done=true`；heading 仅 chunkIndex=0 可带；宿主拼接后只追加一个版本。原生调用时把 `action`/`body`/`mode`/`chunkIndex`/`done` 放在顶层字段，不要再套一层 `arguments` JSON 字符串。上下文已有 outline-to-draft 指南或「宿主已注入」时勿再 load；缺失时先 load_skill(outline-to-draft)。不要再用 `<compose-draft>` 标签交付。
 
 ## edit-draft-guide
 
@@ -272,13 +272,25 @@ Array<{oldText:string,newText:string}> (mode=patch 时必填；1–20 条；oldT
 
 string (optional；mode=patch 时与当前细纲 digest 对齐防冲突)
 
+## write-draft-parameter-mode
+
+string (optional；`full` 默认一次交齐；`chunk` 分块写入)
+
 ## write-draft-parameter-body
 
-string (required；完整小说草稿正文)
+string (required；full=完整正文；chunk=本块文本)
 
 ## write-draft-parameter-heading
 
-string (optional；不含「第N章」前缀的草稿标题)
+string (optional；不含「第N章」前缀的草稿标题；chunk 时仅 chunkIndex=0)
+
+## write-draft-parameter-chunk-index
+
+integer (chunk 模式必填；从 0 递增)
+
+## write-draft-parameter-done
+
+boolean (chunk 模式；最后一块为 true，否则继续下一块)
 
 ## edit-draft-parameter-ops
 

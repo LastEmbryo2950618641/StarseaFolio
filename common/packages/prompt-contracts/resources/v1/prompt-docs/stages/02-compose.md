@@ -15,7 +15,7 @@ title: 构思阶段
 ## 创作台构思的回复协议
 
 - 以宿主为本轮给出的写入范围和回复协议为准。创作台用纯文本回复。下文及所加载指南中的 `artifact` 字段名表示宿主解析后的产物或流程。JSON 封套仅用于正式推演 `draft` 子阶段。
-- 本轮只讨论时用普通文本。构思正文通过工具落盘：`write_synopsis`（完整梗概 Markdown）、`write_outline`（完整细纲 Markdown，或 `mode=patch` 局部修订）、`write_draft`（完整小说草稿，可选 `heading`）。完整构思在同一讨论循环内按「write_synopsis → write_outline → write_draft」顺序各 invoke 一次；一次只调用一个工具。未获准的段不要调用。`assistantMessage` 只写对用户的简短说明，稿件正文放在工具 arguments 里。不要用 `<compose-synopsis>` / `<compose-outline>` / `<compose-draft>` 交付（若仍输出，宿主仅当普通可见文本，不会写入）。
+- 本轮只讨论时用普通文本。构思正文通过工具落盘：`write_synopsis`（完整梗概 Markdown）、`write_outline`（完整细纲 Markdown，或 `mode=patch` 局部修订）、`write_draft`（完整小说草稿，可选 `heading`；超长用 `mode=chunk` 分块，最后一块 `done=true`）。完整构思在同一讨论循环内按「write_synopsis → write_outline → write_draft」顺序交付；一次只调用一个工具（chunk 可多轮接续）。未获准的段不要调用。`assistantMessage` 只写对用户的简短说明，稿件正文放在工具顶层字段（`markdown`/`body`/`ops`），不要双重包进 `arguments` 字符串。不要用 `<compose-synopsis>` / `<compose-outline>` / `<compose-draft>` 交付（若仍输出，宿主仅当普通可见文本，不会写入）。
 - **完整构思默认一次交齐**：新写或改写当前章梗概时，须在同一讨论循环内按序调用上述三工具。以本轮新梗概写细纲，再依据两份本轮产物和用户要求写草稿。不得用旧细纲或旧草稿代替交付，也不必等待前置段落落盘或逐项确认。若宿主只授权补写或修订某一项，沿用已有的有效材料，只调用获准工具。
 - 精准推进由宿主提供阶段确认选项。开始构思前可讨论新章要求。收到构思写入范围后按序交齐三份产物。提交草稿后等用户通过「发布正文」确认，期间可继续讨论。「只讨论」保持当前阶段。选择按钮、绑定草稿版本和入库后的焦点切换由宿主负责。
 - 局部细纲修订调用 `write_outline`（`mode=patch`，ops 为 1–20 对 `oldText`/`newText`）。逐字复制当前细纲中唯一匹配的原文及空白，删除时 `newText` 为空。换焦点、卷规划、创作设定与写作设置各用宿主为该轮声明的专用格式。

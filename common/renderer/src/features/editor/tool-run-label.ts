@@ -2,6 +2,13 @@ import type { SynopsisConversationStreamRun } from "@starseafolio/contracts"
 
 const MAX_ARG_CHARS = 120
 
+/** Body-heavy write tools: collapse huge markdown/body into a char count in the call signature. */
+const WRITE_BODY_TOOLS = new Set([
+  "write_synopsis",
+  "write_outline",
+  "write_draft",
+])
+
 /**
  * Claude Code–style call signature for discuss tool/bash activity:
  * `run(command)` or `run(toolName, key=value, …)`.
@@ -33,6 +40,12 @@ export function formatSynopsisToolRunCall(run: Readonly<{
     if (cwd === undefined || cwd.length === 0) return `run(${quoteArg(command)})`
     return `run(${quoteArg(command)}, cwd=${quoteArg(cwd)})`
   }
+  if (WRITE_BODY_TOOLS.has(run.name) && parsed !== undefined) {
+    return formatWriteToolCall(run.name, parsed)
+  }
+  if (run.name === "edit_draft" && parsed !== undefined) {
+    return formatEditDraftCall(parsed)
+  }
   if (parsed === undefined) {
     const raw = run.arguments?.trim()
     return raw === undefined || raw.length === 0
@@ -49,7 +62,7 @@ export function formatSynopsisToolRunStatus(run: Pick<SynopsisConversationStream
   return "完成"
 }
 
-/** Collapsed run-block title: show load_skill target when every item is load_skill. */
+/** Collapsed run-block title: show tool / skill name instead of a bare "run". */
 export function formatSynopsisRunningSegmentLabel(
   items: readonly Readonly<{
     name: string
@@ -75,11 +88,95 @@ export function formatSynopsisRunningSegmentLabel(
     }
     return streaming && active ? "loading skill" : "loaded skill"
   }
+  if (items.length > 0 && items.every((item) => item.name === "bash")) {
+    return streaming && active ? "running" : "run"
+  }
+  if (items.length > 0 && items.every((item) => item.name === "write_draft")) {
+    const chunkIndexes = items
+      .map((item) => extractWriteDraftChunkIndex(item.arguments))
+      .filter((index): index is number => index !== undefined)
+    if (chunkIndexes.length === 1) {
+      const label = `write_draft · chunk ${String(chunkIndexes[0])}`
+      return streaming && active ? `running · ${label}` : label
+    }
+    if (chunkIndexes.length > 1) {
+      const label = `write_draft · chunks ${chunkIndexes.join(",")}`
+      return streaming && active ? `running · ${label}` : label
+    }
+  }
+  const names = [...new Set(items.map((item) => item.name).filter((name) => name.trim().length > 0))]
+  if (names.length === 1) {
+    const toolName = names[0]!
+    return streaming && active ? `running · ${toolName}` : toolName
+  }
+  if (names.length > 1 && names.length <= 3) {
+    const joined = names.join(", ")
+    return streaming && active ? `running · ${joined}` : joined
+  }
   return streaming && active ? "running" : "run"
 }
 
 export function extractLoadSkillId(raw: string | undefined): string | undefined {
   return stringField(tryParseArgs(raw), "skillId")
+}
+
+function formatWriteToolCall(name: string, parsed: Record<string, unknown>): string {
+  const parts: string[] = []
+  if (name === "write_outline" && parsed.mode === "patch") {
+    const ops = Array.isArray(parsed.ops) ? parsed.ops.length : 0
+    parts.push("mode=patch", `ops=${String(ops)}`)
+    const digest = stringField(parsed, "baseDigest")
+    if (digest !== undefined) parts.push(`baseDigest=${quoteArg(digest)}`)
+    return `run(${name}, ${parts.join(", ")})`
+  }
+  if (name === "write_draft" && parsed.mode === "chunk") {
+    parts.push("mode=chunk")
+    if (typeof parsed.chunkIndex === "number") parts.push(`chunkIndex=${String(parsed.chunkIndex)}`)
+    if (parsed.done === true) parts.push("done=true")
+    const body = stringField(parsed, "body")
+    if (body !== undefined) parts.push(`body=${charCountLabel(body)}`)
+    const heading = stringField(parsed, "heading")
+    if (heading !== undefined) parts.push(`heading=${quoteArg(heading)}`)
+    return `run(${name}, ${parts.join(", ")})`
+  }
+  const markdown = stringField(parsed, "markdown")
+  if (markdown !== undefined) parts.push(`markdown=${charCountLabel(markdown)}`)
+  const body = stringField(parsed, "body")
+  if (body !== undefined) parts.push(`body=${charCountLabel(body)}`)
+  const heading = stringField(parsed, "heading")
+  if (heading !== undefined) parts.push(`heading=${quoteArg(heading)}`)
+  for (const [key, value] of Object.entries(parsed)) {
+    if (key === "markdown" || key === "body" || key === "heading" || key === "mode" || key === "ops"
+      || key === "chunkIndex" || key === "done") continue
+    parts.push(`${key}=${formatValue(value)}`)
+  }
+  return parts.length === 0 ? `run(${name})` : `run(${name}, ${parts.join(", ")})`
+}
+
+function extractWriteDraftChunkIndex(raw: string | undefined): number | undefined {
+  const parsed = tryParseArgs(raw)
+  if (parsed?.mode !== "chunk") return undefined
+  return typeof parsed.chunkIndex === "number" ? parsed.chunkIndex : undefined
+}
+
+function formatEditDraftCall(parsed: Record<string, unknown>): string {
+  const parts: string[] = []
+  const ops = Array.isArray(parsed.ops) ? parsed.ops.length : undefined
+  if (ops !== undefined) parts.push(`ops=${String(ops)}`)
+  const heading = stringField(parsed, "heading")
+  if (heading !== undefined) parts.push(`heading=${quoteArg(heading)}`)
+  const digest = stringField(parsed, "baseDigest")
+  if (digest !== undefined) parts.push(`baseDigest=${quoteArg(digest)}`)
+  for (const [key, value] of Object.entries(parsed)) {
+    if (key === "ops" || key === "heading" || key === "baseDigest") continue
+    parts.push(`${key}=${formatValue(value)}`)
+  }
+  return parts.length === 0 ? "run(edit_draft)" : `run(edit_draft, ${parts.join(", ")})`
+}
+
+function charCountLabel(text: string): string {
+  const chars = text.replace(/\s+/gu, "").length
+  return `${String(chars)}字`
 }
 
 function tryParseArgs(raw: string | undefined): Record<string, unknown> | undefined {

@@ -44,13 +44,37 @@ function setup() {
         ? { mode: "patch" as const, ops: input.ops ?? [], ...(input.baseDigest === undefined ? {} : { baseDigest: input.baseDigest }) }
         : { mode: "full" as const, markdown: input.markdown ?? "", charCount: (input.markdown ?? "").replace(/\s+/gu, "").length }
     )),
-    writeDraft: vi.fn(async (input) => ({
-      ...draft,
-      body: input.body,
-      heading: input.heading ?? draft.heading,
-      chapterSequence: input.chapterSequence,
-      notices: ["已追加草稿版本。"],
-    })),
+    writeDraft: vi.fn(async (input) => {
+      if (input.mode === "chunk" && input.done !== true) {
+        const index = input.chunkIndex ?? 0
+        return {
+          notices: [`已接收草稿分块 ${String(index)}`],
+          chunk: {
+            index,
+            nextIndex: index + 1,
+            receivedChars: input.body.replace(/\s+/gu, "").length,
+            done: false as const,
+          },
+        }
+      }
+      return {
+        ...draft,
+        body: input.body,
+        heading: input.heading ?? draft.heading,
+        chapterSequence: input.chapterSequence,
+        notices: ["已追加草稿版本。"],
+        ...(input.mode === "chunk"
+          ? {
+              chunk: {
+                index: input.chunkIndex ?? 0,
+                nextIndex: (input.chunkIndex ?? 0) + 1,
+                receivedChars: input.body.replace(/\s+/gu, "").length,
+                done: true as const,
+              },
+            }
+          : {}),
+      }
+    }),
     editDraft: vi.fn(async (input) => ({
       ...draft,
       body: "Edited draft text",
@@ -184,6 +208,23 @@ describe("synopsis workflow progressive disclosure", () => {
       action: "invoke",
       arguments: JSON.stringify({ body: "正文段落", heading: "雨夜" }),
     })).toMatchObject({ status: "draft_written", result: { body: "正文段落", heading: "雨夜" } })
+
+    expect(await execute({
+      name: "write_draft",
+      action: "invoke",
+      arguments: JSON.stringify({ mode: "chunk", chunkIndex: 0, done: false, body: "第一块正文" }),
+    })).toMatchObject({
+      status: "draft_chunk_accepted",
+      result: { chunk: { index: 0, done: false } },
+    })
+    expect(await execute({
+      name: "write_draft",
+      action: "invoke",
+      arguments: JSON.stringify({ mode: "chunk", chunkIndex: 1, done: true, body: "第二块正文" }),
+    })).toMatchObject({
+      status: "draft_written",
+      result: { body: "第二块正文", chunk: { done: true } },
+    })
   })
 
   it("describes and invokes edit_draft", async () => {

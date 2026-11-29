@@ -12,6 +12,16 @@ The previous response was a fiction-delivery failure. 按《内容处理规则�
 
 The previous response was truncated or syntactically incomplete. Regenerate the complete object from the original request; do not continue or echo the partial response.
 
+## truncated-tool-arguments
+
+上一轮工具调用的 JSON 参数不完整或转义失败（常见：Unterminated string）。不要把整章长文再塞进嵌套 `arguments` 字符串。请改用扁平字段：`action` + `body`/`markdown`/`ops` 顶层参数；若草稿过长，用 `write_draft` 的 `mode=chunk`：`chunkIndex` 从 0 递增，每块较短正文，最后一块 `done=true`。局部修订优先 `edit_draft`（ops）。一次只调用一个工具。
+
+## write-draft-chunk-hint
+
+- 长草稿：`write_draft` 用 `mode=chunk`，每块建议不超过约 800–1200 字；`chunkIndex` 连续；仅 `chunkIndex=0` 可带 `heading`；最后一块必须 `done=true`，宿主拼接后只追加一个草稿版本。
+- 不要使用旧的 `{ "action","arguments":"<再套一层 JSON 字符串>" }` 包正文；`body`/`markdown` 直接作为顶层字段。
+- 已有草稿只改局部：改用 `edit_draft` 的小批量 ops，不要整章重塞。
+
 ## missing-phase-artifact
 
 上一轮缺少本阶段必需的 `artifact`（当前阶段：{{phase}}）。请整份重生成完整 JSON：`outcome` 不得为 request_read（除非真的缺少 envelope 内未提供的证据），且必须带上该阶段要求的全部 artifact 字段。不要只返回读取请求或空对象。

@@ -29,7 +29,7 @@ const TOOL_SUMMARIES: Readonly<Record<DiscussProviderToolName, string>> = {
   update_work_metadata: "更新作品显示名或作品简介",
   write_synopsis: "写入当前焦点章完整梗概 Markdown",
   write_outline: "写入当前焦点章完整细纲，或 mode=patch 局部修订",
-  write_draft: "追加当前焦点章完整草稿版本",
+  write_draft: "追加当前焦点章完整草稿版本；超长可用 mode=chunk 分块",
   edit_draft: "在已有草稿上做局部 search/replace 修订",
   chapter_workflow: "正文推演工具：读取、梗概/细纲/草稿与图治理",
   publish_draft: "发布已确认草稿并触发图治理",
@@ -43,60 +43,236 @@ const TOOL_SUMMARIES: Readonly<Record<DiscussProviderToolName, string>> = {
   original_work_download: "下载同人原作章节",
 }
 
+const FLAT_WRITE_TOOLS = new Set<DiscussProviderToolName>([
+  "write_synopsis",
+  "write_outline",
+  "write_draft",
+  "edit_draft",
+])
+
+const LEGACY_WRAPPED_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", enum: ["describe", "invoke"] },
+    arguments: { type: "string", description: "工具参数 JSON 字符串" },
+  },
+  required: ["action"],
+  additionalProperties: false,
+} as const
+
+const WRITE_SYNOPSIS_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", enum: ["describe", "invoke"] },
+    markdown: { type: "string", description: "完整梗概 Markdown" },
+  },
+  required: ["action"],
+  additionalProperties: false,
+} as const
+
+const WRITE_OUTLINE_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", enum: ["describe", "invoke"] },
+    mode: { type: "string", enum: ["full", "patch"], description: "full=整份细纲；patch=局部 ops" },
+    markdown: { type: "string", description: "完整细纲 Markdown（mode=full）" },
+    ops: {
+      type: "array",
+      description: "mode=patch 时 1–20 对 oldText/newText",
+      items: {
+        type: "object",
+        properties: {
+          oldText: { type: "string" },
+          newText: { type: "string" },
+        },
+        required: ["oldText", "newText"],
+        additionalProperties: false,
+      },
+    },
+    baseDigest: { type: "string", description: "可选；与当前细纲 digest 对齐" },
+  },
+  required: ["action"],
+  additionalProperties: false,
+} as const
+
+const WRITE_DRAFT_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", enum: ["describe", "invoke"] },
+    mode: {
+      type: "string",
+      enum: ["full", "chunk"],
+      description: "full=一次交齐；chunk=分块，按 chunkIndex 递增，最后一块 done=true",
+    },
+    body: { type: "string", description: "草稿正文（full 为全文；chunk 为本块文本）" },
+    heading: { type: "string", description: "可选标题；仅 full 或 chunkIndex=0" },
+    chunkIndex: { type: "integer", minimum: 0, description: "chunk 模式块序号，从 0 起" },
+    done: { type: "boolean", description: "chunk 模式最后一块为 true" },
+  },
+  required: ["action"],
+  additionalProperties: false,
+} as const
+
+const EDIT_DRAFT_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", enum: ["describe", "invoke"] },
+    ops: {
+      type: "array",
+      description: "1–20 对 exact search/replace",
+      items: {
+        type: "object",
+        properties: {
+          oldText: { type: "string" },
+          newText: { type: "string" },
+        },
+        required: ["oldText", "newText"],
+        additionalProperties: false,
+      },
+    },
+    heading: { type: "string", description: "可选草稿标题" },
+    baseDigest: { type: "string", description: "可选；与当前草稿 digest 对齐" },
+  },
+  required: ["action"],
+  additionalProperties: false,
+} as const
+
+function schemaForTool(name: DiscussProviderToolName): Record<string, unknown> {
+  if (name === "request_read") {
+    return {
+      type: "object",
+      properties: {
+        reads: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              reason: { type: "string" },
+              expectedEvidence: { type: "string" },
+              query: {
+                type: "object",
+                properties: {
+                  exactKeys: { type: "array", items: { type: "string" } },
+                  semanticTexts: { type: "array", items: { type: "string" } },
+                  anchorIds: { type: "array", items: { type: "string" } },
+                  directions: { type: "array", items: { type: "string", enum: ["out", "in", "both"] } },
+                  maxCandidates: { type: "integer", minimum: 1 },
+                  maxDepth: { type: "integer", minimum: 0 },
+                  sourceKinds: {
+                    type: "array",
+                    items: {
+                      type: "string",
+                      enum: ["graph", "revision", "source", "rule", "reference", "web"],
+                    },
+                  },
+                  conversationArchive: { type: "object", additionalProperties: true },
+                  sourceIds: { type: "array", items: { type: "string" } },
+                  sourceBoundary: { type: "string", enum: ["start", "end"] },
+                  readMode: { type: "string", enum: ["read_full", "list", "grep"] },
+                  grepContextLines: { type: "integer", minimum: 0, maximum: 20 },
+                  grepMaxMatchesPerFile: { type: "integer", minimum: 1, maximum: 80 },
+                  lineStart: { type: "integer", minimum: 1 },
+                  lineEnd: { type: "integer", minimum: 1 },
+                },
+                additionalProperties: false,
+              },
+            },
+            additionalProperties: false,
+            required: ["reason", "expectedEvidence"],
+          },
+        },
+      },
+      required: ["reads"],
+      additionalProperties: false,
+    }
+  }
+  if (name === "write_synopsis") return { ...WRITE_SYNOPSIS_SCHEMA }
+  if (name === "write_outline") return { ...WRITE_OUTLINE_SCHEMA }
+  if (name === "write_draft") return { ...WRITE_DRAFT_SCHEMA }
+  if (name === "edit_draft") return { ...EDIT_DRAFT_SCHEMA }
+  return { ...LEGACY_WRAPPED_SCHEMA }
+}
+
 export const DISCUSS_PROVIDER_TOOLS = Object.freeze(DISCUSS_PROVIDER_TOOL_NAMES.map((name) => ({
   type: "function" as const,
   function: {
     name,
     description: TOOL_SUMMARIES[name],
-    parameters: name === "request_read"
-      ? {
-          type: "object",
-          properties: {
-            reads: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  reason: { type: "string" },
-                  expectedEvidence: { type: "string" },
-                  query: {
-                    type: "object",
-                    properties: {
-                      exactKeys: { type: "array", items: { type: "string" } },
-                      semanticTexts: { type: "array", items: { type: "string" } },
-                      anchorIds: { type: "array", items: { type: "string" } },
-                      directions: { type: "array", items: { type: "string", enum: ["out", "in", "both"] } },
-                      maxCandidates: { type: "integer", minimum: 1 },
-                      maxDepth: { type: "integer", minimum: 0 },
-                      sourceKinds: { type: "array", items: { type: "string", enum: ["graph", "revision", "source", "rule", "reference", "web"] } },
-                      conversationArchive: { type: "object", additionalProperties: true },
-                      sourceIds: { type: "array", items: { type: "string" } },
-                      sourceBoundary: { type: "string", enum: ["start", "end"] },
-                      readMode: { type: "string", enum: ["read_full", "list", "grep"] },
-                      grepContextLines: { type: "integer", minimum: 0, maximum: 20 },
-                      grepMaxMatchesPerFile: { type: "integer", minimum: 1, maximum: 80 },
-                      lineStart: { type: "integer", minimum: 1 },
-                      lineEnd: { type: "integer", minimum: 1 },
-                    },
-                    additionalProperties: false,
-                  },
-                },
-                additionalProperties: false,
-                required: ["reason", "expectedEvidence"],
-              },
-            },
-          },
-          required: ["reads"],
-          additionalProperties: false,
-        }
-      : {
-          type: "object",
-          properties: {
-            action: { type: "string", enum: ["describe", "invoke"] },
-            arguments: { type: "string", description: "工具参数 JSON 字符串" },
-          },
-          required: ["action"],
-          additionalProperties: false,
-        },
+    parameters: schemaForTool(name),
   },
 })))
+
+export type ParsedDiscussNativeToolCall = Readonly<{
+  action: "describe" | "invoke"
+  /** Host toolRequest.arguments: JSON string of invoke params (no action wrapper). */
+  arguments?: string
+}>
+
+/**
+ * Normalize native tool-call JSON into host toolRequest shape.
+ * Accepts flat write_* / edit_draft fields or legacy `{ action, arguments }` wrapping.
+ */
+export function parseDiscussNativeToolCall(
+  toolName: string,
+  rawArguments: string,
+): ParsedDiscussNativeToolCall {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawArguments)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    throw new SyntaxError(`工具调用 arguments JSON 无法解析: ${message}`)
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new SyntaxError("工具调用 arguments 必须是 JSON 对象")
+  }
+  const record = parsed as Record<string, unknown>
+  const action = record.action === "describe" || record.action === "invoke"
+    ? record.action
+    : "invoke"
+
+  if (typeof record.arguments === "string") {
+    if (action === "describe" && record.arguments.trim().length > 0) {
+      throw new Error("describe 工具请求不应带 arguments")
+    }
+    if (action === "invoke" && record.arguments.trim().length > 0) {
+      try {
+        JSON.parse(record.arguments)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        throw new SyntaxError(`嵌套 arguments JSON 无法解析: ${message}`)
+      }
+      return { action, arguments: record.arguments }
+    }
+    return { action }
+  }
+
+  if (FLAT_WRITE_TOOLS.has(toolName as DiscussProviderToolName) || hasFlatWriteFields(record)) {
+    const { action: _drop, ...rest } = record
+    const keys = Object.keys(rest)
+    if (action === "describe") {
+      if (keys.length > 0) throw new Error("describe 工具请求不应带参数字段")
+      return { action }
+    }
+    if (keys.length === 0) return { action }
+    return { action, arguments: JSON.stringify(rest) }
+  }
+
+  if (action === "describe") return { action }
+  if (keysBesidesAction(record).length === 0) return { action }
+  // Legacy-shaped but flat extras on non-write tools: pack remaining fields.
+  const { action: _a, ...rest } = record
+  return { action, arguments: JSON.stringify(rest) }
+}
+
+function hasFlatWriteFields(record: Record<string, unknown>): boolean {
+  return record.markdown !== undefined
+    || record.body !== undefined
+    || record.ops !== undefined
+    || record.chunkIndex !== undefined
+    || record.done !== undefined
+}
+
+function keysBesidesAction(record: Record<string, unknown>): string[] {
+  return Object.keys(record).filter((key) => key !== "action")
+}

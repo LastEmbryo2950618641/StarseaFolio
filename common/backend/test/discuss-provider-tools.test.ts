@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest"
 
-import { DISCUSS_PROVIDER_TOOL_NAMES, DISCUSS_PROVIDER_TOOLS } from "../src/application/chapters/discuss-provider-tools.js"
+import {
+  DISCUSS_PROVIDER_TOOL_NAMES,
+  DISCUSS_PROVIDER_TOOLS,
+  parseDiscussNativeToolCall,
+} from "../src/application/chapters/discuss-provider-tools.js"
 
 describe("discuss provider tools", () => {
   it("exposes every discuss tool with a valid provider schema", () => {
@@ -15,8 +19,70 @@ describe("discuss provider tools", () => {
         expect(parameters.required).toContain("reads")
       } else {
         expect(parameters.required).toContain("action")
-        expect((parameters.properties.arguments as { type: string }).type).toBe("string")
       }
     }
+  })
+
+  it("flattens write_* / edit_draft schemas without nested arguments string", () => {
+    for (const name of ["write_synopsis", "write_outline", "write_draft", "edit_draft"] as const) {
+      const tool = DISCUSS_PROVIDER_TOOLS.find((item) => item.function.name === name)
+      expect(tool).toBeDefined()
+      const properties = (tool!.function.parameters as { properties: Record<string, unknown> }).properties
+      expect(properties.arguments).toBeUndefined()
+      expect(properties.action).toBeDefined()
+    }
+    const draft = DISCUSS_PROVIDER_TOOLS.find((item) => item.function.name === "write_draft")!
+    const draftProps = (draft.function.parameters as { properties: Record<string, unknown> }).properties
+    expect(draftProps.body).toBeDefined()
+    expect(draftProps.mode).toBeDefined()
+    expect(draftProps.chunkIndex).toBeDefined()
+    expect(draftProps.done).toBeDefined()
+  })
+})
+
+describe("parseDiscussNativeToolCall", () => {
+  it("accepts flat write_draft fields", () => {
+    expect(parseDiscussNativeToolCall("write_draft", JSON.stringify({
+      action: "invoke",
+      body: "正文段落",
+      heading: "开端",
+    }))).toEqual({
+      action: "invoke",
+      arguments: JSON.stringify({ body: "正文段落", heading: "开端" }),
+    })
+  })
+
+  it("accepts legacy nested arguments string", () => {
+    const nested = JSON.stringify({ body: "旧路径正文" })
+    expect(parseDiscussNativeToolCall("write_draft", JSON.stringify({
+      action: "invoke",
+      arguments: nested,
+    }))).toEqual({
+      action: "invoke",
+      arguments: nested,
+    })
+  })
+
+  it("throws SyntaxError on unterminated tool JSON", () => {
+    expect(() => parseDiscussNativeToolCall("write_draft", '{"action":"invoke","body":"未闭合'))
+      .toThrow(SyntaxError)
+  })
+
+  it("packs flat chunk fields for host toolRequest", () => {
+    expect(parseDiscussNativeToolCall("write_draft", JSON.stringify({
+      action: "invoke",
+      mode: "chunk",
+      chunkIndex: 0,
+      done: false,
+      body: "第一块",
+    }))).toEqual({
+      action: "invoke",
+      arguments: JSON.stringify({
+        mode: "chunk",
+        chunkIndex: 0,
+        done: false,
+        body: "第一块",
+      }),
+    })
   })
 })

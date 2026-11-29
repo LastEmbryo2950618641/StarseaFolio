@@ -3766,6 +3766,12 @@ export class SynopsisConversationService {
     let latestToolDraft: SynopsisWorkflowToolResult | undefined
     let latestToolDraftUnchanged = false
     let chapterRenamedViaTool = false
+    /** In-turn write_draft mode=chunk buffer; finalized into one draft version when done=true. */
+    let draftChunkBuffer: Readonly<{
+      chunks: readonly string[]
+      heading?: string
+      nextIndex: number
+    }> | undefined
     const noteDiscussBlock = async (
       gate: string,
       message: string,
@@ -4001,6 +4007,14 @@ export class SynopsisConversationService {
                     chapterSequence: input.chapterSequence,
                     pendingWrites,
                   })
+                  if (request.mode === "chunk") {
+                    return this.acceptWriteDraftChunk({
+                      request,
+                      buffer: draftChunkBuffer,
+                      setBuffer: (next) => { draftChunkBuffer = next },
+                    })
+                  }
+                  draftChunkBuffer = undefined
                   return this.executeWriteDraftTool(request)
                 },
               }),
@@ -4999,10 +5013,30 @@ export class SynopsisConversationService {
           if (toolResult.status === "draft_created"
             || toolResult.status === "draft_edited"
             || toolResult.status === "draft_written") {
-            latestToolDraft = toolResult.result as SynopsisWorkflowToolResult
-            focusedDraftMarkdown = assembleChapterDocument(latestToolDraft.heading, latestToolDraft.body)
+            const draftPayload = toolResult.result as SynopsisWriteDraftResult & Partial<SynopsisWorkflowToolResult>
+            if (typeof draftPayload.revisionTaskId === "string"
+              && typeof draftPayload.chapterId === "string"
+              && typeof draftPayload.draftVersionId === "string"
+              && typeof draftPayload.draftLabel === "string"
+              && typeof draftPayload.heading === "string"
+              && typeof draftPayload.body === "string") {
+              latestToolDraft = {
+                revisionTaskId: draftPayload.revisionTaskId,
+                chapterId: draftPayload.chapterId,
+                draftVersionId: draftPayload.draftVersionId,
+                draftLabel: draftPayload.draftLabel,
+                heading: draftPayload.heading,
+                body: draftPayload.body,
+                ...(draftPayload.chapterSequence === undefined
+                  ? {}
+                  : { chapterSequence: draftPayload.chapterSequence }),
+                ...(draftPayload.summary === undefined ? {} : { summary: draftPayload.summary }),
+                ...(draftPayload.drafts === undefined ? {} : { drafts: draftPayload.drafts }),
+              }
+              focusedDraftMarkdown = assembleChapterDocument(latestToolDraft.heading, latestToolDraft.body)
+            }
             if (toolResult.status === "draft_written") {
-              const draftNotices = (latestToolDraft as unknown as { notices?: unknown }).notices
+              const draftNotices = draftPayload.notices
               const notices = Array.isArray(draftNotices)
                 ? draftNotices.filter((notice): notice is string => typeof notice === "string")
                 : []
@@ -6664,6 +6698,86 @@ export class SynopsisConversationService {
     }
   }
 
+  private async acceptWriteDraftChunk(input: Readonly<{
+    request: SynopsisToolContext & {
+      body: string
+      heading?: string
+      chunkIndex?: number
+      done?: boolean
+    }
+    buffer: Readonly<{
+      chunks: readonly string[]
+      heading?: string
+      nextIndex: number
+    }> | undefined
+    setBuffer: (next: Readonly<{
+      chunks: readonly string[]
+      heading?: string
+      nextIndex: number
+    }> | undefined) => void
+  }>): Promise<SynopsisWriteDraftResult> {
+    const body = input.request.body
+    if (body.trim().length === 0) {
+      throw new SynopsisInvalidStateError("write_draft chunk 的 body 不能为空。")
+    }
+    const chunkIndex = input.request.chunkIndex
+    if (chunkIndex === undefined) {
+      throw new SynopsisInvalidStateError("write_draft mode=chunk 须提供 chunkIndex（从 0 起）。")
+    }
+    const expected = input.buffer?.nextIndex ?? 0
+    if (chunkIndex !== expected) {
+      throw new SynopsisInvalidStateError(
+        `write_draft chunk 序号应为 ${String(expected)}，收到 ${String(chunkIndex)}。请从正确序号续传；未完成的分块不会落盘。`,
+      )
+    }
+    if (chunkIndex > 0 && input.request.heading !== undefined && input.request.heading.trim().length > 0) {
+      throw new SynopsisInvalidStateError("heading 仅允许在 chunkIndex=0 时提供。")
+    }
+    const heading = chunkIndex === 0
+      ? (input.request.heading?.trim() || input.buffer?.heading)
+      : input.buffer?.heading
+    const chunks = [...(input.buffer?.chunks ?? []), body]
+    const receivedChars = chunks.join("").replace(/\s+/gu, "").length
+    const done = input.request.done === true
+    if (!done) {
+      input.setBuffer({
+        chunks,
+        nextIndex: chunkIndex + 1,
+        ...(heading === undefined || heading.length === 0 ? {} : { heading }),
+      })
+      return {
+        notices: [
+          `已接收草稿分块 ${String(chunkIndex)}（累计 ${String(receivedChars)} 字）。请继续 chunkIndex=${String(chunkIndex + 1)}；最后一块设 done=true。`,
+        ],
+        chunk: {
+          index: chunkIndex,
+          nextIndex: chunkIndex + 1,
+          receivedChars,
+          done: false,
+        },
+      }
+    }
+    input.setBuffer(undefined)
+    const written = await this.executeWriteDraftTool({
+      ...input.request,
+      body: chunks.join(""),
+      ...(heading === undefined || heading.length === 0 ? {} : { heading }),
+    })
+    return {
+      ...written,
+      chunk: {
+        index: chunkIndex,
+        nextIndex: chunkIndex + 1,
+        receivedChars,
+        done: true,
+      },
+      notices: [
+        ...written.notices,
+        `分块 ${String(chunkIndex)} 为最后一块；已拼接 ${String(chunks.length)} 块（${String(receivedChars)} 字）并追加草稿版本。`,
+      ],
+    }
+  }
+
   private async executeWriteDraftTool(input: SynopsisToolContext & {
     body: string
     heading?: string
@@ -7827,10 +7941,20 @@ function summarizeSynopsisToolRunResult(result: Record<string, unknown>): string
     return message.length === 0 ? "tool_failed" : truncateToolRunSummary(message)
   }
   if (status === "described") return "described"
-  if (status === "synopsis_written" || status === "outline_written" || status === "draft_written") {
+  if (status === "synopsis_written" || status === "outline_written" || status === "draft_written"
+    || status === "draft_chunk_accepted") {
     const payload = result.result
     if (payload !== null && typeof payload === "object" && !Array.isArray(payload)) {
       const record = payload as Record<string, unknown>
+      const chunk = record.chunk !== null && typeof record.chunk === "object" && !Array.isArray(record.chunk)
+        ? record.chunk as Record<string, unknown>
+        : undefined
+      if (status === "draft_chunk_accepted" && chunk !== undefined) {
+        const index = typeof chunk.index === "number" ? chunk.index : "?"
+        const chars = typeof chunk.receivedChars === "number" ? chunk.receivedChars : "?"
+        const next = typeof chunk.nextIndex === "number" ? chunk.nextIndex : "?"
+        return `草稿分块 ${String(index)} 已接收（累计 ${String(chars)} 字；下一块 ${String(next)}）`
+      }
       const preview = typeof record.markdown === "string" ? record.markdown
         : typeof record.body === "string" ? record.body
           : Array.isArray(record.ops) ? `patch ops=${String(record.ops.length)}` : ""

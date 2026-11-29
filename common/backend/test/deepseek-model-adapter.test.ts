@@ -1873,6 +1873,83 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(onSchemaRepair).not.toHaveBeenCalled()
   })
 
+  it("accepts flat write_draft native tool args without nested arguments string", async () => {
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({
+      content: "正在写入草稿。",
+      toolCalls: [{
+        name: "write_draft",
+        arguments: JSON.stringify({
+          action: "invoke",
+          body: "清晨的雾气还未散尽。",
+          heading: "开端",
+        }),
+      }],
+      finishReason: "stop",
+    })
+    const adapter = new DeepSeekAiModelAdapter(
+      { ...defaultDeepSeekRuntimeConfig, jsonModeEnabled: false },
+      { getSecret: () => Promise.resolve("test-key") },
+      new NodePromptResourceAdapter(promptRoot),
+      { complete },
+    )
+    const execution = await adapter.execute(createRequest({ phase: "synopsis_discuss" }), { outputMode: "text" })
+    expect(execution.result.artifact).toMatchObject({
+      toolRequest: {
+        name: "write_draft",
+        action: "invoke",
+        arguments: JSON.stringify({ body: "清晨的雾气还未散尽。", heading: "开端" }),
+      },
+    })
+  })
+
+  it("repairs truncated write tool JSON in text mode and steers to chunks", async () => {
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>()
+      .mockResolvedValueOnce({
+        content: "写入中",
+        toolCalls: [{
+          name: "write_draft",
+          arguments: '{"action":"invoke","arguments":"{\\"body\\":\\"未闭合的长文',
+        }],
+        finishReason: "stop",
+      })
+      .mockResolvedValueOnce({
+        content: "改分块写入",
+        toolCalls: [{
+          name: "write_draft",
+          arguments: JSON.stringify({
+            action: "invoke",
+            mode: "chunk",
+            chunkIndex: 0,
+            done: false,
+            body: "第一块较短正文。",
+          }),
+        }],
+        finishReason: "stop",
+      })
+    const adapter = new DeepSeekAiModelAdapter(
+      { ...defaultDeepSeekRuntimeConfig, jsonModeEnabled: false, maxSchemaRepairAttempts: 2 },
+      { getSecret: () => Promise.resolve("test-key") },
+      new NodePromptResourceAdapter(promptRoot),
+      { complete },
+    )
+    const execution = await adapter.execute(createRequest({ phase: "synopsis_discuss" }), { outputMode: "text" })
+    expect(complete).toHaveBeenCalledTimes(2)
+    const repairMessage = complete.mock.calls[1]?.[0]?.messages.at(-1)?.content ?? ""
+    expect(repairMessage).toMatch(/mode=chunk|分块|truncated-tool-arguments|Unterminated|无法解析/u)
+    expect(execution.result.artifact).toMatchObject({
+      toolRequest: {
+        name: "write_draft",
+        action: "invoke",
+        arguments: JSON.stringify({
+          mode: "chunk",
+          chunkIndex: 0,
+          done: false,
+          body: "第一块较短正文。",
+        }),
+      },
+    })
+  })
+
   it.each([false, true])("offers and validates native reads over OpenAI Responses (stream=%s)", async (stream) => {
     const chunksReceived = vi.fn()
     const validArgs = JSON.stringify({ reads: [{ reason: "Check the setting", expectedEvidence: "Setting notes", query: { semanticTexts: ["old station"] } }] })
