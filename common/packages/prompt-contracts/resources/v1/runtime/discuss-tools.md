@@ -22,7 +22,7 @@
 
 ## edit-draft-guide
 
-【edit_draft】在**已有**当前焦点章草稿上做局部修订。ops 为 1–20 对 exact search/replace（oldText 必须在当前草稿正文中唯一命中；删除时 newText 为空字符串）。可选 heading 改草稿标题；可选 baseDigest 与当前草稿正文 digest 对齐防冲突。宿主会追加新草稿版本，不覆盖历史版本。没有草稿时不要调用本工具：先用 chapter_workflow 或完整构思的 `<compose-draft>` 生成。整章重写也优先 chapter_workflow / `<compose-draft>`，不要硬凑大量 patch。
+【edit_draft】在**已有**当前焦点章草稿上做局部修订。**调用前先 `load_skill`（`skillId=edit-draft`）**；上下文已有「# 已有草稿局部修订」或「【skill:edit-draft】」视为已加载，勿重复 load。指南含去 AI 味提醒与写前自检：改稿须想起并应用系统提示词《去 AI 味与写作声音》，invoke 前在思考通道做完自检。ops 为 1–20 对 exact search/replace（oldText 必须在当前草稿正文中唯一命中；删除时 newText 为空字符串）。可选 heading 改草稿标题；可选 baseDigest 与当前草稿正文 digest 对齐防冲突。宿主会追加新草稿版本，不覆盖历史版本。没有草稿时不要调用本工具：先用 chapter_workflow 或完整构思的 `<compose-draft>` 生成。整章重写也优先 chapter_workflow / `<compose-draft>`，不要硬凑大量 patch。
 
 ## chapter-workflow-guide
 
@@ -50,7 +50,7 @@
 
 ## load-skill-guide
 
-【load_skill】按需加载平台写作/讨论 skill 全文（去味、对话、人味、情绪、工作流等）。写正文草稿：若上下文已有「# 用户要求 + 梗概 + 细纲 → 正文草稿」或「宿主已注入 outline-to-draft」，视为已加载，禁止再 load outline-to-draft，也禁止因工具列表无 load_skill 而停顿；仅该标题缺失时才 load。系统规则只含短索引；默认阶段包可能已挂主 skill，仍缺细则时再 load。includeReferences=true 会明显增大上下文，仅在主正文不够用时开启。描写场面卡不在本工具：用 request_read + sourceKinds:["rule"] 读 表现输出/描写规则/。
+【load_skill】按需加载平台写作/讨论 skill 全文（去味、对话、人味、情绪、工作流、草稿局部修订等）。写正文草稿：若上下文已有「# 用户要求 + 梗概 + 细纲 → 正文草稿」或「宿主已注入 outline-to-draft」，视为已加载，禁止再 load outline-to-draft，也禁止因工具列表无 load_skill 而停顿；仅该标题缺失时才 load。**局部改已有草稿**：调用 `edit_draft` 前须先 load `edit-draft`（已有「# 已有草稿局部修订」或「【skill:edit-draft】」则跳过）。系统规则只含短索引；默认阶段包可能已挂主 skill，仍缺细则时再 load。includeReferences=true 会明显增大上下文，仅在主正文不够用时开启。描写场面卡不在本工具：用 request_read + sourceKinds:["rule"] 读 表现输出/描写规则/。
 
 ## conversation-archive-guide
 
@@ -94,7 +94,7 @@
 
 ## edit-draft-scenario
 
-当前章已有草稿，用户只要改几段措辞、补一句对话或修正局部情节时；没有草稿或要整章重写时不要用。
+当前章已有草稿，用户只要改几段措辞、补一句对话或修正局部情节时；没有草稿或要整章重写时不要用。调用前先 load_skill(edit-draft)，按指南做去 AI 味回读与自检后再 invoke。
 
 ## chapter-workflow-definition
 

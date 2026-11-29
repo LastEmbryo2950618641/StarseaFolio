@@ -9,6 +9,7 @@ import {
   WORLD_RULES_OVERVIEW_RESOURCE,
   CONTENT_HANDLING_RESOURCE,
   OUTLINE_TO_DRAFT_GUIDE_RESOURCE,
+  EDIT_DRAFT_GUIDE_RESOURCE,
   PLOT_SYNOPSIS_GUIDE_RESOURCE,
   SETTINGS_QUERY_GUIDE_RESOURCE,
   SETTINGS_REVISION_GUIDE_RESOURCE,
@@ -20,6 +21,7 @@ import {
   SYNOPSIS_DISCUSS_BASE_RULE_RESOURCES,
   PLATFORM_SKILLS,
   defaultSkillIdsForPhase,
+  resolveSkillDefinition,
   assertFrontierSettlementCoversReview,
   assertGraphGovernanceReferenceContract,
   assertPhaseReferenceContract,
@@ -113,9 +115,11 @@ describe("prompt contracts", () => {
       "webnovel-deslop",
       "webnovel-dialogue",
       "outline-to-draft",
+      "edit-draft",
     ]) {
       expect(defaultSkillIdsForPhase("synopsis_discuss")).not.toContain(stageSkillId)
     }
+    expect(resolveSkillDefinition("edit-draft")?.primaryResource).toContain("edit-draft-guide.md")
     expect(PLATFORM_SKILLS.length).toBeGreaterThanOrEqual(7)
   })
 
@@ -258,10 +262,12 @@ describe("prompt contracts", () => {
     expect(defaultSkillIdsForPhase("synopsis_discuss")).toContain("discuss-workflow")
     expect(defaultSkillIdsForPhase("synopsis_discuss")).toContain("plot-synopsis")
     expect(defaultSkillIdsForPhase("synopsis_discuss")).not.toContain("book-cold-start")
-    const stageOnlySkills = ["book-cold-start", "user-to-synopsis", "synopsis-to-outline"]
+    const stageOnlySkills = ["book-cold-start", "user-to-synopsis", "synopsis-to-outline", "edit-draft"]
     for (const skillId of stageOnlySkills) {
       expect(PLATFORM_SKILLS.find((skill) => skill.id === skillId)?.injectPolicy).toBe("onDemand")
     }
+    expect(readResource(EDIT_DRAFT_GUIDE_RESOURCE)).toContain("去 AI 味提醒")
+    expect(readResource(EDIT_DRAFT_GUIDE_RESOURCE)).toContain("自检")
     // settings-revision 已升为 settings_extraction 的阶段默认包，讨论侧仍是按需加载。
     expect(PLATFORM_SKILLS.find((skill) => skill.id === "settings-revision")).toMatchObject({
       injectPolicy: "default",

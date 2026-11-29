@@ -202,6 +202,16 @@ export const PLATFORM_SKILLS: readonly SkillDefinition[] = Object.freeze([
     treeVisibility: "primary",
   },
   {
+    id: "edit-draft",
+    name: "已有草稿局部修订",
+    summary: "局部改已有草稿前用：edit_draft 用法、去 AI 味提醒与写前自检。",
+    injectPolicy: "onDemand",
+    defaultPhases: [],
+    primaryResource: "resources/v1/edit-draft-guide.md",
+    referenceResources: [],
+    treeVisibility: "primary",
+  },
+  {
     id: "settings-revision",
     name: "设定修订指南",
     summary: "改设定集、对齐冲突设定时用。",

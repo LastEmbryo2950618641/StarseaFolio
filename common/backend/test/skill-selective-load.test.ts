@@ -64,9 +64,16 @@ describe("skill selective loading", () => {
       "webnovel-deslop",
       "webnovel-dialogue",
       "outline-to-draft",
+      "edit-draft",
     ]) {
       expect(pack.text).not.toContain(`【skill:${stageSkillId}】`)
     }
+
+    const editDraft = await adapter.loadSkill("edit-draft", { includeReferences: false })
+    expect(editDraft.skillId).toBe("edit-draft")
+    expect(editDraft.text).toContain("【skill:edit-draft】")
+    expect(editDraft.text).toContain("去 AI 味提醒")
+    expect(editDraft.text).toContain("自检")
 
     const draftPack = await adapter.loadDefaultSkillPack("draft")
     expect(defaultSkillIdsForPhase("draft")).toEqual(["outline-to-draft"])

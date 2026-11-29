@@ -14,6 +14,7 @@ export const PLOT_SYNOPSIS_GUIDE_RESOURCE = "resources/v1/plot-synopsis-guide.md
 export const USER_TO_SYNOPSIS_GUIDE_RESOURCE = "resources/v1/user-to-synopsis-guide.md" as const
 export const SYNOPSIS_TO_OUTLINE_GUIDE_RESOURCE = "resources/v1/synopsis-to-outline-guide.md" as const
 export const OUTLINE_TO_DRAFT_GUIDE_RESOURCE = "resources/v1/outline-to-draft-guide.md" as const
+export const EDIT_DRAFT_GUIDE_RESOURCE = "resources/v1/edit-draft-guide.md" as const
 export const SETTINGS_QUERY_GUIDE_RESOURCE = "resources/v1/settings-query-guide.md" as const
 export const SETTINGS_REVISION_GUIDE_RESOURCE = "resources/v1/settings-revision-guide.md" as const
 export const DISCUSS_CREATION_DESK_WORKFLOW_RESOURCE = "resources/v1/discuss-creation-desk-workflow.md" as const

@@ -4240,7 +4240,8 @@ export class SynopsisConversationService {
                  const hasDraft = typeof input.latestDraftMarkdown === "string" && input.latestDraftMarkdown.trim().length > 0
                  const text = hasDraft
                    ? [
-                       "本轮仅获准修订当前章草稿。已有草稿：优先调用 edit_draft（先 describe 再 invoke；ops 为 1–20 对 oldText/newText，oldText 须在当前草稿正文唯一命中）。",
+                       "本轮仅获准修订当前章草稿。已有草稿：先 `load_skill`（skillId=edit-draft；上下文已有「# 已有草稿局部修订」或【skill:edit-draft】则跳过），按该指南做去 AI 味提醒与写前自检，再调用 edit_draft（先 describe 再 invoke；ops 为 1–20 对 oldText/newText，oldText 须在当前草稿正文唯一命中）。",
+                       "改稿须想起并应用系统提示词《去 AI 味与写作声音》；invoke 前在思考通道自检声口与接缝。",
                        "不要输出梗概/细纲标签；整章重写才用 chapter_workflow 或单独的 <compose-draft>。",
                        "需要资料时调用原生读取工具；不要输出 JSON 封套。",
                      ].join("\n")
@@ -4269,7 +4270,7 @@ export class SynopsisConversationService {
               const headings = { synopsis: "梗概", outline: "细纲", draft: "草稿" } as const
               const titleAuthorized = input.writeScope?.chapterTitle === true
               const protocol = sections.length === 0
-                ? "用普通文本回复讨论。禁止输出任何 <compose-synopsis>/<compose-outline>/<compose-draft> 标签（包括举例、自检或代码围栏）。需要资料时调用原生读取工具；需要 Todo、正文推演、edit_draft、rename_chapter、update_work_metadata 等工具时，只输出 <tool-request> 文本块（name、action，invoke 时再加一行 arguments 单行 JSON），不要自造其他标签。局部改已有草稿请用 edit_draft，不要用 compose-draft 整段重贴。"
+                ? "用普通文本回复讨论。禁止输出任何 <compose-synopsis>/<compose-outline>/<compose-draft> 标签（包括举例、自检或代码围栏）。需要资料时调用原生读取工具；需要 Todo、正文推演、edit_draft、rename_chapter、update_work_metadata 等工具时，只输出 <tool-request> 文本块（name、action，invoke 时再加一行 arguments 单行 JSON），不要自造其他标签。局部改已有草稿：先 load_skill(edit-draft)，再 edit_draft；不要用 compose-draft 整段重贴。"
                 : [sections.length === 3 ? "本轮执行完整构思，一次生成并交齐梗概、细纲和草稿。即使当前文件缺少梗概或细纲，也直接用本次回复中的前置产物完成后两段。宿主校验三段后按顺序写入。生成期间不要声称已保存或已发布。用户已点「开始构思」，本轮禁止再提新的确认问题、禁止改用选项征询，也不要仅输出讨论或计划；缺失的人物、场景细节按已有材料自行合理推定，并把推定写进梗概与细纲。禁止跳过前段直接写 <compose-draft>。" : "本轮仅可交付下列获准产物。",
                     "需要资料时先调用原生读取工具；需要 Todo、edit_draft、rename_chapter、update_work_metadata 等非读取工具时，另起一个 <tool-request> 块（name、action，invoke 时加一行 arguments 单行 JSON），工具请求不能与下列构思写入同回。资料齐全后，在同一回复中按下列顺序交付完整 Markdown。",
                     ...sections.map((section) => `<compose-${section}>\n${headings[section]}\n</compose-${section}>`),
@@ -4277,7 +4278,7 @@ export class SynopsisConversationService {
                       ? ["本轮同时获准改章名：请先单独调用 rename_chapter（title 不含「第N章」前缀），不要只嘴改。"]
                       : []),
                     ...(sections.length === 1 && sections[0] === "draft"
-                      ? ["若当前章已有草稿且只需局部改：可先单独调用 edit_draft，不要与构思标签同回。"]
+                      ? ["若当前章已有草稿且只需局部改：先 load_skill(edit-draft)，再单独调用 edit_draft（不要与构思标签同回）；按该指南做去 AI 味提醒与自检。"]
                       : []),
                   ].join("\n")
               const phaseGuidance = phasePrompt.text.replace(/^输出 JSON：顶层含[^\n]*\n?/mu, "").trimEnd()
