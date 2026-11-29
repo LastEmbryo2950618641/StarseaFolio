@@ -64,6 +64,8 @@ import {
   synopsisConversationSendPayloadSchema,
   synopsisConversationRefreshChoicesPayloadSchema,
   synopsisConversationDiscardLastUserTurnPayloadSchema,
+  synopsisConversationDeleteTurnPayloadSchema,
+  synopsisConversationRestoreTurnPayloadSchema,
   synopsisConversationAcknowledgeBudgetPayloadSchema,
   synopsisConversationStreamPeekPayloadSchema,
   synopsisConversationContextUsagePayloadSchema,
@@ -684,6 +686,27 @@ export class BackendFacade {
           projectId: payload.projectId,
           workspaceRootRef: payload.workspaceRootRef,
           ...(payload.sessionId === undefined ? {} : { sessionId: payload.sessionId }),
+        })
+      }
+      case "synopsis.conversation.deleteTurn": {
+        const payload = synopsisConversationDeleteTurnPayloadSchema.parse(request.payload)
+        const runtime = await this.container.getRuntime(payload.projectId, payload.workspaceRootRef)
+        return runtime.createSynopsisConversationService().deleteTurn({
+          projectId: payload.projectId,
+          workspaceRootRef: payload.workspaceRootRef,
+          ...(payload.sessionId === undefined ? {} : { sessionId: payload.sessionId }),
+          messageId: payload.messageId,
+        })
+      }
+      case "synopsis.conversation.restoreTurn": {
+        const payload = synopsisConversationRestoreTurnPayloadSchema.parse(request.payload)
+        const runtime = await this.container.getRuntime(payload.projectId, payload.workspaceRootRef)
+        return runtime.createSynopsisConversationService().restoreTurn({
+          projectId: payload.projectId,
+          workspaceRootRef: payload.workspaceRootRef,
+          ...(payload.sessionId === undefined ? {} : { sessionId: payload.sessionId }),
+          messageIds: payload.messageIds,
+          contextIds: payload.contextIds,
         })
       }
       case "synopsis.conversation.acknowledgeBudget": {

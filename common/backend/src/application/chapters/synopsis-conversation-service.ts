@@ -20,6 +20,7 @@ import {
   resolveDiscussProceedMode,
   resolveProceedAutonomy,
   resolveProceedNextChapterAutonomy,
+  type SynopsisConversationDeleteTurnResult,
   type SynopsisConversationListResult,
   type SynopsisConversationMessage,
   type SynopsisConversationSendResult,
@@ -343,6 +344,80 @@ export class SynopsisConversationService {
       ...(usage === undefined ? {} : { usage }),
       proceedProgress,
     }
+  }
+
+  private async resolveTurnEditSession(input: Readonly<{
+    projectId: ProjectId
+    sessionId?: string | undefined
+  }>): Promise<SynopsisConversationSession | undefined> {
+    if (input.sessionId === undefined) {
+      return await this.dependencies.conversation.findActiveSession(input.projectId)
+    }
+    const session = await this.dependencies.conversation.findSession(input.sessionId)
+    return session?.projectId === input.projectId ? session : undefined
+  }
+
+  /**
+   * Soft-delete one discuss turn: the clicked bubble, its paired reply, and the
+   * durable discuss-context rows produced in the same turn window. Both stores
+   * keep the rows (hidden) so restoreTurn can give the user a real undo.
+   */
+  public async deleteTurn(input: Readonly<{
+    projectId: ProjectId
+    workspaceRootRef: string
+    sessionId?: string | undefined
+    messageId: string
+  }>): Promise<SynopsisConversationDeleteTurnResult> {
+    const session = await this.resolveTurnEditSession(input)
+    if (session === undefined) throw new SynopsisInvalidStateError("会话不存在或已过期，请刷新后重试")
+    const messages = await this.dependencies.conversation.listMessages(session.sessionId)
+    const index = messages.findIndex((message) => message.messageId === input.messageId)
+    if (index < 0) throw new SynopsisInvalidStateError("这条消息已不存在，请刷新后重试")
+    const target = messages[index]
+    if (target === undefined || target.hidden === true) {
+      throw new SynopsisInvalidStateError("这条消息已被删除，无需重复操作")
+    }
+    if (target.role === "system") throw new SynopsisInvalidStateError("系统消息不能删除")
+    let start = index
+    while (start > 0 && messages[start]?.role !== "user") start -= 1
+    if (messages[start]?.role !== "user") start = index
+    let end = start + 1
+    while (end < messages.length && messages[end]?.role !== "user") end += 1
+    const deletedMessageIds = messages.slice(start, end)
+      .filter((message) => message.role !== "system" && message.hidden !== true)
+      .map((message) => message.messageId)
+    const fromCreatedAtMs = messages[start]?.createdAtMs ?? target.createdAtMs
+    const deletedContextIds = [...await this.dependencies.conversation.listDiscussContextIdsInWindow(
+      session.sessionId,
+      fromCreatedAtMs,
+      messages[end]?.createdAtMs,
+    )]
+    await this.dependencies.conversation.setMessagesHidden(session.sessionId, deletedMessageIds, true)
+    await this.dependencies.conversation.hideDiscussContextMessages(
+      session.sessionId,
+      deletedContextIds,
+      this.dependencies.now(),
+    )
+    return {
+      ...await this.list({ projectId: input.projectId, workspaceRootRef: input.workspaceRootRef }),
+      deletedMessageIds,
+      deletedContextIds,
+    }
+  }
+
+  /** Undo of deleteTurn; only the ids returned by deleteTurn are unhidden. */
+  public async restoreTurn(input: Readonly<{
+    projectId: ProjectId
+    workspaceRootRef: string
+    sessionId?: string | undefined
+    messageIds: readonly string[]
+    contextIds: readonly string[]
+  }>): Promise<SynopsisConversationListResult> {
+    const session = await this.resolveTurnEditSession(input)
+    if (session === undefined) throw new SynopsisInvalidStateError("会话不存在或已过期，请刷新后重试")
+    await this.dependencies.conversation.setMessagesHidden(session.sessionId, [...input.messageIds], false)
+    await this.dependencies.conversation.unhideDiscussContextMessages(session.sessionId, [...input.contextIds])
+    return await this.list({ projectId: input.projectId, workspaceRootRef: input.workspaceRootRef })
   }
 
   public async listInheritedReadEvidence(projectId: ProjectId): Promise<readonly TurnReadEvidence[]> {

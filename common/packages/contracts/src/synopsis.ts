@@ -423,6 +423,13 @@ export const synopsisConversationListResultSchema = z.object({
 })
 export type SynopsisConversationListResult = z.infer<typeof synopsisConversationListResultSchema>
 
+/** Soft-deleted turn: ids are returned so the UI can offer a real undo. */
+export const synopsisConversationDeleteTurnResultSchema = synopsisConversationListResultSchema.extend({
+  deletedMessageIds: z.array(idSchema),
+  deletedContextIds: z.array(idSchema),
+})
+export type SynopsisConversationDeleteTurnResult = z.infer<typeof synopsisConversationDeleteTurnResultSchema>
+
 export const synopsisConversationStartResultSchema = z.object({
   session: synopsisConversationSessionSchema,
   messages: z.array(synopsisConversationMessageSchema),

@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
-import { Bot, ChevronDown, ChevronRight, Ellipsis, FileText, Globe, ListTodo, Loader2, Play, Send, Settings2, Sparkles, Square, Terminal, UserRound, X } from "lucide-react"
+import { Bot, ChevronDown, ChevronRight, Ellipsis, FileText, Globe, ListTodo, Loader2, Play, Send, Settings2, Sparkles, Square, Terminal, Trash2, UserRound, X } from "lucide-react"
 import { CachedMarkdown } from "./CachedMarkdown.js"
 import {
   truncateThinkingForLiveRender,
@@ -165,6 +165,7 @@ type Props = Readonly<{
   }>): Promise<void>
   onStop?(): Promise<void>
   onRefreshChoices(messageId: string): Promise<void>
+  onDeleteTurn?(messageId: string): Promise<void>
   onPromoteStaging(): Promise<void>
   onRejectStagingPromote?(proposalIds: readonly string[]): Promise<void>
   onStartTurn(): void
@@ -210,6 +211,16 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
   }, [props.stream?.proceedProgress])
   const [focusUnfilled, setFocusUnfilled] = useState(false)
   const [choicesRefreshing, setChoicesRefreshing] = useState(false)
+  const [deletingMessageId, setDeletingMessageId] = useState<string>()
+  const deleteTurn = useCallback(async (messageId: string): Promise<void> => {
+    if (props.onDeleteTurn === undefined) return
+    setDeletingMessageId(messageId)
+    try {
+      await props.onDeleteTurn(messageId)
+    } finally {
+      setDeletingMessageId(undefined)
+    }
+  }, [props.onDeleteTurn])
   const [footerCollapse, setFooterCollapse] = useState<CreationDeskFooterCollapse>(() => loadCreationDeskFooterCollapse())
   const [historyExpanded, setHistoryExpanded] = useState(false)
   useEffect(() => {
@@ -522,6 +533,8 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
                   novelSubcategoryRules={props.novelSubcategoryRules}
                   proseRules={props.proseRules}
                   onRefreshChoices={refreshChoices}
+                  onDeleteTurn={props.onDeleteTurn === undefined ? undefined : deleteTurn}
+                  deleting={deletingMessageId === message.messageId}
                   onFocusComposer={focusComposer}
                   {...(props.onOpenSettingsLineage === undefined
                     ? {}
@@ -1241,6 +1254,8 @@ const CreationDeskMessage = memo(function CreationDeskMessage(props: Readonly<{
   novelSubcategoryRules: readonly string[]
   proseRules: readonly string[]
   onRefreshChoices(messageId: string): Promise<void>
+  onDeleteTurn?: ((messageId: string) => Promise<void>) | undefined
+  deleting?: boolean | undefined
   onFocusComposer(): void
   onOpenSettingsLineage?(): void
 }>): React.JSX.Element {
@@ -1293,7 +1308,20 @@ const CreationDeskMessage = memo(function CreationDeskMessage(props: Readonly<{
       {message.role === "user" ? <UserRound size={16} /> : <Bot size={16} />}
     </div>
     <div className="creation-desk-message-body">
-      <header>{message.role === "user" ? "你" : "Agent"}</header>
+      <header>
+        <span>{message.role === "user" ? "你" : "Agent"}</span>
+        {props.onDeleteTurn === undefined || message.role === "system" ? null : <button
+          type="button"
+          className="creation-desk-message-delete"
+          title="删除这轮对话（可从底部提示撤销）"
+          aria-label={`删除这轮对话（${message.role === "user" ? "你" : "Agent"}）`}
+          data-testid="creation-desk-delete-turn"
+          disabled={props.deleting === true || props.busy || props.running}
+          onClick={() => { void props.onDeleteTurn?.(message.messageId) }}
+        >
+          <Trash2 size={13} />
+        </button>}
+      </header>
       {ingestFailureSuperseded
         ? <p className="creation-desk-message-superseded" role="status">
             已从右侧「章节入库」继续重试；以下为历史失败记录，请以右侧进度与最新回复为准。

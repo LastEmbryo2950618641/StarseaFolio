@@ -388,6 +388,36 @@ export class SqliteSynopsisConversationRepository {
     return ids.length
   }
 
+  /** Soft-delete / restore conversation bubbles. Tool chains live on the same row. */
+  public async setMessagesHidden(
+    sessionId: string,
+    messageIds: readonly string[],
+    hidden: boolean,
+  ): Promise<void> {
+    if (messageIds.length === 0) return
+    await this.database.updateTable("synopsis_conversation_messages")
+      .set({ hidden: hidden ? 1 : 0 })
+      .where("session_id", "=", sessionId)
+      .where("id", "in", [...messageIds])
+      .execute()
+  }
+
+  /** Raw discuss-context ids created inside a turn window, including already-hidden rows. */
+  public async listDiscussContextIdsInWindow(
+    sessionId: string,
+    fromCreatedAtMs: number,
+    toCreatedAtMs: number | undefined,
+  ): Promise<readonly string[]> {
+    let query = this.database.selectFrom("synopsis_discuss_context_messages")
+      .select("id")
+      .where("session_id", "=", sessionId)
+      .where("hidden_at", "is", null)
+      .where("created_at_ms", ">=", fromCreatedAtMs)
+    if (toCreatedAtMs !== undefined) query = query.where("created_at_ms", "<", toCreatedAtMs)
+    const rows = await query.orderBy("sequence_no", "asc").execute()
+    return rows.map((row) => row.id)
+  }
+
   public async appendMessage(input: Readonly<{
     messageId: string
     projectId: ProjectId
@@ -565,6 +595,17 @@ export class SqliteSynopsisConversationRepository {
       .where("session_id", "=", sessionId)
       .where("id", "in", [...messageIds])
       .where("hidden_at", "is", null)
+      .execute()
+  }
+
+  /** Undo counterpart of hideDiscussContextMessages; only clears ids we hid. */
+  public async unhideDiscussContextMessages(sessionId: string, messageIds: readonly string[]): Promise<void> {
+    if (messageIds.length === 0) return
+    await this.database.updateTable("synopsis_discuss_context_messages")
+      .set({ hidden_at: null })
+      .where("session_id", "=", sessionId)
+      .where("id", "in", [...messageIds])
+      .where("hidden_at", "is not", null)
       .execute()
   }
 

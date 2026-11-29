@@ -171,6 +171,7 @@ type Props = Readonly<{
   }>): Promise<void>
   onSynopsisStop?(): Promise<void>
   onSynopsisRefreshChoices(messageId: string): Promise<void>
+  onSynopsisDeleteTurn?(messageId: string): Promise<void>
   onPromoteStaging(): Promise<void>
   onPromoteDraftToBody?(): Promise<void>
   onRejectStagingPromote?(proposalIds: readonly string[]): Promise<void>
@@ -276,6 +277,9 @@ export function EditorArea(props: Props): React.JSX.Element {
           ? {}
           : { onStop: props.onSynopsisStop })}
         onRefreshChoices={props.onSynopsisRefreshChoices}
+        {...(props.onSynopsisDeleteTurn === undefined
+          ? {}
+          : { onDeleteTurn: props.onSynopsisDeleteTurn })}
         onPromoteStaging={props.onPromoteStaging}
         {...(props.onPromoteDraftToBody === undefined
           ? {}

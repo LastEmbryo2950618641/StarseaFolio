@@ -17,6 +17,7 @@ import type {
   RevisionDraftVersion,
   RevisionDraftVersionListResult,
   ResolvedChapter,
+  SynopsisConversationDeleteTurnResult,
   SynopsisConversationListResult,
   SynopsisConversationMessage,
   SynopsisConversationSendResult,
@@ -122,6 +123,13 @@ type PendingGraphLoad = Readonly<{
   reason: "continue" | "retry"
 }>
 
+type DeletedTurnUndo = Readonly<{
+  projectId: string
+  sessionId: string
+  deletedMessageIds: readonly string[]
+  deletedContextIds: readonly string[]
+}>
+
 export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean }> = {}): React.JSX.Element {
   const [mobilePane, setMobilePane] = useState<MobileWorkbenchPane>("editor")
   const [project, setProject] = useState<OpenProject | undefined>(browserDemoProject)
@@ -224,6 +232,12 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
   const dismissedWorkspaceIssueKeysRef = useRef(new Set<string>())
   const [synopsisBudgetWarning, setSynopsisBudgetWarning] = useState<SynopsisConversationBudgetAdvisory>()
   const [postCommitNotice, setPostCommitNotice] = useState<string>()
+  const [deletedTurnUndo, setDeletedTurnUndo] = useState<DeletedTurnUndo>()
+  useEffect(() => {
+    if (deletedTurnUndo === undefined) return
+    const timer = window.setTimeout(() => setDeletedTurnUndo(undefined), 12_000)
+    return () => window.clearTimeout(timer)
+  }, [deletedTurnUndo])
   const [progressReviewOpen, setProgressReviewOpen] = useState(false)
   const [pendingReviewCount, setPendingReviewCount] = useState(0)
   const [pendingGraphLoad, setPendingGraphLoad] = useState<PendingGraphLoad>()
@@ -2183,6 +2197,48 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
     }
   }
 
+  const deleteSynopsisTurn = async (messageId: string): Promise<void> => {
+    if (project === undefined) return
+    const target = synopsisConversation.messages.find((message) => message.messageId === messageId)
+    if (target === undefined) return
+    setError(undefined)
+    try {
+      const deleted = await invokeBackend<SynopsisConversationDeleteTurnResult>("synopsis.conversation.deleteTurn", {
+        projectId: project.projectId,
+        workspaceRootRef: project.workspaceRootRef,
+        sessionId: target.sessionId,
+        messageId,
+      })
+      setSynopsisConversation(deleted)
+      setDeletedTurnUndo({
+        projectId: project.projectId,
+        sessionId: target.sessionId,
+        deletedMessageIds: deleted.deletedMessageIds,
+        deletedContextIds: deleted.deletedContextIds,
+      })
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    }
+  }
+
+  const restoreSynopsisTurn = async (): Promise<void> => {
+    if (project === undefined || deletedTurnUndo?.projectId !== project.projectId) return
+    setError(undefined)
+    try {
+      const restored = await invokeBackend<SynopsisConversationListResult>("synopsis.conversation.restoreTurn", {
+        projectId: project.projectId,
+        workspaceRootRef: project.workspaceRootRef,
+        sessionId: deletedTurnUndo.sessionId,
+        messageIds: deletedTurnUndo.deletedMessageIds,
+        contextIds: deletedTurnUndo.deletedContextIds,
+      })
+      setSynopsisConversation(restored)
+      setDeletedTurnUndo(undefined)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    }
+  }
+
   const promoteStaging = async (): Promise<void> => {
     if (project === undefined) return
     setError(undefined)
@@ -3551,6 +3607,20 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
           onConfirm={() => { settlePromptSaveConfirmation(true) }}
           onCancel={() => { settlePromptSaveConfirmation(false) }}
         />}
+    {deletedTurnUndo === undefined ? null : <div className="post-commit-notice" role="status" data-testid="deleted-turn-undo">
+      <span>已删除这轮对话及其思考、工具链记录，并从其后的模型上下文中移除。</span>
+      <div>
+        <button type="button" onClick={() => { void restoreSynopsisTurn(); }}>撤销删除</button>
+        <button
+          type="button"
+          className="post-commit-notice-close"
+          aria-label="关闭"
+          onClick={() => { setDeletedTurnUndo(undefined) }}
+        >
+          <X size={14} />
+        </button>
+      </div>
+    </div>}
     {postCommitNotice === undefined ? null : <div className="post-commit-notice" role="status">
       <span>{postCommitNotice}</span>
       <div>
@@ -3765,6 +3835,7 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
           }}
           onSynopsisStop={stopSynopsisMessage}
           onSynopsisRefreshChoices={refreshSynopsisChoices}
+          onSynopsisDeleteTurn={deleteSynopsisTurn}
           onPromoteStaging={promoteStaging}
           onPromoteDraftToBody={promoteDiscussDraftToBody}
           onRejectStagingPromote={rejectStagingPromote}

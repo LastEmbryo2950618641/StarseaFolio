@@ -1063,6 +1063,10 @@ async function demoInvoke(method: BackendMethod, payload: unknown): Promise<unkn
       return { messages: [] }
     case "synopsis.conversation.discardLastUserTurn":
       return { messages: [] }
+    case "synopsis.conversation.deleteTurn":
+      return { messages: [], deletedMessageIds: [], deletedContextIds: [] }
+    case "synopsis.conversation.restoreTurn":
+      return { messages: [] }
     case "synopsis.conversation.setFocus":
       return { messages: [] }
     case "synopsis.conversation.acknowledgeBudget":

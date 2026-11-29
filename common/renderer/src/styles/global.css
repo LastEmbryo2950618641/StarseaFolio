@@ -6272,10 +6272,39 @@ a.project-rail-download {
 .creation-desk-message.user .creation-desk-message-avatar { background: var(--accent-soft); color: var(--accent); }
 .creation-desk-message.assistant .creation-desk-message-avatar { background: var(--success-soft); color: var(--success); }
 .creation-desk-message-body header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 11px;
   font-weight: 700;
   color: var(--text-muted);
   margin-bottom: 6px;
+}
+.creation-desk-message-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms ease, color 120ms ease, background 120ms ease;
+}
+.creation-desk-message:hover .creation-desk-message-delete,
+.creation-desk-message-delete:focus-visible {
+  opacity: 1;
+}
+.creation-desk-message-delete:hover {
+  color: #e5484d;
+  background: var(--bg-hover);
+}
+.creation-desk-message-delete:disabled {
+  opacity: 0;
+  cursor: default;
 }
 .creation-desk-message-body p {
   margin: 0;

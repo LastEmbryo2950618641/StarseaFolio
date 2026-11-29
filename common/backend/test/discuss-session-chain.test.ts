@@ -3,7 +3,12 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { PROTOCOL_VERSION } from "@starseafolio/contracts"
+import {
+  PROTOCOL_VERSION,
+  type SynopsisConversationDeleteTurnResult,
+  type SynopsisConversationListResult,
+  type SynopsisConversationSendResult,
+} from "@starseafolio/contracts"
 import { afterEach, describe, expect, it } from "vitest"
 
 import {
@@ -585,6 +590,77 @@ describe("discuss session chain", () => {
           && message.content?.startsWith("【skill-pack:synopsis_discuss】") === true)
         expect(firstTurnMessages.length).toBeGreaterThanOrEqual(2)
         expect(stored.filter((message) => message.kind === "author_bracket").length).toBeGreaterThan(0)
+      } finally {
+        await database.destroy()
+      }
+    } finally {
+      await harness.container.close()
+    }
+  }, 20_000)
+
+  it("soft-deletes one discuss turn with its tool chain and context, then restores it", async () => {
+    const harness = await openChapterHarness("Discuss Turn Delete")
+    temporaryDirectories.push(harness.root)
+    try {
+      await invoke(harness, "synopsis.conversation.start", {
+        projectId: harness.projectId,
+        workspaceRootRef: harness.workspaceRootRef,
+      })
+      const first = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.send", {
+        projectId: harness.projectId,
+        workspaceRootRef: harness.workspaceRootRef,
+        message: "第一轮：从雨夜站台开始",
+      })
+      const second = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.send", {
+        projectId: harness.projectId,
+        workspaceRootRef: harness.workspaceRootRef,
+        message: "第二轮：把雨声压低一些",
+      })
+      const allMessages = [...first.messages, ...second.messages]
+      const firstUser = allMessages.find((message) => message.role === "user"
+        && message.content === "第一轮：从雨夜站台开始")
+      const secondUser = allMessages.find((message) => message.role === "user"
+        && message.content === "第二轮：把雨声压低一些")
+      const firstAssistant = first.messages.find((message) => message.role === "assistant" && message.hidden !== true
+        && message.sessionId === firstUser?.sessionId && message.createdAtMs > (firstUser?.createdAtMs ?? Infinity))
+      expect(firstUser).toBeDefined()
+      expect(firstAssistant).toBeDefined()
+      expect(secondUser).toBeDefined()
+
+      const deleted = await invoke<SynopsisConversationDeleteTurnResult>(harness, "synopsis.conversation.deleteTurn", {
+        projectId: harness.projectId,
+        workspaceRootRef: harness.workspaceRootRef,
+        messageId: firstAssistant?.messageId as string,
+      })
+      expect(deleted.deletedMessageIds).toContain(firstUser?.messageId)
+      expect(deleted.deletedMessageIds).toContain(firstAssistant?.messageId)
+      expect(deleted.deletedMessageIds).not.toContain(secondUser?.messageId)
+      expect(deleted.deletedContextIds.length).toBeGreaterThan(0)
+      expect(deleted.messages.find((message) => message.messageId === firstUser?.messageId)?.hidden).toBe(true)
+      expect(deleted.messages.find((message) => message.messageId === secondUser?.messageId)?.hidden).not.toBe(true)
+
+      const database = await openProjectDatabase(join(
+        harness.applicationDataRoot,
+        "projects",
+        harness.projectId,
+        "project.sqlite",
+      ))
+      try {
+        const repository = new SqliteSynopsisConversationRepository(database)
+        const visibleContext = await repository.listDiscussContextMessages(second.session?.sessionId as string)
+        const visibleIds = new Set(visibleContext.map((message) => message.messageId))
+        expect(deleted.deletedContextIds.every((id) => !visibleIds.has(id))).toBe(true)
+
+        const restored = await invoke<SynopsisConversationListResult>(harness, "synopsis.conversation.restoreTurn", {
+          projectId: harness.projectId,
+          workspaceRootRef: harness.workspaceRootRef,
+          messageIds: deleted.deletedMessageIds,
+          contextIds: deleted.deletedContextIds,
+        })
+        expect(restored.messages.find((message) => message.messageId === firstUser?.messageId)?.hidden).not.toBe(true)
+        const restoredContext = await repository.listDiscussContextMessages(second.session?.sessionId as string)
+        const restoredIds = new Set(restoredContext.map((message) => message.messageId))
+        expect(deleted.deletedContextIds.every((id) => restoredIds.has(id))).toBe(true)
       } finally {
         await database.destroy()
       }

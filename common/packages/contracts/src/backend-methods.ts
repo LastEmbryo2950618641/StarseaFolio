@@ -69,6 +69,8 @@ export const backendMethodValues = [
   "synopsis.conversation.send",
   "synopsis.conversation.refreshChoices",
   "synopsis.conversation.discardLastUserTurn",
+  "synopsis.conversation.deleteTurn",
+  "synopsis.conversation.restoreTurn",
   "synopsis.conversation.acknowledgeBudget",
   "synopsis.conversation.streamPeek",
   "synopsis.conversation.contextUsage",

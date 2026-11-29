@@ -430,6 +430,17 @@ export const synopsisConversationDiscardLastUserTurnPayloadSchema = projectSetti
 export type SynopsisConversationDiscardLastUserTurnPayload = z.infer<
   typeof synopsisConversationDiscardLastUserTurnPayloadSchema
 >
+export const synopsisConversationDeleteTurnPayloadSchema = projectSettingsReadPayloadSchema.extend({
+  messageId: idSchema,
+  sessionId: idSchema.optional(),
+})
+export type SynopsisConversationDeleteTurnPayload = z.infer<typeof synopsisConversationDeleteTurnPayloadSchema>
+export const synopsisConversationRestoreTurnPayloadSchema = projectSettingsReadPayloadSchema.extend({
+  sessionId: idSchema.optional(),
+  messageIds: z.array(idSchema).max(1_000),
+  contextIds: z.array(idSchema).max(4_000),
+})
+export type SynopsisConversationRestoreTurnPayload = z.infer<typeof synopsisConversationRestoreTurnPayloadSchema>
 export const synopsisConversationStreamPeekPayloadSchema = projectSettingsReadPayloadSchema.extend({
   sessionId: idSchema.optional(),
 })
@@ -829,6 +840,8 @@ export const backendPayloadSchemas = {
   "synopsis.conversation.send": synopsisConversationSendPayloadSchema,
   "synopsis.conversation.refreshChoices": synopsisConversationRefreshChoicesPayloadSchema,
   "synopsis.conversation.discardLastUserTurn": synopsisConversationDiscardLastUserTurnPayloadSchema,
+  "synopsis.conversation.deleteTurn": synopsisConversationDeleteTurnPayloadSchema,
+  "synopsis.conversation.restoreTurn": synopsisConversationRestoreTurnPayloadSchema,
   "synopsis.conversation.acknowledgeBudget": synopsisConversationAcknowledgeBudgetPayloadSchema,
   "synopsis.conversation.streamPeek": synopsisConversationStreamPeekPayloadSchema,
   "synopsis.conversation.contextUsage": synopsisConversationContextUsagePayloadSchema,
