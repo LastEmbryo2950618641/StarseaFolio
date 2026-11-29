@@ -47,6 +47,7 @@ import {
   type AgentTimelineSegment,
 } from "./agent-timeline.js"
 import {
+  formatSynopsisRunningSegmentLabel,
   formatSynopsisToolRunCall,
   formatSynopsisToolRunStatus,
 } from "./tool-run-label.js"
@@ -1628,7 +1629,7 @@ function renderAgentProcessSegment(input: Readonly<{
   }
   if (segment.kind === "running") {
     const active = segment.items.some((item) => item.status === "running")
-    const noun = streaming && active ? "running" : "run"
+    const noun = formatSynopsisRunningSegmentLabel(segment.items, { streaming })
     return <details
       key={`running-${String(segment.round)}-${String(index)}`}
       className="agent-stream-block running"

@@ -7533,6 +7533,22 @@ function summarizeSynopsisToolRunResult(result: Record<string, unknown>): string
     return message.length === 0 ? "tool_failed" : truncateToolRunSummary(message)
   }
   if (status === "described") return "described"
+  if (status === "skill_loaded") {
+    const skillId = typeof result.skillId === "string" && result.skillId.trim().length > 0
+      ? result.skillId.trim()
+      : undefined
+    const payload = result.result
+    const name = payload !== null && typeof payload === "object" && !Array.isArray(payload)
+      && typeof (payload as Record<string, unknown>).name === "string"
+      && String((payload as Record<string, unknown>).name).trim().length > 0
+      ? String((payload as Record<string, unknown>).name).trim()
+      : undefined
+    if (skillId !== undefined && name !== undefined && name !== skillId) {
+      return `已加载 skill：${skillId}（${name}）`
+    }
+    if (skillId !== undefined) return `已加载 skill：${skillId}`
+    return "已加载 skill"
+  }
   if (status === "bash_completed") {
     const payload = result.result
     if (payload !== null && typeof payload === "object" && !Array.isArray(payload)) {

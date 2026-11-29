@@ -11,8 +11,22 @@ export function formatSynopsisToolRunCall(run: Readonly<{
   action: "describe" | "invoke"
   arguments?: string | undefined
 }>): string {
-  if (run.action === "describe") return `run(${run.name}, action=describe)`
+  if (run.action === "describe") {
+    if (run.name === "load_skill") {
+      const skillId = extractLoadSkillId(run.arguments)
+      return skillId === undefined
+        ? "load_skill(action=describe)"
+        : `load_skill(${skillId}, action=describe)`
+    }
+    return `run(${run.name}, action=describe)`
+  }
   const parsed = tryParseArgs(run.arguments)
+  if (run.name === "load_skill") {
+    const skillId = stringField(parsed, "skillId")
+    const withRefs = parsed?.includeReferences === true
+    if (skillId === undefined) return "load_skill()"
+    return withRefs ? `load_skill(${skillId}, includeReferences=true)` : `load_skill(${skillId})`
+  }
   if (run.name === "bash") {
     const command = stringField(parsed, "command") ?? (run.arguments?.trim() || "")
     const cwd = stringField(parsed, "cwd")
@@ -33,6 +47,39 @@ export function formatSynopsisToolRunStatus(run: Pick<SynopsisConversationStream
   if (run.status === "running") return "执行中"
   if (run.status === "failed") return "失败"
   return "完成"
+}
+
+/** Collapsed run-block title: show load_skill target when every item is load_skill. */
+export function formatSynopsisRunningSegmentLabel(
+  items: readonly Readonly<{
+    name: string
+    action: "describe" | "invoke"
+    arguments?: string | undefined
+    status: SynopsisConversationStreamRun["status"]
+  }>[],
+  options?: Readonly<{ streaming?: boolean }>,
+): string {
+  const streaming = options?.streaming === true
+  const active = items.some((item) => item.status === "running")
+  if (items.length > 0 && items.every((item) => item.name === "load_skill")) {
+    const ids = [...new Set(items
+      .map((item) => extractLoadSkillId(item.arguments))
+      .filter((id): id is string => id !== undefined))]
+    if (ids.length === 1) {
+      return streaming && active ? `loading skill · ${ids[0]}` : `loaded skill · ${ids[0]}`
+    }
+    if (ids.length > 1) {
+      return streaming && active
+        ? `loading skills · ${ids.join(", ")}`
+        : `loaded skills · ${ids.join(", ")}`
+    }
+    return streaming && active ? "loading skill" : "loaded skill"
+  }
+  return streaming && active ? "running" : "run"
+}
+
+export function extractLoadSkillId(raw: string | undefined): string | undefined {
+  return stringField(tryParseArgs(raw), "skillId")
 }
 
 function tryParseArgs(raw: string | undefined): Record<string, unknown> | undefined {
