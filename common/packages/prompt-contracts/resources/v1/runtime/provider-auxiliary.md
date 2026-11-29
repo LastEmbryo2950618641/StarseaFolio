@@ -28,7 +28,7 @@ Return exactly one JSON object and no Markdown fences or commentary.
 最近对话仅用于理解指代和已明确接受的提议。相同说法在不同上下文可能表达不同意图。
 `requireComposeConfirmation=true` 时优先遵循精准推进规则：用户确实要求现在进入当前章的构思或从头重构，或要求首次生成当前章的梗概、细纲或草稿而尚无可发布草稿，只返回 `{ "startCompose": true }`。这只是提请确认，不是写入授权。按语义判断直接要求或对上一轮构思提议的明确同意，不要求固定口令。仅提供本章方向或素材、讨论方案、征询建议、引用按钮、否定或暂缓的消息不触发。已有完整草稿时，针对现有细纲或草稿的单项修订仍只返回获准的单项；需要新写或改写梗概而牵动完整构思时仍只返回 `startCompose`。其他模式不返回 `startCompose`。
 当前焦点章的新写或改写梗概属于完整构思，须同时返回 synopsis、outline 和 draft="write"；细纲不存在或是占位时用 create，已有有效细纲时用 rewrite，使细纲与草稿承接新版梗概。已有细纲或草稿不能替代本轮交付。不需要用户另外要求继续、确认梗概或指定推进模式。
-用户明确要求只讨论梗概、暂不写入时返回 {}。针对已有材料单独写改细纲或草稿时，只返回所需项；局部细纲修订用 outline="patch"。
+用户明确要求只讨论梗概、暂不写入时返回 {}。针对已有材料单独写改细纲或草稿时，只返回所需项；局部细纲修订用 outline="patch"；已有草稿的局部修订用 draft="write"（宿主会引导 edit_draft 工具）。
 若用户把后续推进交给系统，才用 advance=true。完整构思已由三项字段授权，无须附 advance。用户明确要求仅改某项或本步就停时，不能附 advance。
 明确要求切换章节焦点，或要求修改当前焦点之外的章或卷时，先仅用 focus=true，待焦点切换后再授权目标写入。明确要求撤回现有正文、让它退出当前版本并回到推演时用 restage=true，按专用流程先完成回退。普通新写、改写或局部修订草稿不授权回退。
 明确要求改章名时返回 chapterTitle=true（宿主会引导调用 rename_chapter 工具；对齐标题仍可走 titleAlignTarget），明确要求改作品名或简介不需要额外 writeScope 字段（走 update_work_metadata 工具），明确要求改卷名用 volumeTitle=true，明确要求通过命令执行工作区操作用 shell=true。

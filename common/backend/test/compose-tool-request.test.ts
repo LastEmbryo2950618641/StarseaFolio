@@ -37,7 +37,7 @@ describe("compose tool request protocol", () => {
       .toThrow(/arguments/u)
   })
 
-  it("accepts rename_chapter and update_work_metadata", () => {
+  it("accepts rename_chapter, update_work_metadata and edit_draft", () => {
     expect(parseComposeToolRequest([
       "<tool-request>",
       "name: rename_chapter",
@@ -52,5 +52,12 @@ describe("compose tool request protocol", () => {
     expect(parseComposeToolRequest(
       '<tool-request>\nname: update_work_metadata\naction: describe\n</tool-request>',
     ).toolRequest).toEqual({ name: "update_work_metadata", action: "describe" })
+    expect(parseComposeToolRequest([
+      "<tool-request>",
+      "name: edit_draft",
+      "action: invoke",
+      'arguments: {"ops":[{"oldText":"a","newText":"b"}]}',
+      "</tool-request>",
+    ].join("\n")).toolRequest).toMatchObject({ name: "edit_draft", action: "invoke" })
   })
 })

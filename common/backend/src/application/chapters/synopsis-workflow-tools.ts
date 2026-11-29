@@ -141,10 +141,21 @@ export type SynopsisUpdateWorkMetadataResult = Readonly<{
   workDisplayName?: string
   workDescription?: string
 }>
+export type SynopsisEditDraftOp = Readonly<{ oldText: string; newText: string }>
+export type SynopsisEditDraftInput = SynopsisToolContext & Readonly<{
+  ops: readonly SynopsisEditDraftOp[]
+  heading?: string
+  baseDigest?: string
+}>
+export type SynopsisEditDraftResult = SynopsisWorkflowToolResult & Readonly<{
+  appliedCount: number
+  notices: readonly string[]
+}>
 export type SynopsisWorkflowToolCallbacks = Readonly<{
   updateCharacter?: (input: SynopsisToolContext & { update: CharacterUpdate }) => Promise<{ relativePath: string; content: string }>
   renameChapter?: (input: SynopsisRenameChapterInput) => Promise<SynopsisRenameChapterResult>
   updateWorkMetadata?: (input: SynopsisUpdateWorkMetadataInput) => Promise<SynopsisUpdateWorkMetadataResult>
+  editDraft?: (input: SynopsisEditDraftInput) => Promise<SynopsisEditDraftResult>
   executeWorkflowTool?: (input: SynopsisWorkflowToolInput) => Promise<SynopsisWorkflowToolResult>
   publishDraft?: (input: SynopsisPublishDraftInput) => Promise<SynopsisPublishDraftResult>
   restageChapter?: (input: SynopsisRestageInput) => Promise<SynopsisRestageResult>
@@ -160,6 +171,7 @@ export type SynopsisToolName =
   | "character_update"
   | "rename_chapter"
   | "update_work_metadata"
+  | "edit_draft"
   | "chapter_workflow"
   | "publish_draft"
   | "restage_chapter"
@@ -206,6 +218,14 @@ const descriptions = {
       description: renderRuntimePrompt("discuss-tools", "update-work-metadata-parameter-description"),
     },
     writingGuide: renderRuntimePrompt("discuss-tools", "update-work-metadata-guide"),
+  },
+  edit_draft: {
+    parameters: {
+      ops: renderRuntimePrompt("discuss-tools", "edit-draft-parameter-ops"),
+      heading: renderRuntimePrompt("discuss-tools", "edit-draft-parameter-heading"),
+      baseDigest: renderRuntimePrompt("discuss-tools", "edit-draft-parameter-base-digest"),
+    },
+    writingGuide: renderRuntimePrompt("discuss-tools", "edit-draft-guide"),
   },
   chapter_workflow: {
     parameters: {
@@ -288,6 +308,7 @@ function callbackForTool(
   if (name === "update_work_metadata") {
     return callbacks.updateWorkMetadata as ((input: never) => Promise<unknown>) | undefined
   }
+  if (name === "edit_draft") return callbacks.editDraft as ((input: never) => Promise<unknown>) | undefined
   if (name === "chapter_workflow") return callbacks.executeWorkflowTool as ((input: never) => Promise<unknown>) | undefined
   if (name === "publish_draft") return callbacks.publishDraft as ((input: never) => Promise<unknown>) | undefined
   if (name === "restage_chapter") return callbacks.restageChapter as ((input: never) => Promise<unknown>) | undefined
@@ -321,6 +342,11 @@ export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, ar
         name: "update_work_metadata", displayName: "作品元数据",
         definition: renderRuntimePrompt("discuss-tools", "update-work-metadata-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "update-work-metadata-scenario"),
+      }]),
+      ...(callbacks.editDraft === undefined ? [] : [{
+        name: "edit_draft", displayName: "草稿局部修订",
+        definition: renderRuntimePrompt("discuss-tools", "edit-draft-definition"),
+        scenario: renderRuntimePrompt("discuss-tools", "edit-draft-scenario"),
       }]),
       ...(callbacks.executeWorkflowTool === undefined ? [] : [{
         name: "chapter_workflow",
@@ -448,6 +474,26 @@ function optionalPositiveIntArray(value: unknown): readonly number[] | undefined
   return sequences
 }
 
+function requiredDraftEditOps(raw: unknown): SynopsisEditDraftOp[] {
+  if (!Array.isArray(raw) || raw.length === 0) throw new Error("ops 必须为非空数组")
+  if (raw.length > 20) throw new Error("ops 最多 20 条")
+  const ops: SynopsisEditDraftOp[] = []
+  for (const [index, item] of raw.entries()) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(`ops[${String(index)}] 必须为对象`)
+    }
+    const record = item as Record<string, unknown>
+    if (typeof record.oldText !== "string" || record.oldText.length === 0) {
+      throw new Error(`ops[${String(index)}].oldText 必须为非空字符串`)
+    }
+    if (typeof record.newText !== "string") {
+      throw new Error(`ops[${String(index)}].newText 必须为字符串`)
+    }
+    ops.push({ oldText: record.oldText, newText: record.newText })
+  }
+  return ops
+}
+
 function requiredTodos(raw: unknown): SynopsisConversationTodo[] {
   if (!Array.isArray(raw) || raw.length === 0) throw new Error("todos 必须为非空数组")
   const todos: SynopsisConversationTodo[] = []
@@ -538,6 +584,18 @@ export async function executeSynopsisTool(input: Readonly<{
       })
       context.signal?.throwIfAborted()
       return { ...envelope, status: "work_metadata_updated", result }
+    }
+    if (request.name === "edit_draft") {
+      const args = parseArguments(request.arguments, ["ops", "heading", "baseDigest"])
+      if (callbacks.editDraft === undefined) throw new Error("草稿局部修订工具不可用")
+      const result = await callbacks.editDraft({
+        ...context,
+        ops: requiredDraftEditOps(args.ops),
+        ...(args.heading === undefined ? {} : { heading: requiredText(args, "heading") }),
+        ...(args.baseDigest === undefined ? {} : { baseDigest: requiredText(args, "baseDigest") }),
+      })
+      context.signal?.throwIfAborted()
+      return { ...envelope, status: "draft_edited", result }
     }
     if (request.name === "chapter_workflow") {
       const args = parseArguments(request.arguments, ["userInput", "heading", "chapterSequences"])

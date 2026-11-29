@@ -1,3 +1,5 @@
+import { Clock3 } from "lucide-react"
+
 type Props = Readonly<{
   waitTimeoutMs: number
   elapsedMs: number
@@ -11,13 +13,14 @@ export function BackendWaitTimeoutDialog(props: Props): React.JSX.Element {
   const elapsedMinutes = Math.max(1, Math.round(props.elapsedMs / 60_000))
   return <div className="dialog-backdrop" role="presentation">
     <section
-      className="work-name-prompt-dialog"
+      className="work-name-prompt-dialog backend-wait-timeout-dialog"
       role="dialog"
       aria-modal="true"
       aria-labelledby="backend-wait-timeout-title"
       data-testid="backend-wait-timeout-dialog"
     >
       <header>
+        <span className="work-name-prompt-icon" aria-hidden="true"><Clock3 size={16} /></span>
         <div>
           <strong id="backend-wait-timeout-title">仍在等待 Agent 响应</strong>
           <small>已等待约 {elapsedMinutes} 分钟</small>

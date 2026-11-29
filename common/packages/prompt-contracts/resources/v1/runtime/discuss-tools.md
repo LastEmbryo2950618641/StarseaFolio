@@ -20,6 +20,10 @@
 
 【update_work_metadata】更新整部作品的显示名（title）和/或简介（description，最多 300 字）。至少提供其一。这不是章名；章名用 rename_chapter。用户要求起书名、改书名或改简介时必须调用本工具；不要只嘴改，也不要用 bash 改项目配置。
 
+## edit-draft-guide
+
+【edit_draft】在**已有**当前焦点章草稿上做局部修订。ops 为 1–20 对 exact search/replace（oldText 必须在当前草稿正文中唯一命中；删除时 newText 为空字符串）。可选 heading 改草稿标题；可选 baseDigest 与当前草稿正文 digest 对齐防冲突。宿主会追加新草稿版本，不覆盖历史版本。没有草稿时不要调用本工具：先用 chapter_workflow 或完整构思的 `<compose-draft>` 生成。整章重写也优先 chapter_workflow / `<compose-draft>`，不要硬凑大量 patch。
+
 ## chapter-workflow-guide
 
 【正文推演工具】把情节推演成**草稿**（不是正式正文）。默认作用于焦点章。userInput 写清事件、人物动机、因果与信息边界、场景起止、预期结局和要改进之处；必须先有当前章有效的剧情梗概、细纲和人物准备，再参考这些材料及证据；梗概确认状态不作为门禁。heading 为标题（单章时）。批量：可传 chapterSequences（绝对章号数组），一次 invoke 为多章各生成草稿；勿在同轮 publish_draft。只追加草稿版本，不修订图、不覆盖正式正文；可多次调用比较草稿。若用户已提供完整正文、只需落库并图治理：不要调用本工具，改用 `chapterDraftProposal` / `chapterDraftProposals`，再图治理。工具可能因项目设置关闭而不可用；关闭时改用草稿提案字段。
@@ -83,6 +87,14 @@
 ## update-work-metadata-scenario
 
 用户要求起名、改书名、改作品简介，或新建作品需给出正式作品名时。
+
+## edit-draft-definition
+
+对已有焦点章草稿做局部 search/replace，并追加新草稿版本。
+
+## edit-draft-scenario
+
+当前章已有草稿，用户只要改几段措辞、补一句对话或修正局部情节时；没有草稿或要整章重写时不要用。
 
 ## chapter-workflow-definition
 
@@ -203,6 +215,18 @@ string (optional；作品显示名/书名)
 ## update-work-metadata-parameter-description
 
 string (optional；作品简介，最多 300 字)
+
+## edit-draft-parameter-ops
+
+Array<{oldText:string,newText:string}> (required；1–20 条；oldText 须在当前草稿正文唯一命中)
+
+## edit-draft-parameter-heading
+
+string (optional；不含「第N章」前缀的草稿标题)
+
+## edit-draft-parameter-base-digest
+
+string (optional；当前草稿正文 digest；不匹配则拒绝落盘)
 
 ## chapter-workflow-parameter-user-input
 

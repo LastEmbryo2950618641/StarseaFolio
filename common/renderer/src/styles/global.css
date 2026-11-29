@@ -333,6 +333,10 @@ html, body, #root, .app-chrome, .app-shell, .launcher {
   border-bottom: 1px solid var(--border-subtle);
   background: #2b2d31;
 }
+/* No icon: avoid squeezing the title into the 28px icon column (vertical CJK glyphs). */
+.work-name-prompt-dialog > header:not(:has(> .work-name-prompt-icon)) {
+  grid-template-columns: minmax(0, 1fr);
+}
 .work-name-prompt-icon {
   width: 28px;
   height: 28px;
@@ -417,6 +421,25 @@ html, body, #root, .app-chrome, .app-shell, .launcher {
 .work-name-prompt-dialog > footer .dialog-primary-command {
   border-color: var(--accent);
   background: var(--accent);
+}
+
+.backend-wait-timeout-dialog {
+  width: min(440px, calc(100vw - 48px));
+}
+
+.backend-wait-timeout-dialog > header > div {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.backend-wait-timeout-dialog > header strong {
+  line-height: 1.35;
+}
+
+.backend-wait-timeout-dialog > header small {
+  display: block;
+  line-height: 1.4;
 }
 
 .backend-wait-timeout-method {

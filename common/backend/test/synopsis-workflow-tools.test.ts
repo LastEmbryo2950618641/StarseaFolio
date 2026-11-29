@@ -35,6 +35,13 @@ function setup() {
       ...(input.title === undefined ? {} : { workDisplayName: input.title }),
       ...(input.description === undefined ? {} : { workDescription: input.description }),
     })),
+    editDraft: vi.fn(async (input) => ({
+      ...draft,
+      body: "Edited draft text",
+      chapterSequence: input.chapterSequence,
+      appliedCount: input.ops.length,
+      notices: [`已在现有草稿上应用 ${String(input.ops.length)} 处修订。`],
+    })),
     executeWorkflowTool: vi.fn(async () => draft),
     publishDraft: vi.fn(async () => ({ ...draft, status: "graph_sync_pending" })),
     restageChapter: vi.fn(async () => ({
@@ -105,6 +112,7 @@ describe("synopsis workflow progressive disclosure", () => {
     expect(catalog).toContain("load_skill")
     expect(catalog).toContain("rename_chapter")
     expect(catalog).toContain("update_work_metadata")
+    expect(catalog).toContain("edit_draft")
     expect(catalog).toContain("正文推演工具")
     expect(catalog).toContain("图治理工具")
     expect(catalog).toContain("工作区 Bash")
@@ -113,6 +121,7 @@ describe("synopsis workflow progressive disclosure", () => {
     expect(catalog).toContain("加载 Skill")
     expect(catalog).toContain("章节改名")
     expect(catalog).toContain("作品元数据")
+    expect(catalog).toContain("草稿局部修订")
     expect(catalog).toContain("original_work_search")
     expect(catalog).toContain("original_work_download")
     expect(catalog).not.toContain("original_work_crawl")
@@ -120,6 +129,34 @@ describe("synopsis workflow progressive disclosure", () => {
     expect(catalog).not.toContain("revisionTaskId")
     expect(catalog).not.toContain("writingGuide")
     expect(JSON.parse(synopsisToolCatalog({})).tools).toEqual([])
+  })
+
+  it("describes and invokes edit_draft", async () => {
+    const { execute, callbacks, describeTool } = setup()
+    await describeTool("edit_draft")
+    expect(await execute({
+      name: "edit_draft",
+      action: "invoke",
+      arguments: JSON.stringify({ ops: [{ oldText: "旧句", newText: "新句" }] }),
+    })).toMatchObject({
+      status: "draft_edited",
+      result: { appliedCount: 1, body: "Edited draft text" },
+    })
+    expect(callbacks.editDraft).toHaveBeenCalledWith({
+      ...context,
+      ops: [{ oldText: "旧句", newText: "新句" }],
+    })
+  })
+
+  it("rejects edit_draft without ops", async () => {
+    const { execute, callbacks, describeTool } = setup()
+    await describeTool("edit_draft")
+    expect(await execute({
+      name: "edit_draft",
+      action: "invoke",
+      arguments: JSON.stringify({ ops: [] }),
+    })).toMatchObject({ status: "error", message: expect.stringContaining("ops") })
+    expect(callbacks.editDraft).not.toHaveBeenCalled()
   })
 
   it("describes and invokes rename_chapter", async () => {

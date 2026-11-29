@@ -31,7 +31,24 @@ describe("compose artifact conversion", () => {
       planningWriteIntent: { outline: "rewrite" },
     })
     expect(() => composeArtifactFromText(`${synopsis}\n${outline}`, { outline: "rewrite" })).toThrow(/构思流协议错误/u)
-    expect(() => composeArtifactFromText(synopsis, {})).toThrow(/构思流协议错误/u)
+  })
+
+  it("treats compose tags as prose when write intent is empty (discuss-only)", () => {
+    const draftOnly = `${COMPOSE_TAGS.draftStart}\n候选正文\n${COMPOSE_TAGS.draftEnd}`
+    const artifact = composeArtifactFromText(draftOnly, {})
+    expect(artifact.chapterDraftProposal).toBeUndefined()
+    expect(artifact.planningWriteIntent).toBeUndefined()
+    expect(artifact.assistantMessage).toContain("候选正文")
+    expect(artifact.assistantMessage).not.toContain("<compose-")
+  })
+
+  it("rejects jumping to draft when full compose was authorized", () => {
+    const draftOnly = `${COMPOSE_TAGS.draftStart}\n草稿\n${COMPOSE_TAGS.draftEnd}`
+    expect(() => composeArtifactFromText(draftOnly, {
+      synopsis: "create",
+      outline: "create",
+      draft: "write",
+    })).toThrow(/构思段顺序错误[\s\S]*compose-synopsis/u)
   })
 
   it("rejects protocol errors instead of writing partial materials", () => {

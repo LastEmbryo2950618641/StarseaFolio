@@ -198,6 +198,8 @@ import {
   executeSynopsisTool,
   DESCRIBE_REQUIRED_MESSAGE,
   synopsisToolCatalog,
+  type SynopsisEditDraftOp,
+  type SynopsisEditDraftResult,
   type SynopsisToolContext,
   type SynopsisWorkflowToolCallbacks,
   type SynopsisWorkflowToolResult,
@@ -3838,6 +3840,14 @@ export class SynopsisConversationService {
             : {
                 updateWorkMetadata: async (request) => this.executeUpdateWorkMetadataTool(request),
               }),
+          ...(this.dependencies.revisions === undefined
+            || (input.writeScope !== undefined
+              && input.writeScope.draft !== "write"
+              && input.writeScope.advance !== true)
+            ? {}
+            : {
+                editDraft: async (request) => this.executeEditDraftTool(request),
+              }),
            ...(allowChapterWorkflowTools && chapterWorkflowEnabled && executeWorkflowTool !== undefined
              && (input.writeScope === undefined || (
                (input.writeScope.draft === "write" || input.writeScope.advance === true)
@@ -4120,8 +4130,10 @@ export class SynopsisConversationService {
       try {
         const composeIntent = scopedComposeIntent(input.writeScope)
           ?? (input.writeScope !== undefined && Object.keys(input.writeScope).length === 0 ? {} : undefined)
+        // Empty expected sections strip accidental compose tags as prose (discuss-only).
+        // Do not default to full synopsis→outline→draft — that caused recurring order errors.
         const composeParser = input.composeText
-          ? new ComposeStreamParser(composeIntent === undefined ? undefined : composeSections(composeIntent))
+          ? new ComposeStreamParser(composeIntent === undefined ? [] : composeSections(composeIntent))
           : undefined
         execution = await executeWithContextCompaction({
           model: input.model,
@@ -4224,6 +4236,20 @@ export class SynopsisConversationService {
                  ].join("\n")
                  return { ...phasePrompt, text, digest: digest(text) }
                }
+               if (isDraftOnlyScope(input.writeScope)) {
+                 const hasDraft = typeof input.latestDraftMarkdown === "string" && input.latestDraftMarkdown.trim().length > 0
+                 const text = hasDraft
+                   ? [
+                       "本轮仅获准修订当前章草稿。已有草稿：优先调用 edit_draft（先 describe 再 invoke；ops 为 1–20 对 oldText/newText，oldText 须在当前草稿正文唯一命中）。",
+                       "不要输出梗概/细纲标签；整章重写才用 chapter_workflow 或单独的 <compose-draft>。",
+                       "需要资料时调用原生读取工具；不要输出 JSON 封套。",
+                     ].join("\n")
+                   : [
+                       "本轮仅获准写当前章草稿，但尚未有可编辑草稿。请调用 chapter_workflow 生成，或交付 <compose-draft>…</compose-draft>。",
+                       "不要输出梗概/细纲标签。需要资料时调用原生读取工具；不要输出 JSON 封套。",
+                     ].join("\n")
+                 return { ...phasePrompt, text, digest: digest(text) }
+               }
                if (isOutlinePatchScope(input.writeScope)) {
                  const text = "只提交一个 <compose-outline-patch> 块，内含 1–20 对 <search>...</search> 和 <replace>...</replace>。每个开闭标签独占一行。逐字复制当前细纲中唯一匹配的原文并保留空白。删除时留空替换块。块外只允许空白。"
                  return { ...phasePrompt, text, digest: digest(text) }
@@ -4243,12 +4269,15 @@ export class SynopsisConversationService {
               const headings = { synopsis: "梗概", outline: "细纲", draft: "草稿" } as const
               const titleAuthorized = input.writeScope?.chapterTitle === true
               const protocol = sections.length === 0
-                ? "用普通文本回复讨论。需要资料时调用原生读取工具；需要 Todo、正文推演、rename_chapter、update_work_metadata 等工具时，只输出 <tool-request> 文本块（name、action，invoke 时再加一行 arguments 单行 JSON），不要自造其他标签。"
-                : [sections.length === 3 ? "本轮执行完整构思，一次生成并交齐梗概、细纲和草稿。即使当前文件缺少梗概或细纲，也直接用本次回复中的前置产物完成后两段。宿主校验三段后按顺序写入。生成期间不要声称已保存或已发布。用户已点「开始构思」，本轮禁止再提新的确认问题、禁止改用选项征询，也不要仅输出讨论或计划；缺失的人物、场景细节按已有材料自行合理推定，并把推定写进梗概与细纲。" : "本轮仅可交付下列获准产物。",
-                    "需要资料时先调用原生读取工具；需要 Todo、rename_chapter、update_work_metadata 等非读取工具时，另起一个 <tool-request> 块（name、action，invoke 时加一行 arguments 单行 JSON），工具请求不能与下列构思写入同回。资料齐全后，在同一回复中按下列顺序交付完整 Markdown。",
+                ? "用普通文本回复讨论。禁止输出任何 <compose-synopsis>/<compose-outline>/<compose-draft> 标签（包括举例、自检或代码围栏）。需要资料时调用原生读取工具；需要 Todo、正文推演、edit_draft、rename_chapter、update_work_metadata 等工具时，只输出 <tool-request> 文本块（name、action，invoke 时再加一行 arguments 单行 JSON），不要自造其他标签。局部改已有草稿请用 edit_draft，不要用 compose-draft 整段重贴。"
+                : [sections.length === 3 ? "本轮执行完整构思，一次生成并交齐梗概、细纲和草稿。即使当前文件缺少梗概或细纲，也直接用本次回复中的前置产物完成后两段。宿主校验三段后按顺序写入。生成期间不要声称已保存或已发布。用户已点「开始构思」，本轮禁止再提新的确认问题、禁止改用选项征询，也不要仅输出讨论或计划；缺失的人物、场景细节按已有材料自行合理推定，并把推定写进梗概与细纲。禁止跳过前段直接写 <compose-draft>。" : "本轮仅可交付下列获准产物。",
+                    "需要资料时先调用原生读取工具；需要 Todo、edit_draft、rename_chapter、update_work_metadata 等非读取工具时，另起一个 <tool-request> 块（name、action，invoke 时加一行 arguments 单行 JSON），工具请求不能与下列构思写入同回。资料齐全后，在同一回复中按下列顺序交付完整 Markdown。",
                     ...sections.map((section) => `<compose-${section}>\n${headings[section]}\n</compose-${section}>`),
                     ...(titleAuthorized
                       ? ["本轮同时获准改章名：请先单独调用 rename_chapter（title 不含「第N章」前缀），不要只嘴改。"]
+                      : []),
+                    ...(sections.length === 1 && sections[0] === "draft"
+                      ? ["若当前章已有草稿且只需局部改：可先单独调用 edit_draft，不要与构思标签同回。"]
                       : []),
                   ].join("\n")
               const phaseGuidance = phasePrompt.text.replace(/^输出 JSON：顶层含[^\n]*\n?/mu, "").trimEnd()
@@ -4483,7 +4512,10 @@ export class SynopsisConversationService {
             && textProtocolRetries < 1 && remainingCalls > 1) {
             textProtocolRetries += 1
             remainingCalls -= 1
-            await noteDiscussBlock("text_protocol", `${message} 请严格按本轮纯文本标签格式重新提交，未知字段不要输出。`)
+            const orderRepair = /构思段顺序错误|结束标签与当前段不匹配/u.test(message)
+              ? "若本轮是完整构思：必须先闭合 <compose-synopsis>，再 <compose-outline>，最后 <compose-draft>，禁止跳段。若本轮仅讨论或只改已有草稿：不要输出 compose-* 标签，改用普通文本或 edit_draft。"
+              : "请严格按本轮纯文本标签格式重新提交，未知字段不要输出。"
+            await noteDiscussBlock("text_protocol", `${message} ${orderRepair}`)
             attempt += 1
             continue
           }
@@ -4829,7 +4861,7 @@ export class SynopsisConversationService {
             resultSummary: summarizeSynopsisToolRunResult(toolResult),
             round: toolRound,
           }, this.dependencies.now())
-          if (toolResult.status === "draft_created") {
+          if (toolResult.status === "draft_created" || toolResult.status === "draft_edited") {
             latestToolDraft = toolResult.result as SynopsisWorkflowToolResult
             focusedDraftMarkdown = assembleChapterDocument(latestToolDraft.heading, latestToolDraft.body)
           }
@@ -6389,6 +6421,54 @@ export class SynopsisConversationService {
       ...(input.title === undefined ? {} : { workDisplayName: input.title }),
       ...(input.description === undefined ? {} : { workDescription: input.description }),
     })
+  }
+
+  private async executeEditDraftTool(input: SynopsisToolContext & {
+    ops: readonly SynopsisEditDraftOp[]
+    heading?: string
+    baseDigest?: string
+  }): Promise<SynopsisEditDraftResult> {
+    const revisions = this.dependencies.revisions
+    if (revisions === undefined) throw new SynopsisInvalidStateError("草稿修订能力不可用")
+    const workspace = await revisions.getDraftWorkspace({
+      projectId: input.projectId,
+      chapterSequence: input.chapterSequence,
+    })
+    if (workspace === undefined) {
+      throw new SynopsisInvalidStateError("当前章还没有草稿，请先用 chapter_workflow 或完整构思生成草稿。")
+    }
+    const listed = await revisions.listDraftVersions(workspace.revisionTaskId)
+    const latest = [...listed.versions].reverse().find((version) => version.source !== "baseline")
+      ?? listed.versions.at(-1)
+    if (latest === undefined) {
+      throw new SynopsisInvalidStateError("当前章还没有可编辑的草稿版本。")
+    }
+    if (input.baseDigest !== undefined && digest(latest.body) !== input.baseDigest) {
+      throw new SynopsisInvalidStateError("草稿已变化（baseDigest 不匹配），请基于最新草稿重抄 oldText。")
+    }
+    const applied = applySearchReplace(latest.body, input.ops)
+    if (!applied.ok) throw new SynopsisInvalidStateError(applied.reason)
+    const heading = input.heading?.trim()
+      ? normalizeChapterHeading(input.heading.trim().replace(/^第[零一二三四五六七八九十百千\d]+章\s*/u, "").trim() || input.heading.trim())
+      : latest.heading
+    const stored = await revisions.appendDraftVersion({
+      revisionTaskId: workspace.revisionTaskId,
+      source: "agent",
+      heading,
+      body: applied.content,
+      parentVersionId: latest.versionId,
+    })
+    return {
+      revisionTaskId: workspace.revisionTaskId,
+      chapterId: workspace.chapterId,
+      draftVersionId: stored.versionId,
+      draftLabel: stored.label,
+      heading: stored.heading,
+      body: stored.body,
+      chapterSequence: input.chapterSequence,
+      appliedCount: applied.appliedCount,
+      notices: [`已在现有草稿上应用 ${String(applied.appliedCount)} 处修订，并追加版本 ${stored.label}。`],
+    }
   }
 
   private async applyVolumeFolderChange(input: Readonly<{
@@ -8285,6 +8365,11 @@ function isFocusOnlyScope(scope: DiscussTurnWriteScope | undefined): boolean {
 
 function isChapterTitleOnlyScope(scope: DiscussTurnWriteScope | undefined): boolean {
   return scope?.chapterTitle === true && Object.keys(scope).every((key) => key === "chapterTitle")
+}
+
+function isDraftOnlyScope(scope: DiscussTurnWriteScope | undefined): boolean {
+  return scope?.draft === "write"
+    && Object.keys(scope).every((key) => key === "draft" || key === "volumeDrafts")
 }
 
 function isOutlinePatchScope(scope: DiscussTurnWriteScope | undefined): scope is DiscussTurnWriteScope & { outline: "patch" } {

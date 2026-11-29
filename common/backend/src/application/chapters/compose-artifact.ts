@@ -140,12 +140,17 @@ export function composeArtifactFromText(
   text: string,
   authorizedIntent?: ComposeWriteIntent,
 ): ComposeArtifact {
+  // Empty intent `{}` means discuss-only: strip compose tags as prose, never write.
+  // `undefined` means opportunistic parse of whatever compose tags appear.
   const expected = authorizedIntent === undefined
     ? (["synopsis", "outline", "draft"] as const).filter((section) => text.includes(`<compose-${section}>`))
     : composeSections(authorizedIntent)
   const parsed = parseComposeDocument(text, expected)
   if (parsed.errors.length > 0) {
-    throw new ComposeProtocolError(`构思流协议错误：${parsed.errors.join("；")}`)
+    const orderHint = expected.length > 0
+      ? `请严格按 ${expected.map((section) => `<compose-${section}>`).join(" → ")} 顺序交齐，不要跳段或重复。`
+      : "本轮未获准构思写入，请勿输出 compose-* 标签。"
+    throw new ComposeProtocolError(`构思流协议错误：${parsed.errors.join("；")}。${orderHint}`)
   }
   const synopsisBody = parsed.sections.synopsis?.trim()
   const outlineBody = parsed.sections.outline?.trim()

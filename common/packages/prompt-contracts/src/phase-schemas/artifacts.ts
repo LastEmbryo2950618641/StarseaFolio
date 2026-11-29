@@ -673,6 +673,7 @@ export const synopsisDiscussArtifactSchema = z.object({
       "character_update",
       "rename_chapter",
       "update_work_metadata",
+      "edit_draft",
     ]),
     action: z.enum(["describe", "invoke"]),
     arguments: z.string().max(200_000).optional(),

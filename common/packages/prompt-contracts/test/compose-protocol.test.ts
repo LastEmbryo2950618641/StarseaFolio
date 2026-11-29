@@ -55,7 +55,33 @@ describe("compose protocol", () => {
   it("rejects out-of-order and unclosed sections", () => {
     const outOfOrder = parseComposeDocument(`${COMPOSE_TAGS.outlineStart}\n细纲\n${COMPOSE_TAGS.outlineEnd}`)
     expect(outOfOrder.errors.length).toBeGreaterThan(0)
+    expect(outOfOrder.errors.some((message) => message.includes("须按"))).toBe(true)
+    // Out-of-order start already reported — closing tag must not add a second mismatch error.
+    expect(outOfOrder.errors.filter((message) => message.includes("结束标签")).length).toBe(0)
     const unclosed = parseComposeDocument(`${COMPOSE_TAGS.synopsisStart}\n只有梗概`)
     expect(unclosed.errors.some((message) => message.includes("未闭合"))).toBe(true)
+  })
+
+  it("strips compose tags as prose when no sections are expected", () => {
+    const parsed = parseComposeDocument(
+      `说明\n${COMPOSE_TAGS.draftStart}\n候选\n${COMPOSE_TAGS.draftEnd}\n结尾`,
+      [],
+    )
+    expect(parsed.errors).toEqual([])
+    expect(parsed.sections).toEqual({})
+    expect(parsed.text).toContain("说明")
+    expect(parsed.text).toContain("候选")
+    expect(parsed.text).toContain("结尾")
+    expect(parsed.text).not.toContain("<compose-")
+  })
+
+  it("reports a single order error when draft jumps ahead of synopsis", () => {
+    const parsed = parseComposeDocument(
+      `${COMPOSE_TAGS.draftStart}\n草稿\n${COMPOSE_TAGS.draftEnd}`,
+      ["synopsis", "outline", "draft"],
+    )
+    expect(parsed.errors).toHaveLength(1)
+    expect(parsed.errors[0]).toMatch(/构思段顺序错误：须按 synopsis → outline → draft/u)
+    expect(parsed.sections).toEqual({})
   })
 })
