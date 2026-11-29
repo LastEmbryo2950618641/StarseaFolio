@@ -35,6 +35,22 @@ function setup() {
       ...(input.title === undefined ? {} : { workDisplayName: input.title }),
       ...(input.description === undefined ? {} : { workDescription: input.description }),
     })),
+    writeSynopsis: vi.fn(async (input) => ({
+      markdown: input.markdown,
+      charCount: input.markdown.replace(/\s+/gu, "").length,
+    })),
+    writeOutline: vi.fn(async (input) => (
+      input.mode === "patch"
+        ? { mode: "patch" as const, ops: input.ops ?? [], ...(input.baseDigest === undefined ? {} : { baseDigest: input.baseDigest }) }
+        : { mode: "full" as const, markdown: input.markdown ?? "", charCount: (input.markdown ?? "").replace(/\s+/gu, "").length }
+    )),
+    writeDraft: vi.fn(async (input) => ({
+      ...draft,
+      body: input.body,
+      heading: input.heading ?? draft.heading,
+      chapterSequence: input.chapterSequence,
+      notices: ["已追加草稿版本。"],
+    })),
     editDraft: vi.fn(async (input) => ({
       ...draft,
       body: "Edited draft text",
@@ -113,6 +129,12 @@ describe("synopsis workflow progressive disclosure", () => {
     expect(catalog).toContain("rename_chapter")
     expect(catalog).toContain("update_work_metadata")
     expect(catalog).toContain("edit_draft")
+    expect(catalog).toContain("write_synopsis")
+    expect(catalog).toContain("write_outline")
+    expect(catalog).toContain("write_draft")
+    expect(catalog).toContain("写入梗概")
+    expect(catalog).toContain("写入细纲")
+    expect(catalog).toContain("写入草稿")
     expect(catalog).toContain("正文推演工具")
     expect(catalog).toContain("图治理工具")
     expect(catalog).toContain("工作区 Bash")
@@ -129,6 +151,39 @@ describe("synopsis workflow progressive disclosure", () => {
     expect(catalog).not.toContain("revisionTaskId")
     expect(catalog).not.toContain("writingGuide")
     expect(JSON.parse(synopsisToolCatalog({})).tools).toEqual([])
+  })
+
+  it("describes and invokes write_synopsis / write_outline / write_draft", async () => {
+    const { execute, callbacks, describeTool } = setup()
+    await describeTool("write_synopsis")
+    expect(await execute({
+      name: "write_synopsis",
+      action: "invoke",
+      arguments: JSON.stringify({ markdown: "# 梗概\n\n内容" }),
+    })).toMatchObject({ status: "synopsis_written", result: { markdown: "# 梗概\n\n内容" } })
+    expect(callbacks.writeSynopsis).toHaveBeenCalledWith({
+      ...context,
+      markdown: "# 梗概\n\n内容",
+    })
+
+    await describeTool("write_outline")
+    expect(await execute({
+      name: "write_outline",
+      action: "invoke",
+      arguments: JSON.stringify({ markdown: "# 细纲\n\n场1" }),
+    })).toMatchObject({ status: "outline_written", result: { mode: "full" } })
+    expect(await execute({
+      name: "write_outline",
+      action: "invoke",
+      arguments: JSON.stringify({ mode: "patch", ops: [{ oldText: "旧", newText: "新" }] }),
+    })).toMatchObject({ status: "outline_written", result: { mode: "patch" } })
+
+    await describeTool("write_draft")
+    expect(await execute({
+      name: "write_draft",
+      action: "invoke",
+      arguments: JSON.stringify({ body: "正文段落", heading: "雨夜" }),
+    })).toMatchObject({ status: "draft_written", result: { body: "正文段落", heading: "雨夜" } })
   })
 
   it("describes and invokes edit_draft", async () => {

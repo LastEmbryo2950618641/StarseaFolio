@@ -34,7 +34,9 @@ afterEach(() => {
 })
 
 async function withHarness(run: (harness: ChapterHarness) => Promise<void>): Promise<void> {
-  const harness = await openChapterHarness("Synopsis Conversation Test")
+  const harness = await openChapterHarness("Synopsis Conversation Test", {
+    model: textFixtureModel(new FakeAiModelAdapter(randomUUID)),
+  })
   temporaryRoots.push(harness.root)
   try {
     await prepareVolumePlanning(harness)
@@ -791,6 +793,13 @@ describe("synopsis conversation", () => {
     const rewrittenSynopsis = "# 第一章 雨夜旧站台 剧情梗概\n\n我刚补充的主线覆盖旧梗概。本章按新的安排展开。\n"
     const model: AIModelPort = {
       info: { provider: "test", model: "explicit-synopsis-rewrite", available: true, contextWindowTokens: 64_000 },
+      classifyDiscussTurn() {
+        // Include restage so the host does not expand a synopsis rewrite into a full compose.
+        return Promise.resolve({
+          scope: { synopsis: "rewrite" as const, restage: true as const },
+          usage: { inputTokens: 20, outputTokens: 10, latencyMs: 0 },
+        })
+      },
       async execute(request) {
         const planning = (request.input as { synopsisDiscuss?: { userEditedSinceAgent?: boolean } }).synopsisDiscuss
         expect(planning?.userEditedSinceAgent).toBe(true)
@@ -851,6 +860,13 @@ describe("synopsis conversation", () => {
     let lastPhase = ""
     const model: AIModelPort = {
       info: { provider: "test", model: "synopsis-rewrite-restage", available: true, contextWindowTokens: 64_000 },
+      classifyDiscussTurn() {
+        // Include restage so the host does not expand a synopsis rewrite into a full compose.
+        return Promise.resolve({
+          scope: { synopsis: "rewrite" as const, restage: true as const },
+          usage: { inputTokens: 20, outputTokens: 10, latencyMs: 0 },
+        })
+      },
       async execute(request) {
         modelCalls += 1
         lastPhase = request.phase

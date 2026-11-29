@@ -30,9 +30,12 @@ async function withHarness(
   run: (harness: ChapterHarness) => Promise<void>,
   options?: Readonly<{ model?: AIModelPort }>,
 ): Promise<void> {
-  const harness = await openChapterHarness("Outline Body Edits Test", options?.model === undefined
-    ? options
-    : { ...options, model: textFixtureModel(options.model) })
+  const harness = await openChapterHarness("Outline Body Edits Test", {
+    workStyleGateReady: true,
+    ...(options?.model === undefined
+      ? { model: textFixtureModel(new FakeAiModelAdapter(randomUUID)) }
+      : { ...options, model: textFixtureModel(options.model) }),
+  })
   temporaryRoots.push(harness.root)
   try {
     await prepareVolumePlanning(harness)
@@ -47,7 +50,10 @@ async function invoke<T>(harness: ChapterHarness, method: string, payload: Recor
     protocolVersion: PROTOCOL_VERSION,
     requestId: randomUUID(),
     method,
-    payload,
+    payload: {
+      ...(method === "synopsis.conversation.send" ? { maxModelCalls: 40 } : {}),
+      ...payload,
+    },
   })
   if (!response.ok) expect.fail(JSON.stringify(response.error))
   return response.data as T
@@ -97,19 +103,33 @@ describe("outline bodyEdits integration", () => {
         workspaceRootRef: harness.workspaceRootRef,
       }
       await invoke(harness, "synopsis.conversation.start", base)
-      await invoke(harness, "synopsis.conversation.send", {
+      const drafted = await invoke<{
+        session: { synopsisPath: string }
+        messages: Array<{ role: string; content: string }>
+      }>(harness, "synopsis.conversation.send", {
         ...base,
         message: "雨夜站台，林序追查名单",
       })
+      const synopsisOnDisk = await harness.workspace.readMarkdown(
+        harness.workspaceRootRef,
+        drafted.session.synopsisPath,
+      ).catch(() => "")
+      expect(synopsisOnDisk.length, `synopsis missing: ${drafted.messages.at(-1)?.content ?? ""}`).toBeGreaterThan(20)
       const confirmed = await invoke<{
         session: { synopsisPath: string }
         messages: Array<{ role: string; content: string }>
+        content?: string
       }>(harness, "synopsis.conversation.send", {
         ...base,
         message: "用这份梗概写细纲",
       })
       const outlineRel = outlinePathFromSynopsis(confirmed.session.synopsisPath)
       const outlineAbs = join(harness.workspaceRootRef, outlineRel)
+      const outlineOnDisk = await harness.workspace.readMarkdown(harness.workspaceRootRef, outlineRel).catch(() => "")
+      if (!outlineOnDisk) {
+        const dump = confirmed.messages.map((message) => `${message.role}:${message.content.slice(0, 200)}`).join(" || ")
+        expect.fail(`outline missing at ${outlineRel}; synopsisOk=${String(synopsisOnDisk.length)}; messages=${dump}`)
+      }
       const firstOutline = readFileSync(outlineAbs, "utf8")
       expect(firstOutline).toContain("### 场 1 开场")
       expect(firstOutline).toContain("### 场 2 推进")
@@ -205,54 +225,96 @@ describe("outline bodyEdits integration", () => {
   })
 
   it("applies a model-interpreted local edit to the hand-edited outline", async () => {
-    const delegate = new FakeAiModelAdapter(randomUUID)
     const model: AIModelPort = {
-      info: delegate.info,
-      async classifyDiscussTurn({ message }) {
-        return { scope: message.startsWith("再修改细纲") ? { outline: "patch" } : { advance: true }, usage: { inputTokens: 0, outputTokens: 0, latencyMs: 0 } }
+      info: { provider: "test", model: "outline-patch", available: true, contextWindowTokens: 64_000 },
+      classifyDiscussTurn() {
+        return Promise.resolve({
+          scope: { outline: "patch" as const },
+          usage: { inputTokens: 20, outputTokens: 10, latencyMs: 0 },
+        })
       },
       async execute(request, options) {
-        const result = await delegate.execute(request, options)
-        if (request.phase !== "synopsis_discuss" || result.result.outcome === "request_read") return result
-        if (options?.phasePrompt?.text.includes("一次生成并交齐梗概、细纲和草稿")) {
+        expect(options?.outputMode).toBe("text")
+        const context = options?.contextMessages ?? []
+        const outlineWritten = context.some((message) => {
+          try {
+            const payload = JSON.parse(message.content) as { name?: string; status?: string }
+            return payload.name === "write_outline" && payload.status === "outline_written"
+          } catch {
+            return false
+          }
+        })
+        if (outlineWritten) {
           return {
-            ...result,
-            result: { ...result.result, artifact: { assistantMessage: [
-              "<compose-synopsis>\n林序到站台追查名单。\n</compose-synopsis>",
-              "<compose-outline>\n场1：林序进站；场2：他找到名单。\n</compose-outline>",
-              "<compose-draft>\n雨水打在站牌上，林序攥紧了手里的车票。\n</compose-draft>",
-            ].join("\n") } },
+            result: {
+              schemaVersion: 1,
+              envelopeId: request.envelopeId,
+              contextId: request.contextId,
+              phase: request.phase,
+              outcome: "continue",
+              requestedReads: [],
+              citedReadIds: [...request.committedReadIds],
+              producedArtifactIds: [],
+              decisionRecordIds: [],
+              unresolvedDependencies: [],
+              reason: "Fixture outline patch done",
+              selfReview: "Fixture",
+              artifact: {
+                assistantMessage: "细纲局部修订已提交。",
+                finalSelfReview: "Fixture",
+              },
+            },
+            usage: { inputTokens: 40, outputTokens: 20, latencyMs: 0, modelCalls: 1 },
           }
         }
-        if (!options?.phasePrompt?.text.startsWith("只提交一个 <compose-outline-patch>")) return result
-        expect(options.outputMode).toBe("text")
+        const described = context.some((message) => {
+          try {
+            const payload = JSON.parse(message.content) as { name?: string; action?: string; status?: string }
+            return payload.name === "write_outline" && payload.action === "describe" && payload.status === "described"
+          } catch {
+            return false
+          }
+        })
         return {
-          ...result,
           result: {
-            ...result.result,
+            schemaVersion: 1,
+            envelopeId: request.envelopeId,
+            contextId: request.contextId,
+            phase: request.phase,
+            outcome: "continue",
+            requestedReads: [],
+            citedReadIds: [...request.committedReadIds],
+            producedArtifactIds: [],
+            decisionRecordIds: [],
+            unresolvedDependencies: [],
+            reason: "Fixture outline patch",
+            selfReview: "Fixture",
             artifact: {
-              assistantMessage: "<compose-outline-patch>\n<search>\n> 作者手改标记\n</search>\n<replace>\n> 作者手改标记\n\n场2按用户要求收紧\n</replace>\n</compose-outline-patch>",
+              assistantMessage: "正在局部修订细纲。",
+              finalSelfReview: "Fixture",
+              toolRequest: described
+                ? {
+                    name: "write_outline",
+                    action: "invoke",
+                    arguments: JSON.stringify({
+                      mode: "patch",
+                      ops: [{ oldText: "> 作者手改标记", newText: "> 作者手改标记\n\n场2按用户要求收紧" }],
+                    }),
+                  }
+                : { name: "write_outline", action: "describe" },
             },
           },
+          usage: { inputTokens: 100, outputTokens: 50, latencyMs: 0, modelCalls: 1 },
         }
-      },
-      compressContext(input) {
-        return delegate.compressContext(input)
       },
     }
     await withHarness(async (harness) => {
-      const base = {
+      await prepareChapterPlanning(harness)
+      const listed = await invoke<{ session: { synopsisPath: string } }>(harness, "synopsis.conversation.list", {
         projectId: harness.projectId,
         workspaceRootRef: harness.workspaceRootRef,
-      }
-      await invoke(harness, "synopsis.conversation.start", base)
-      const composed = await invoke<{
-        session: { synopsisPath: string }
-      }>(harness, "synopsis.conversation.send", {
-        ...base,
-        message: "雨夜站台，林序追查名单",
       })
-      const outlineRel = outlinePathFromSynopsis(composed.session.synopsisPath)
+      const outlineRel = outlinePathFromSynopsis(listed.session.synopsisPath)
       const outlineAbs = join(harness.workspaceRootRef, outlineRel)
       const handEdited = `${readFileSync(outlineAbs, "utf8").trim()}\n\n> 作者手改标记\n`
       writeFileSync(outlineAbs, handEdited, "utf8")
@@ -260,7 +322,8 @@ describe("outline bodyEdits integration", () => {
       const sent = await invoke<{
         messages: Array<{ role: string; content: string }>
       }>(harness, "synopsis.conversation.send", {
-        ...base,
+        projectId: harness.projectId,
+        workspaceRootRef: harness.workspaceRootRef,
         message: "再修改细纲：收紧场2张力",
       })
       const updatedOutline = readFileSync(outlineAbs, "utf8")
@@ -277,6 +340,12 @@ describe("outline bodyEdits integration", () => {
     const rewrittenOutline = "# 第一章 雨夜旧站台 剧情细纲\n\n## 章定位\n按用户最新要求重新组织本章。\n\n## 分场节拍\n- 旧站台：林烬按新的主线调查名单。\n\n## 信息边界\n保留用户指定的揭示节奏。\n\n## 风险与待决\n无待决。\n"
     const model: AIModelPort = {
       info: { provider: "test", model: "explicit-outline-rewrite", available: true, contextWindowTokens: 64_000 },
+      classifyDiscussTurn() {
+        return Promise.resolve({
+          scope: { outline: "rewrite" as const },
+          usage: { inputTokens: 20, outputTokens: 10, latencyMs: 0 },
+        })
+      },
       async execute(request: PhaseRequestEnvelope) {
         const planning = (request.input as { synopsisDiscuss?: { userEditedOutlineSinceAgent?: boolean } }).synopsisDiscuss
         expect(planning?.userEditedOutlineSinceAgent).toBe(true)

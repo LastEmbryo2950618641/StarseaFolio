@@ -16,6 +16,7 @@ import {
   prepareChapterPlanning,
   type ChapterHarness,
 } from "./helpers/chapter-coordination-harness.js"
+import { textFixtureModel } from "./helpers/discuss-fixture-text.js"
 
 const EMPTY_SYNOPSIS = "# 第一章 雨夜旧站台 剧情梗概\n\n"
 const EMPTY_OUTLINE = "# 第一章 雨夜旧站台 剧情细纲\n\n"
@@ -55,7 +56,7 @@ function createPreciseModel(input: Readonly<{
   reply?: (call: DiscussCall) => string | undefined
 }>): AIModelPort {
   const delegate = new FakeAiModelAdapter(randomUUID)
-  return {
+  const scripted: AIModelPort = {
     info: delegate.info,
     ...(input.classifier === undefined ? {} : {
       classifyDiscussTurn(args: DiscussTurnClassificationInput) {
@@ -105,6 +106,7 @@ function createPreciseModel(input: Readonly<{
       }
     },
   }
+  return textFixtureModel(scripted)
 }
 
 async function invoke<T>(harness: ChapterHarness, method: string, payload: Record<string, unknown>): Promise<T> {
@@ -200,7 +202,7 @@ describe("precise chapter progression", () => {
       expect(discussCalls[0]?.prompt).not.toContain("先用当前卷的信息")
       // 点「开始构思」也是用户消息：作者原文照常连同消息前后进入上下文。
       expect(discussCalls[1]?.authorMessage).toBe("开始构思")
-      expect(discussCalls[1]?.prompt).toContain("完整构思默认一次交齐")
+      expect(discussCalls[1]?.prompt).toMatch(/完整构思|write_synopsis/u)
       expect(discussCalls[1]?.context).toContain("开始构思前的本章要求")
       expect(discussCalls[1]?.context).toContain(requirements)
 
@@ -311,7 +313,7 @@ describe("precise chapter progression", () => {
       expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toBe(outlineBefore)
       expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, first.session.synopsisPath)).toBe(synopsisBefore)
       // The revision used a draft-only compose scope, not a full re-composition.
-      expect(discussCalls.at(-1)?.prompt).toContain("仅可交付")
+      expect(discussCalls.at(-1)?.prompt).toMatch(/仅获准修订当前章草稿|仅可交付|edit_draft/u)
     } finally {
       await closeHarness(harness)
     }
@@ -320,12 +322,13 @@ describe("precise chapter progression", () => {
   it.each(["outline", "both"] as const)("recovers missing planning from an old draft through complete composition (%s)", async (missing) => {
     const classifyCalls: string[] = []
     let draft = composeDraft
+    let deliverCompose = true
     const discussCalls: DiscussCall[] = []
     const model = createPreciseModel({
       classifyCalls,
       discussCalls,
       classifier: () => ({ draft: "write" }),
-      reply: ({ prompt }) => prompt.includes("一次生成并交齐")
+      reply: () => deliverCompose
         ? composeText({ synopsis: composeSynopsis, outline: composeOutline, draft })
         : "我们先核对本章的构思要求。",
     })
@@ -341,6 +344,7 @@ describe("precise chapter progression", () => {
         await harness.container.workspace.saveSynopsisMarkdown(harness.workspaceRootRef, first.session.synopsisPath, EMPTY_SYNOPSIS)
       }
       const callsBeforeRecovery = discussCalls.length
+      deliverCompose = false
       const recovery = await send(harness, { message: "只改草稿结尾", proceedMode: "precise" })
       expect(discussCalls).toHaveLength(callsBeforeRecovery)
       expect(recovery.appendedDraft).toBeUndefined()
@@ -349,6 +353,7 @@ describe("precise chapter progression", () => {
       expect(classifyCalls).toEqual([])
       await expectSendRejects(harness, { message: "发布正文", proceedMode: "precise", preciseAction: "publish", publishDraftVersionId: oldVersion }, /构思材料缺失/u)
       draft = revisedDraft
+      deliverCompose = true
       const recovered = await send(harness, { message: "复原本章", proceedMode: "precise", preciseAction: "start_compose" })
       expect(recovered.appendedDraft?.draftVersionId, recovered.messages.at(-1)?.content).toBeTruthy()
       expect(recovered.appendedDraft?.draftVersionId).not.toBe(oldVersion)

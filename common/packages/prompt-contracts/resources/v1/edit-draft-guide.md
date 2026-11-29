@@ -1,6 +1,6 @@
 # 已有草稿局部修订（思维链与落笔）
 
-适用于讨论侧对**已有**焦点章草稿做局部修订（`edit_draft` 工具）。全作品通用。整章重写或尚无草稿时，改走 `outline-to-draft` / `chapter_workflow` / `<compose-draft>`，不要硬凑大量 patch。
+适用于讨论侧对**已有**焦点章草稿做局部修订（`edit_draft` 工具）。全作品通用。整章重写或尚无草稿时，改走 `outline-to-draft` / `write_draft` / `chapter_workflow`，不要硬凑大量 patch。
 
 本指南由 `load_skill`（`skillId=edit-draft`）按需加载。调用 `edit_draft` 前须已加载本指南（上下文出现本标题或「【skill:edit-draft】」即视为已加载）。
 
@@ -10,7 +10,7 @@
 - `ops`：1–20 对 exact search/replace；`oldText` 必须在当前草稿正文中**唯一命中**；删除时 `newText` 为空字符串。
 - 可选 `heading` 改草稿标题；可选 `baseDigest` 与当前草稿正文 digest 对齐防冲突。
 - 宿主追加新草稿版本，不覆盖历史版本。
-- 工具请求不要与构思三段标签同回。
+- 工具请求一次只调用一个；不要与 write_synopsis / write_outline / write_draft 同回。
 
 ## 2. 去 AI 味提醒（落笔前想起）
 
@@ -33,5 +33,5 @@
 
 ## 4. 交付边界
 
-- 只通过 `edit_draft` 落盘局部修订；不要用 `<compose-draft>` 整章重贴来冒充局部改。
+- 只通过 `edit_draft` 落盘局部修订；整章重写用 `write_draft`，不要用大段 patch 冒充局部改。
 - `assistantMessage` 简要说明改了什么，不要整篇粘贴草稿。

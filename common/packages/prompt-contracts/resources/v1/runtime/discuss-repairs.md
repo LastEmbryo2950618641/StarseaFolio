@@ -90,7 +90,7 @@ toolRequest 必须单独使用 outcome=continue，不能与 request_read 同回�
 
 ## write-scope
 
-【本轮写入范围】{{issues}}。请按宿主提供的范围重新交付。待办标记与旧文件不能代替本轮产物。
+【本轮写入范围】{{issues}}。请按宿主提供的范围，用 write_synopsis / write_outline / write_draft（或 edit_draft）重新交付。待办标记与旧文件不能代替本轮产物。
 
 ## draft-guide-for-proposal
 

@@ -151,10 +151,35 @@ export type SynopsisEditDraftResult = SynopsisWorkflowToolResult & Readonly<{
   appliedCount: number
   notices: readonly string[]
 }>
+export type SynopsisWriteSynopsisInput = SynopsisToolContext & Readonly<{ markdown: string }>
+export type SynopsisWriteSynopsisResult = Readonly<{ markdown: string; charCount: number }>
+export type SynopsisWriteOutlineInput = SynopsisToolContext & Readonly<{
+  mode?: "full" | "patch"
+  markdown?: string
+  ops?: readonly SynopsisEditDraftOp[]
+  baseDigest?: string
+}>
+export type SynopsisWriteOutlineResult = Readonly<{
+  mode: "full" | "patch"
+  markdown?: string
+  ops?: readonly SynopsisEditDraftOp[]
+  baseDigest?: string
+  charCount?: number
+}>
+export type SynopsisWriteDraftInput = SynopsisToolContext & Readonly<{
+  body: string
+  heading?: string
+}>
+export type SynopsisWriteDraftResult = SynopsisWorkflowToolResult & Readonly<{
+  notices: readonly string[]
+}>
 export type SynopsisWorkflowToolCallbacks = Readonly<{
   updateCharacter?: (input: SynopsisToolContext & { update: CharacterUpdate }) => Promise<{ relativePath: string; content: string }>
   renameChapter?: (input: SynopsisRenameChapterInput) => Promise<SynopsisRenameChapterResult>
   updateWorkMetadata?: (input: SynopsisUpdateWorkMetadataInput) => Promise<SynopsisUpdateWorkMetadataResult>
+  writeSynopsis?: (input: SynopsisWriteSynopsisInput) => Promise<SynopsisWriteSynopsisResult>
+  writeOutline?: (input: SynopsisWriteOutlineInput) => Promise<SynopsisWriteOutlineResult>
+  writeDraft?: (input: SynopsisWriteDraftInput) => Promise<SynopsisWriteDraftResult>
   editDraft?: (input: SynopsisEditDraftInput) => Promise<SynopsisEditDraftResult>
   executeWorkflowTool?: (input: SynopsisWorkflowToolInput) => Promise<SynopsisWorkflowToolResult>
   publishDraft?: (input: SynopsisPublishDraftInput) => Promise<SynopsisPublishDraftResult>
@@ -171,6 +196,9 @@ export type SynopsisToolName =
   | "character_update"
   | "rename_chapter"
   | "update_work_metadata"
+  | "write_synopsis"
+  | "write_outline"
+  | "write_draft"
   | "edit_draft"
   | "chapter_workflow"
   | "publish_draft"
@@ -218,6 +246,28 @@ const descriptions = {
       description: renderRuntimePrompt("discuss-tools", "update-work-metadata-parameter-description"),
     },
     writingGuide: renderRuntimePrompt("discuss-tools", "update-work-metadata-guide"),
+  },
+  write_synopsis: {
+    parameters: {
+      markdown: renderRuntimePrompt("discuss-tools", "write-synopsis-parameter-markdown"),
+    },
+    writingGuide: renderRuntimePrompt("discuss-tools", "write-synopsis-guide"),
+  },
+  write_outline: {
+    parameters: {
+      mode: renderRuntimePrompt("discuss-tools", "write-outline-parameter-mode"),
+      markdown: renderRuntimePrompt("discuss-tools", "write-outline-parameter-markdown"),
+      ops: renderRuntimePrompt("discuss-tools", "write-outline-parameter-ops"),
+      baseDigest: renderRuntimePrompt("discuss-tools", "write-outline-parameter-base-digest"),
+    },
+    writingGuide: renderRuntimePrompt("discuss-tools", "write-outline-guide"),
+  },
+  write_draft: {
+    parameters: {
+      body: renderRuntimePrompt("discuss-tools", "write-draft-parameter-body"),
+      heading: renderRuntimePrompt("discuss-tools", "write-draft-parameter-heading"),
+    },
+    writingGuide: renderRuntimePrompt("discuss-tools", "write-draft-guide"),
   },
   edit_draft: {
     parameters: {
@@ -308,6 +358,9 @@ function callbackForTool(
   if (name === "update_work_metadata") {
     return callbacks.updateWorkMetadata as ((input: never) => Promise<unknown>) | undefined
   }
+  if (name === "write_synopsis") return callbacks.writeSynopsis as ((input: never) => Promise<unknown>) | undefined
+  if (name === "write_outline") return callbacks.writeOutline as ((input: never) => Promise<unknown>) | undefined
+  if (name === "write_draft") return callbacks.writeDraft as ((input: never) => Promise<unknown>) | undefined
   if (name === "edit_draft") return callbacks.editDraft as ((input: never) => Promise<unknown>) | undefined
   if (name === "chapter_workflow") return callbacks.executeWorkflowTool as ((input: never) => Promise<unknown>) | undefined
   if (name === "publish_draft") return callbacks.publishDraft as ((input: never) => Promise<unknown>) | undefined
@@ -342,6 +395,21 @@ export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, ar
         name: "update_work_metadata", displayName: "作品元数据",
         definition: renderRuntimePrompt("discuss-tools", "update-work-metadata-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "update-work-metadata-scenario"),
+      }]),
+      ...(callbacks.writeSynopsis === undefined ? [] : [{
+        name: "write_synopsis", displayName: "写入梗概",
+        definition: renderRuntimePrompt("discuss-tools", "write-synopsis-definition"),
+        scenario: renderRuntimePrompt("discuss-tools", "write-synopsis-scenario"),
+      }]),
+      ...(callbacks.writeOutline === undefined ? [] : [{
+        name: "write_outline", displayName: "写入细纲",
+        definition: renderRuntimePrompt("discuss-tools", "write-outline-definition"),
+        scenario: renderRuntimePrompt("discuss-tools", "write-outline-scenario"),
+      }]),
+      ...(callbacks.writeDraft === undefined ? [] : [{
+        name: "write_draft", displayName: "写入草稿",
+        definition: renderRuntimePrompt("discuss-tools", "write-draft-definition"),
+        scenario: renderRuntimePrompt("discuss-tools", "write-draft-scenario"),
       }]),
       ...(callbacks.editDraft === undefined ? [] : [{
         name: "edit_draft", displayName: "草稿局部修订",
@@ -449,6 +517,14 @@ function requiredTargetStage(args: Record<string, unknown>): "synopsis" | "outli
   const value = args.targetStage
   if (value !== "synopsis" && value !== "outline") {
     throw new Error("targetStage 必须为 \"synopsis\" 或 \"outline\"")
+  }
+  return value
+}
+
+function requiredOutlineWriteMode(args: Record<string, unknown>): "full" | "patch" {
+  const value = args.mode
+  if (value !== "full" && value !== "patch") {
+    throw new Error('mode 必须为 "full" 或 "patch"')
   }
   return value
 }
@@ -584,6 +660,49 @@ export async function executeSynopsisTool(input: Readonly<{
       })
       context.signal?.throwIfAborted()
       return { ...envelope, status: "work_metadata_updated", result }
+    }
+    if (request.name === "write_synopsis") {
+      const args = parseArguments(request.arguments, ["markdown"])
+      if (callbacks.writeSynopsis === undefined) throw new Error("写入梗概工具不可用")
+      const result = await callbacks.writeSynopsis({
+        ...context,
+        markdown: requiredMarkdownBody(args, "markdown"),
+      })
+      context.signal?.throwIfAborted()
+      return { ...envelope, status: "synopsis_written", result }
+    }
+    if (request.name === "write_outline") {
+      const args = parseArguments(request.arguments, ["mode", "markdown", "ops", "baseDigest"])
+      if (callbacks.writeOutline === undefined) throw new Error("写入细纲工具不可用")
+      const mode = args.mode === undefined ? "full" : requiredOutlineWriteMode(args)
+      if (mode === "patch") {
+        const result = await callbacks.writeOutline({
+          ...context,
+          mode: "patch",
+          ops: requiredDraftEditOps(args.ops),
+          ...(args.baseDigest === undefined ? {} : { baseDigest: requiredText(args, "baseDigest") }),
+        })
+        context.signal?.throwIfAborted()
+        return { ...envelope, status: "outline_written", result }
+      }
+      const result = await callbacks.writeOutline({
+        ...context,
+        mode: "full",
+        markdown: requiredMarkdownBody(args, "markdown"),
+      })
+      context.signal?.throwIfAborted()
+      return { ...envelope, status: "outline_written", result }
+    }
+    if (request.name === "write_draft") {
+      const args = parseArguments(request.arguments, ["body", "heading"])
+      if (callbacks.writeDraft === undefined) throw new Error("写入草稿工具不可用")
+      const result = await callbacks.writeDraft({
+        ...context,
+        body: requiredMarkdownBody(args, "body"),
+        ...(args.heading === undefined ? {} : { heading: requiredText(args, "heading") }),
+      })
+      context.signal?.throwIfAborted()
+      return { ...envelope, status: "draft_written", result }
     }
     if (request.name === "edit_draft") {
       const args = parseArguments(request.arguments, ["ops", "heading", "baseDigest"])

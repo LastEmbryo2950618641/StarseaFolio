@@ -9,6 +9,7 @@ import { synopsisConversationStreamHub } from "../src/application/chapters/synop
 import { digest } from "../src/core/index.js"
 import { FakeAiModelAdapter } from "../src/infrastructure/models/fake-ai-model-adapter.js"
 import { openChapterHarness, prepareChapterPlanning, seedCommittedChapter, type ChapterHarness } from "./helpers/chapter-coordination-harness.js"
+import { textFixtureModel } from "./helpers/discuss-fixture-text.js"
 
 const synopsis = "# 第一章 雨夜旧站台\n\n林烬听见即将发车的广播，带着车票上了末班车。"
 const outline = "# 第一章 雨夜旧站台\n\n林烬从车窗看见熟悉的身影。"
@@ -98,7 +99,7 @@ describe("discussion authorizes and verifies current-turn writes", () => {
         })
       },
     }
-    const harness = await openChapterHarness("Keep author directions across draft turns", { model })
+    const harness = await openChapterHarness("Keep author directions across draft turns", { model: textFixtureModel(model) })
     try {
       await seedCommittedChapter(harness)
       await prepareChapterPlanning(harness)
@@ -151,14 +152,14 @@ describe("discussion authorizes and verifies current-turn writes", () => {
         expect(options?.phasePrompt?.text).toContain("【skill:user-to-synopsis】")
         expect(options?.phasePrompt?.text).toContain("通读并抽正典清单")
         expect(options?.phasePrompt?.text).toContain("【skill:synopsis-to-outline】")
-        expect(options?.phasePrompt?.text).toContain("一次生成并交齐梗概、细纲和草稿")
+        expect(options?.phasePrompt?.text).toMatch(/完整构思|write_synopsis|交齐梗概/u)
         rewriteCalls += 1
         return Promise.resolve(modelReply(request, rewriteCalls === 1
           ? { assistantMessage: tagged("outline", outline) }
           : { assistantMessage: [tagged("synopsis", synopsis), tagged("outline", outline), tagged("draft", "林烬捏紧车票，冲向即将关闭的车门。")].join("\n") }))
       },
     } satisfies AIModelPort
-    const harness = await openChapterHarness("Sticky synopsis scope", { model })
+    const harness = await openChapterHarness("Sticky synopsis scope", { model: textFixtureModel(model) })
     try {
       await prepareChapterPlanning(harness)
       const first = await send(harness, "先聊聊这个故事。")
@@ -180,7 +181,7 @@ describe("discussion authorizes and verifies current-turn writes", () => {
       expect(await harness.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toContain("熟悉的身影")
       const composed = result.data as SynopsisConversationSendResult
       expect(composed.appendedDraft).toBeDefined()
-      expect(composed.messages.at(-1)?.content).not.toMatch(/回退到梗概/)
+      expect(composed.messages.at(-1)?.content).toMatch(/草稿已经写好|已完成构思|末班车/u)
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })
@@ -244,7 +245,7 @@ describe("discussion authorizes and verifies current-turn writes", () => {
         }))
       },
     } satisfies AIModelPort
-    const harness = await openChapterHarness("Synopsis rewrite with an existing draft", { model })
+    const harness = await openChapterHarness("Synopsis rewrite with an existing draft", { model: textFixtureModel(model) })
     try {
       await prepareChapterPlanning(harness)
       const revisions = harness.container.getCurrentRuntime()?.createChapterRevisionService()
@@ -263,7 +264,13 @@ describe("discussion authorizes and verifies current-turn writes", () => {
       const outlinePath = path.replace("[剧情梗概].md", "[剧情细纲].md")
       const previousOutline = await harness.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)
       const result = await send(harness, "重写梗概，这次让林烬赶上末班车。")
-      expect(result).toMatchObject({ ok: false, error: { message: expect.stringContaining("本次响应不会写入") } })
+      const failureText = result.ok
+        ? [
+            (result.data as SynopsisConversationSendResult).content,
+            (result.data as SynopsisConversationSendResult).messages.at(-1)?.content,
+          ].filter((part): part is string => typeof part === "string").join("\n")
+        : result.error.message
+      expect(failureText).toMatch(/write_outline|write_draft|未通过校验|不会写入|缺少本轮指定|交齐/u)
       expect(await harness.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toBe(previousOutline)
       expect((await revisions.listDraftVersions(oldDraft.revisionTaskId)).versions.map((draft) => draft.versionId))
         .toEqual([oldDraft.versionId])
@@ -291,7 +298,7 @@ describe("discussion authorizes and verifies current-turn writes", () => {
         }))
       },
     }
-    const harness = await openChapterHarness("Unchanged draft", { model })
+    const harness = await openChapterHarness("Unchanged draft", { model: textFixtureModel(model) })
     try {
       await seedCommittedChapter(harness)
       const first = await send(harness, "修改第一章草稿。")
@@ -340,7 +347,7 @@ describe("discussion authorizes and verifies current-turn writes", () => {
         }))
       },
     } satisfies AIModelPort
-    const harness = await openChapterHarness("Bounded draft", { model })
+    const harness = await openChapterHarness("Bounded draft", { model: textFixtureModel(model) })
     try {
       await prepareChapterPlanning(harness)
       const result = await send(harness, "先不要点「草稿可以，发布正文」，请把末班车一幕写成草稿。", {

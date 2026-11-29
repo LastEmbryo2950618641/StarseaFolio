@@ -20,13 +20,25 @@
 
 【update_work_metadata】更新整部作品的显示名（title）和/或简介（description，最多 300 字）。至少提供其一。这不是章名；章名用 rename_chapter。用户要求起书名、改书名或改简介时必须调用本工具；不要只嘴改，也不要用 bash 改项目配置。
 
+## write-synopsis-guide
+
+【write_synopsis】写入**当前焦点章**完整梗概 Markdown。markdown 为整份梗概正文（可含标题行）。完整构思时须在同一讨论循环内按序：先 write_synopsis，再 write_outline，再 write_draft；一次只 invoke 一个工具。invoke 前在思考通道做构思自检与去 AI 味回读。未获 writeScope 授权时不要调用。不要再用 `<compose-synopsis>` 标签交付。
+
+## write-outline-guide
+
+【write_outline】写入**当前焦点章**细纲。mode 默认 full：提供完整 markdown。mode=patch：提供 ops（1–20 对 oldText/newText，oldText 须在当前细纲唯一命中；删除时 newText 为空），可选 baseDigest。完整构思时须先成功 write_synopsis（若本轮授权梗概），再本工具，再 write_draft。局部细纲修订只用 mode=patch，不要再用 `<compose-outline-patch>`。未获授权不要调用。
+
+## write-draft-guide
+
+【write_draft】追加**当前焦点章**完整草稿版本。body 为小说正文；可选 heading（不含「第N章」前缀）。完整构思时须在 write_synopsis → write_outline 之后调用。宿主会追加草稿版本，不覆盖历史。整章新写／重写走本工具或 chapter_workflow；已有草稿的局部改用 edit_draft。上下文已有 outline-to-draft 指南或「宿主已注入」时勿再 load；缺失时先 load_skill(outline-to-draft)。不要再用 `<compose-draft>` 标签交付。
+
 ## edit-draft-guide
 
-【edit_draft】在**已有**当前焦点章草稿上做局部修订。**调用前先 `load_skill`（`skillId=edit-draft`）**；上下文已有「# 已有草稿局部修订」或「【skill:edit-draft】」视为已加载，勿重复 load。指南含去 AI 味提醒与写前自检：改稿须想起并应用系统提示词《去 AI 味与写作声音》，invoke 前在思考通道做完自检。ops 为 1–20 对 exact search/replace（oldText 必须在当前草稿正文中唯一命中；删除时 newText 为空字符串）。可选 heading 改草稿标题；可选 baseDigest 与当前草稿正文 digest 对齐防冲突。宿主会追加新草稿版本，不覆盖历史版本。没有草稿时不要调用本工具：先用 chapter_workflow 或完整构思的 `<compose-draft>` 生成。整章重写也优先 chapter_workflow / `<compose-draft>`，不要硬凑大量 patch。
+【edit_draft】在**已有**当前焦点章草稿上做局部修订。**调用前先 `load_skill`（`skillId=edit-draft`）**；上下文已有「# 已有草稿局部修订」或「【skill:edit-draft】」视为已加载，勿重复 load。指南含去 AI 味提醒与写前自检：改稿须想起并应用系统提示词《去 AI 味与写作声音》，invoke 前在思考通道做完自检。ops 为 1–20 对 exact search/replace（oldText 必须在当前草稿正文中唯一命中；删除时 newText 为空字符串）。可选 heading 改草稿标题；可选 baseDigest 与当前草稿正文 digest 对齐防冲突。宿主会追加新草稿版本，不覆盖历史版本。没有草稿时不要调用本工具：先用 write_draft 或 chapter_workflow 生成。整章重写也优先 write_draft / chapter_workflow，不要硬凑大量 patch。
 
 ## chapter-workflow-guide
 
-【正文推演工具】把情节推演成**草稿**（不是正式正文）。默认作用于焦点章。userInput 写清事件、人物动机、因果与信息边界、场景起止、预期结局和要改进之处；必须先有当前章有效的剧情梗概、细纲和人物准备，再参考这些材料及证据；梗概确认状态不作为门禁。heading 为标题（单章时）。批量：可传 chapterSequences（绝对章号数组），一次 invoke 为多章各生成草稿；勿在同轮 publish_draft。只追加草稿版本，不修订图、不覆盖正式正文；可多次调用比较草稿。若用户已提供完整正文、只需落库并图治理：不要调用本工具，改用 `chapterDraftProposal` / `chapterDraftProposals`，再图治理。工具可能因项目设置关闭而不可用；关闭时改用草稿提案字段。
+【正文推演工具】把情节推演成**草稿**（不是正式正文）。默认作用于焦点章。userInput 写清事件、人物动机、因果与信息边界、场景起止、预期结局和要改进之处；必须先有当前章有效的剧情梗概、细纲和人物准备，再参考这些材料及证据；梗概确认状态不作为门禁。heading 为标题（单章时）。批量：可传 chapterSequences（绝对章号数组），一次 invoke 为多章各生成草稿；勿在同轮 publish_draft。只追加草稿版本，不修订图、不覆盖正式正文；可多次调用比较草稿。若用户已提供完整正文、只需落库并图治理：优先 write_draft，或改用 `chapterDraftProposal` / `chapterDraftProposals`，再图治理。工具可能因项目设置关闭而不可用；关闭时改用 write_draft。
 
 ## publish-draft-guide
 
@@ -87,6 +99,30 @@
 ## update-work-metadata-scenario
 
 用户要求起名、改书名、改作品简介，或新建作品需给出正式作品名时。
+
+## write-synopsis-definition
+
+写入当前焦点章完整梗概 Markdown，供宿主校验后落盘。
+
+## write-synopsis-scenario
+
+本轮获准写/改梗概时；完整构思须先调用本工具，再 write_outline、write_draft。
+
+## write-outline-definition
+
+写入当前焦点章完整细纲，或 mode=patch 做局部 search/replace。
+
+## write-outline-scenario
+
+本轮获准写/改细纲或局部修订细纲时；完整构思在 write_synopsis 之后调用。
+
+## write-draft-definition
+
+追加当前焦点章完整草稿版本（非整章局部修订）。
+
+## write-draft-scenario
+
+本轮获准写整章草稿时；完整构思在 write_outline 之后调用。已有草稿局部改用 edit_draft。
 
 ## edit-draft-definition
 
@@ -215,6 +251,34 @@ string (optional；作品显示名/书名)
 ## update-work-metadata-parameter-description
 
 string (optional；作品简介，最多 300 字)
+
+## write-synopsis-parameter-markdown
+
+string (required；完整梗概 Markdown)
+
+## write-outline-parameter-mode
+
+"full" | "patch" (optional；默认 full)
+
+## write-outline-parameter-markdown
+
+string (mode=full 时必填；完整细纲 Markdown)
+
+## write-outline-parameter-ops
+
+Array<{oldText:string,newText:string}> (mode=patch 时必填；1–20 条；oldText 须在当前细纲唯一命中)
+
+## write-outline-parameter-base-digest
+
+string (optional；mode=patch 时与当前细纲 digest 对齐防冲突)
+
+## write-draft-parameter-body
+
+string (required；完整小说草稿正文)
+
+## write-draft-parameter-heading
+
+string (optional；不含「第N章」前缀的草稿标题)
 
 ## edit-draft-parameter-ops
 

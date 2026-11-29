@@ -37,7 +37,7 @@ describe("compose tool request protocol", () => {
       .toThrow(/arguments/u)
   })
 
-  it("accepts rename_chapter, update_work_metadata and edit_draft", () => {
+  it("accepts rename_chapter, update_work_metadata, write_* and edit_draft", () => {
     expect(parseComposeToolRequest([
       "<tool-request>",
       "name: rename_chapter",
@@ -52,6 +52,27 @@ describe("compose tool request protocol", () => {
     expect(parseComposeToolRequest(
       '<tool-request>\nname: update_work_metadata\naction: describe\n</tool-request>',
     ).toolRequest).toEqual({ name: "update_work_metadata", action: "describe" })
+    expect(parseComposeToolRequest([
+      "<tool-request>",
+      "name: write_synopsis",
+      "action: invoke",
+      'arguments: {"markdown":"# 梗概\\n内容"}',
+      "</tool-request>",
+    ].join("\n")).toolRequest).toMatchObject({ name: "write_synopsis", action: "invoke" })
+    expect(parseComposeToolRequest([
+      "<tool-request>",
+      "name: write_outline",
+      "action: invoke",
+      'arguments: {"markdown":"# 细纲\\n内容"}',
+      "</tool-request>",
+    ].join("\n")).toolRequest).toMatchObject({ name: "write_outline", action: "invoke" })
+    expect(parseComposeToolRequest([
+      "<tool-request>",
+      "name: write_draft",
+      "action: invoke",
+      'arguments: {"body":"正文","heading":"标题"}',
+      "</tool-request>",
+    ].join("\n")).toolRequest).toMatchObject({ name: "write_draft", action: "invoke" })
     expect(parseComposeToolRequest([
       "<tool-request>",
       "name: edit_draft",

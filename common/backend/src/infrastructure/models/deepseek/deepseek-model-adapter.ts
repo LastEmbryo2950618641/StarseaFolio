@@ -473,7 +473,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
                 decisionRecordIds: [],
                 unresolvedDependencies: [],
                 reason: "Pure-text compose response",
-                selfReview: "Protocol tags are parsed by the host before persistence.",
+                selfReview: "Chapter writes are delivered via write_synopsis / write_outline / write_draft tools; leftover compose tags are ordinary prose.",
               })
           return {
             result: textResult,

@@ -18,8 +18,12 @@ export function restoreDiscussWrites(
 ): SynopsisDiscussArtifact {
   if (pending === undefined || current.toolRequest !== undefined) return current
   if (current.focusChange !== undefined && current.focusChange.chapterSequence !== chapterSequence) return current
+  // Only treat title/volume as a conflict when pending also set them to a different value.
+  // Write tools often leave those keys unset while the final prose announces a chapter title.
   if ((["chapterTitle", "volumeFolderName", "titleAlignTarget"] as const)
-    .some((key) => current[key] !== undefined && current[key] !== pending[key])) return current
+    .some((key) => current[key] !== undefined && pending[key] !== undefined && current[key] !== pending[key])) {
+    return current
+  }
 
   const retained = { ...pending }
   // A changed upstream plan invalidates downstream text retained before the repair.

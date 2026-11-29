@@ -37,11 +37,35 @@ describe("pending discussion writes", () => {
     expect(restoreDiscussWrites(pending, current, 1)).toEqual(current)
   })
 
-  it("discards the retained proposal when focus or chapter identity changes", () => {
-    for (const fields of [{ focusChange: { chapterSequence: 2 } }, { chapterTitle: "新标题" }, { volumeFolderName: "第二卷 雨后" }]) {
-      const current = artifact(fields)
-      expect(restoreDiscussWrites(pending, current, 1)).toEqual(current)
-    }
+  it("discards the retained proposal when focus changes or pending title conflicts", () => {
+    const focusCurrent = artifact({ focusChange: { chapterSequence: 2 } })
+    expect(restoreDiscussWrites(pending, focusCurrent, 1)).toEqual(focusCurrent)
+
+    const pendingWithTitle = retainDiscussWrites(artifact({
+      synopsisBody: "梗概",
+      outlineBody: "大纲",
+      chapterDraftProposal: draft,
+      chapterTitle: "旧标题",
+    }))
+    const titleCurrent = artifact({ chapterTitle: "新标题" })
+    expect(restoreDiscussWrites(pendingWithTitle, titleCurrent, 1)).toEqual(titleCurrent)
+
+    const volumePending = retainDiscussWrites(artifact({
+      synopsisBody: "梗概",
+      outlineBody: "大纲",
+      chapterDraftProposal: draft,
+      volumeFolderName: "第一卷 旧名",
+    }))
+    const volumeCurrent = artifact({ volumeFolderName: "第二卷 雨后" })
+    expect(restoreDiscussWrites(volumePending, volumeCurrent, 1)).toEqual(volumeCurrent)
+  })
+
+  it("keeps tool writes when the final reply only announces a chapter title", () => {
+    const restored = restoreDiscussWrites(pending, artifact({ chapterTitle: "世界种子" }), 1)
+    expect(restored.synopsisBody).toBe("梗概")
+    expect(restored.outlineBody).toBe("大纲")
+    expect(restored.chapterDraftProposal).toEqual(draft)
+    expect(restored.chapterTitle).toBe("世界种子")
   })
 
   it("invalidates downstream writing after a synopsis change", () => {

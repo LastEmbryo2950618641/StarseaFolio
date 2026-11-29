@@ -45,9 +45,9 @@ describe("canonical compose stage", () => {
 
     const document = readResource(composePath)
     const discussion = extractPromptDocSection(document, "phase:synopsis-discuss")
-    expect(discussion).toContain("<compose-synopsis>")
-    expect(discussion).toContain("<compose-outline>")
-    expect(discussion).toContain("<compose-draft>")
+    expect(discussion).toContain("write_synopsis")
+    expect(discussion).toContain("write_outline")
+    expect(discussion).toContain("write_draft")
     expect(discussion).not.toContain("输出 JSON：顶层含")
 
     const legacyDraft = readResource("resources/v1/prompt-docs/stages/03-draft.md")
@@ -66,7 +66,7 @@ describe("canonical compose stage", () => {
         expect(stagePromptDocForSkill(id)?.resourcePath).toBe(composePath)
         const section = extractPromptDocSection(document, `skill:${id}`)
         if (["plot-synopsis", "user-to-synopsis", "synopsis-to-outline"].includes(id)) {
-          expect(section).toMatch(/完整构思[^\n]*同一回复/u)
+          expect(section).toMatch(/完整构思[^\n]*同一讨论循环/u)
         } else {
           expect(section).toBe(extractPromptDocSection(legacy, `skill:${id}`))
         }
