@@ -738,4 +738,61 @@ describe("precise chapter progression", () => {
       await closeHarness(harness)
     }
   })
+
+  it("appends next-step transition hints after each successful write receipt", async () => {
+    const discussCalls: DiscussCall[] = []
+    let step = 0
+    const toolBlock = (name: string, action: "describe" | "invoke", args?: object): string => [
+      "<tool-request>",
+      `name: ${name}`,
+      `action: ${action}`,
+      ...(args === undefined ? [] : [`arguments: ${JSON.stringify(args)}`]),
+      "</tool-request>",
+    ].join("\n")
+    const model = createPreciseModel({
+      discussCalls,
+      reply: ({ prompt }) => {
+        if (!prompt.includes("完整构思")) return "先讨论方向，本轮不写入。"
+        step += 1
+        if (step === 1) return ["先看写入协议。", toolBlock("write_synopsis", "describe")].join("\n")
+        if (step === 2) return ["写入梗概。", toolBlock("write_synopsis", "invoke", { markdown: composeSynopsis })].join("\n")
+        if (step === 3) return ["梗概成功，转细纲。", toolBlock("write_outline", "describe")].join("\n")
+        if (step === 4) return ["写入细纲。", toolBlock("write_outline", "invoke", { markdown: composeOutline })].join("\n")
+        if (step === 5) return ["细纲成功，转草稿。", toolBlock("write_draft", "describe")].join("\n")
+        if (step === 6) return ["写入草稿。", toolBlock("write_draft", "invoke", { body: composeDraft })].join("\n")
+        return "已完成构思。"
+      },
+    })
+    const harness = await openChapterHarness("Write receipt transition hints", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const sent = await send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+
+      expect(sent.appendedDraft).toBeDefined()
+      const synopsisPath = sent.session.synopsisPath
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath))
+        .toContain("末班车广播前追上失踪者留下的线索")
+
+      // describe 不产生衔接提示；invoke 成功后紧随「系统衔接」指明下一步。
+      const contextOf = (index: number): string => discussCalls[index]?.context ?? ""
+      const synopsisHint = discussCalls.findIndex((call) => call.context.includes("系统衔接：本轮梗概已收到"))
+      expect(synopsisHint).toBeGreaterThan(0)
+      expect(contextOf(synopsisHint)).toContain("synopsis_written")
+      expect(contextOf(synopsisHint)).toContain("调用 write_outline")
+      expect(contextOf(synopsisHint)).toContain("本轮不要再调用 write_synopsis")
+      expect(contextOf(synopsisHint - 1)).not.toContain("系统衔接：本轮")
+      expect(contextOf(synopsisHint - 1)).not.toContain("synopsis_written")
+      const outlineHint = discussCalls.findIndex((call) => call.context.includes("系统衔接：本轮细纲已收到"))
+      expect(outlineHint).toBeGreaterThan(synopsisHint)
+      expect(contextOf(outlineHint)).toContain("outline_written")
+      expect(contextOf(outlineHint)).toContain("调用 write_draft")
+      expect(contextOf(outlineHint)).toContain("本轮不要再调用 write_outline")
+      const draftHint = discussCalls.findIndex((call) => call.context.includes("系统衔接：本轮草稿已收到"))
+      expect(draftHint).toBeGreaterThan(outlineHint)
+      expect(contextOf(draftHint)).toContain("draft_written")
+      expect(contextOf(draftHint)).toContain("不要再调用任何 write_* 工具")
+    } finally {
+      await closeHarness(harness)
+    }
+  })
 })

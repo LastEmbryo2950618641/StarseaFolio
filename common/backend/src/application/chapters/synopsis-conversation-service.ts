@@ -4652,7 +4652,7 @@ export class SynopsisConversationService {
                     textToolFormat,
                   ].join("\n")
                 : [sections.length === 3
-                    ? "本轮执行完整构思：在同一讨论循环内按序各 invoke 一次 write_synopsis → write_outline → write_draft（一次只调用一个工具）。即使当前文件缺少梗概或细纲，也直接用本轮已写入的前置产物完成后两段。宿主校验工具结果后落盘。生成期间不要声称已保存或已发布。用户已点「开始构思」，本轮禁止再提新的确认问题、禁止改用选项征询，也不要仅输出讨论或计划；缺失的人物、场景细节按已有材料自行合理推定，并把推定写进梗概与细纲。禁止跳过前段直接 write_draft。"
+                    ? "本轮执行完整构思：在同一讨论循环内按序各 invoke 一次 write_synopsis → write_outline → write_draft（一次只调用一个工具）。每个写入工具成功后，宿主会追加「系统衔接」提示指明下一步：收到提示后立即执行该下一步，不要重复调用已成功的写入工具——同一写入工具本轮只 invoke 一次。即使当前文件缺少梗概或细纲，也直接用本轮已写入的前置产物完成后两段。宿主校验工具结果后落盘。生成期间不要声称已保存或已发布。用户已点「开始构思」，本轮禁止再提新的确认问题、禁止改用选项征询，也不要仅输出讨论或计划；缺失的人物、场景细节按已有材料自行合理推定，并把推定写进梗概与细纲。禁止跳过前段直接 write_draft。"
                     : "本轮仅可交付下列获准产物（通过对应 write_* 工具）。",
                     "需要资料时先调用原生读取工具。资料齐全后，按下列顺序分别 invoke 写入工具。工具请求回合不要夹带其它写入。",
                     textToolFormat,
@@ -5327,11 +5327,18 @@ export class SynopsisConversationService {
               content: JSON.stringify(toolResult),
             })
           } else {
+            const transitionHint = toolFailed || toolRequest.action !== "invoke" ? undefined
+              : discussWriteTransitionHint(toolRequest.name, toolResult, scopedComposeIntent(input.writeScope))
             await this.dependencies.conversation.appendDiscussContextMessages({
               sessionId: input.sessionId,
               projectId: input.projectId,
               createdAtMs: this.dependencies.now(),
-              messages: [{ role: "system", kind: "phase_instruction", content: JSON.stringify(toolResult) }],
+              messages: [
+                { role: "system", kind: "phase_instruction", content: JSON.stringify(toolResult) },
+                ...(transitionHint === undefined ? [] : [{
+                  role: "system", kind: "phase_instruction", content: transitionHint,
+                }] as const),
+              ],
             })
           }
           // The next model round must see the result it is expected to act on.
@@ -9056,6 +9063,33 @@ function scopedComposeIntent(scope: DiscussTurnWriteScope | undefined): Readonly
     ...(scope.outline === undefined ? {} : { outline: scope.outline }),
     ...(scope.draft === undefined ? {} : { draft: scope.draft }),
   }
+}
+
+/**
+ * Next-step guidance appended right after a successful write-tool receipt.
+ * Small models re-anchor on the first instruction line each round and restart
+ * from write_synopsis; this tells them which single step comes next instead.
+ */
+function discussWriteTransitionHint(
+  toolName: string,
+  result: Record<string, unknown>,
+  intent: Readonly<{ synopsis?: "create" | "rewrite"; outline?: "create" | "rewrite"; draft?: "write" }> | undefined,
+): string | undefined {
+  const status = typeof result.status === "string" ? result.status : ""
+  if (toolName === "write_synopsis" && status === "synopsis_written") {
+    return intent?.outline !== undefined
+      ? "系统衔接：本轮梗概已收到并暂存。立即执行下一步：调用 write_outline（先 describe 再 invoke，完整细纲放 arguments.markdown）。本轮不要再调用 write_synopsis——梗概只交付一次，重复调用不会改进结果；细纲成功后再按衔接提示调用 write_draft。"
+      : "系统衔接：本轮梗概已收到并暂存。若本轮还需细纲或草稿，下一步调用对应 write_* 工具；写入已齐则输出简短收尾说明。本轮不要重复调用 write_synopsis。"
+  }
+  if (toolName === "write_outline" && status === "outline_written") {
+    return intent?.draft === "write"
+      ? "系统衔接：本轮细纲已收到并暂存。立即执行下一步：调用 write_draft（先 describe 再 invoke，完整草稿放 arguments.body）。本轮不要再调用 write_outline。"
+      : "系统衔接：本轮细纲已收到并暂存。若本轮还需草稿，下一步调用 write_draft；写入已齐则输出简短收尾说明。本轮不要重复调用 write_outline。"
+  }
+  if (toolName === "write_draft" && status === "draft_written") {
+    return "系统衔接：本轮草稿已收到并暂存。本轮写入完成，请输出简短收尾说明；本轮不要再调用任何 write_* 工具。"
+  }
+  return undefined
 }
 
 function assessDiscussWriteScope(
