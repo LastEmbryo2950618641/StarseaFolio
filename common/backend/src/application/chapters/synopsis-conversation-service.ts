@@ -4555,6 +4555,14 @@ export class SynopsisConversationService {
           options: {
             authorMessage,
             phasePrompt: (() => {
+               const textToolFormat = [
+                 "需要非读取工具时，另起一个 <tool-request> 文本块。每个字段占一行，字段名后用半角冒号；name 和 action 的值不加引号，invoke 时 arguments 使用单行 JSON。以下仅为格式示例，工具名和参数以本轮任务为准：",
+                 "<tool-request>",
+                 "name: write_synopsis",
+                 "action: invoke",
+                 'arguments: {"markdown":"# 章梗概\\n正文"}',
+                 "</tool-request>",
+               ].join("\n")
                if (input.volumeBoundary !== undefined) {
                  const action = input.volumeBoundary
                  const instruction = action === "start" ? "开始当前卷，下一轮进入创作设定。"
@@ -4581,7 +4589,7 @@ export class SynopsisConversationService {
               }
               if (firstVolumeText) {
                   const guidance = phasePrompt.text.replace(/^输出 JSON：顶层含[^\n]*\n?/mu, "")
-                  const text = `${guidance}\n\n卷级首次写入使用纯文本。按顺序输出 <compose-volume-synopsis>、<compose-volume-outline>、<compose-volume-meta>，每个开闭标签独占一行。前两块写完整 Markdown，最后一块依次填写 targetChapterCount: 正整数 和 targetWordCount: 正整数。写作设置 creationDeskSettings 用 <writing-settings> 独立块，每行一个键值（key: value），只允许以下键名，禁止自造或改写字段名：novelMajorCategoryRulePath、novelSubcategoryRulePath、descriptionRulePath、proseStyleRulePath、minimumWordCount、maximumWordCount、boundaryPace、causalityFocus。三条规则路径必须逐字引用本轮已提供的真实候选路径；字数须同时给最小值和最大值；boundaryPace 取 advance_allowed 或 hold_without_resolution；causalityFocus 取 auto、buildup、action 或 payoff。只补写作设置时可单独提交写作设置块。如需本轮结束后自动继续下一轮，另起一行写 <continue-turn/>。需要 Todo 等非读取工具时另起一个 <tool-request> 块（name、action，invoke 时加一行 arguments 单行 JSON）；读取资料用原生读取工具；不输出 JSON 封套。`
+                  const text = `${guidance}\n\n卷级首次写入使用纯文本。按顺序输出 <compose-volume-synopsis>、<compose-volume-outline>、<compose-volume-meta>，每个开闭标签独占一行。前两块写完整 Markdown，最后一块依次填写 targetChapterCount: 正整数 和 targetWordCount: 正整数。写作设置 creationDeskSettings 用 <writing-settings> 独立块，每行一个键值（key: value），只允许以下键名，禁止自造或改写字段名：novelMajorCategoryRulePath、novelSubcategoryRulePath、descriptionRulePath、proseStyleRulePath、minimumWordCount、maximumWordCount、boundaryPace、causalityFocus。三条规则路径必须逐字引用本轮已提供的真实候选路径；字数须同时给最小值和最大值；boundaryPace 取 advance_allowed 或 hold_without_resolution；causalityFocus 取 auto、buildup、action 或 payoff。只补写作设置时可单独提交写作设置块。如需本轮结束后自动继续下一轮，另起一行写 <continue-turn/>。读取资料用原生读取工具；不输出 JSON 封套。\n\n${textToolFormat}`
                   return { ...phasePrompt, text, digest: digest(text) }
                 }
               if (isFocusOnlyScope(input.writeScope)) {
@@ -4625,7 +4633,8 @@ export class SynopsisConversationService {
                    ...(input.writeScope.volumeOutline === true ? ["<compose-volume-outline>\n卷大纲 Markdown\n</compose-volume-outline>"] : []),
                    ...(input.writeScope.volumeTargets === true ? ["<compose-volume-meta>\ntargetChapterCount: 正整数\ntargetWordCount: 正整数\n</compose-volume-meta>"] : []),
                    ...(input.writeScope.volume === "whole_volume" ? ['逐章使用 <compose-volume-chapter index="N">，N 为绝对章序号。块内依次使用可选的 <compose-volume-chapter-title>、必填的 <compose-volume-chapter-synopsis> 和 <compose-volume-chapter-outline>。闭合每个标签，包括外层 </compose-volume-chapter>。'] : []),
-                   "如需本轮结束后自动继续下一轮，另起一行写 <continue-turn/>。需要 Todo 等非读取工具时另起一个 <tool-request> 块（name、action，invoke 时加一行 arguments 单行 JSON）；读取资料用原生读取工具。",
+                   "如需本轮结束后自动继续下一轮，另起一行写 <continue-turn/>。读取资料用原生读取工具。",
+                   textToolFormat,
                  ]
                  const text = ["按顺序输出以下获准的卷规划标签。每个开闭标签独占一行。可在所有块之前提供说明。", ...blocks].join("\n\n")
                  return { ...phasePrompt, text, digest: digest(text) }
@@ -4638,11 +4647,15 @@ export class SynopsisConversationService {
               } as const
               const titleAuthorized = input.writeScope?.chapterTitle === true
               const protocol = sections.length === 0
-                ? "用普通文本回复讨论。构思正文须通过 write_synopsis / write_outline / write_draft 工具落盘，不要用 compose-* 标签交付（若仍输出标签，宿主仅当普通可见文本，不会写入）。需要资料时调用原生读取工具；需要 Todo、正文推演、write_*、edit_draft、rename_chapter、update_work_metadata 等工具时，只输出 <tool-request> 文本块（name、action，invoke 时再加一行 arguments 单行 JSON），不要自造其他标签。局部改已有草稿：先 load_skill(edit-draft)，再 edit_draft。"
+                ? [
+                    "用普通文本回复讨论。构思正文须通过 write_synopsis / write_outline / write_draft 工具落盘。需要资料时调用原生读取工具。局部改已有草稿：先 load_skill(edit-draft)，再 edit_draft。",
+                    textToolFormat,
+                  ].join("\n")
                 : [sections.length === 3
                     ? "本轮执行完整构思：在同一讨论循环内按序各 invoke 一次 write_synopsis → write_outline → write_draft（一次只调用一个工具）。即使当前文件缺少梗概或细纲，也直接用本轮已写入的前置产物完成后两段。宿主校验工具结果后落盘。生成期间不要声称已保存或已发布。用户已点「开始构思」，本轮禁止再提新的确认问题、禁止改用选项征询，也不要仅输出讨论或计划；缺失的人物、场景细节按已有材料自行合理推定，并把推定写进梗概与细纲。禁止跳过前段直接 write_draft。"
                     : "本轮仅可交付下列获准产物（通过对应 write_* 工具）。",
-                    "需要资料时先调用原生读取工具；需要 Todo、edit_draft、rename_chapter、update_work_metadata 等非读取工具时，另起一个 <tool-request> 块。资料齐全后，按下列顺序分别 invoke 写入工具；工具请求回合不要夹带其它写入。",
+                    "需要资料时先调用原生读取工具。资料齐全后，按下列顺序分别 invoke 写入工具。工具请求回合不要夹带其它写入。",
+                    textToolFormat,
                     ...sections.map((section) => `- ${writeTools[section]}`),
                     ...(titleAuthorized
                       ? ["本轮同时获准改章名：请先单独调用 rename_chapter（title 不含「第N章」前缀），不要只嘴改。"]
@@ -4854,7 +4867,7 @@ export class SynopsisConversationService {
             remainingCalls -= 1
             await noteDiscussBlock(
               "text_protocol",
-              `${message} 请严格按本轮协议重新提交：构思写入用 write_synopsis / write_outline / write_draft；局部改已有草稿用 edit_draft；其它宿主标签保持原格式。`,
+              `${message} 请严格按本轮协议重新提交：<tool-request> 块内每行一个字段，字段名后用半角冒号而不是等号、值不加引号，例如 name: write_synopsis / action: invoke / arguments: {"markdown":"..."}（arguments 为单行 JSON）。构思写入用 write_synopsis / write_outline / write_draft；局部改已有草稿用 edit_draft；其它宿主标签保持原格式。`,
             )
             attempt += 1
             continue

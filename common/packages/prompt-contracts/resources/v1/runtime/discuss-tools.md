@@ -6,7 +6,7 @@
 
 ## catalog-instruction
 
-按需使用 artifact.toolRequest；先 action=describe 再 action=invoke；arguments 为 JSON 字符串。工具与正文通道流程以《创作台讨论工作流》为准（系统规则已注入）；每次请求只带 assistantMessage、finalSelfReview、toolRequest；锁定本轮 chapterSequence。
+非读取工具在正文里用 `<tool-request>` 文本块提交（详见《创作台讨论工作流》）：块内每行一个字段，字段名后写半角冒号，不是等号、不加引号；`arguments` 为单行 JSON。例：`<tool-request>` 换行 `name: todo_write` 换行 `action: invoke` 换行 `arguments: {"merge":false,"todos":[]}` 换行 `</tool-request>`。先 describe 再 invoke。工具与正文通道流程以《创作台讨论工作流》为准（系统规则已注入）；每次请求只带 assistantMessage、finalSelfReview、toolRequest；锁定本轮 chapterSequence。
 
 ## character-update-guide
 

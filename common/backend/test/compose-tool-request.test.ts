@@ -28,6 +28,30 @@ describe("compose tool request protocol", () => {
       .toMatchObject({ name: "chapter_workflow", action: "describe" })
   })
 
+  it("accepts XML-attribute style fields with quotes and blank lines", () => {
+    const args = { markdown: '# 梗概\n正文含有"引号"。' }
+    const parsed = parseComposeToolRequest([
+      "<tool-request>",
+      'name="write_synopsis"',
+      "",
+      'action="invoke"',
+      `arguments=${JSON.stringify(JSON.stringify(args))}`,
+      "</tool-request>",
+    ].join("\n"))
+    expect(parsed.toolRequest).toEqual({
+      name: "write_synopsis",
+      action: "invoke",
+      arguments: JSON.stringify(args),
+    })
+  })
+
+  it("accepts unquoted equals-style fields", () => {
+    const parsed = parseComposeToolRequest(
+      "<tool-request>\nname=todo_write\naction=describe\n</tool-request>",
+    )
+    expect(parsed.toolRequest).toEqual({ name: "todo_write", action: "describe" })
+  })
+
   it("rejects unknown tools, bad actions and mixed compose writes", () => {
     expect(() => parseComposeToolRequest("<tool-request>\nname: nope\naction: describe\n</tool-request>"))
       .toThrow(/工具名/u)

@@ -38,11 +38,24 @@ export function parseComposeToolRequest(text: string): {
   } else {
     parsed = {}
     for (const line of body.split(/\r?\n/u)) {
-      const match = /^([A-Za-z]+):\s*([\s\S]*)$/u.exec(line.trim())
-      if (match === null || parsed[match[1]!] !== undefined) {
+      const trimmed = line.trim()
+      if (trimmed.length === 0) continue
+      const match = /^([A-Za-z]+)\s*([:=])\s*([\s\S]*)$/u.exec(trimmed)
+      if (match === null || Object.hasOwn(parsed, match[1]!)) {
         throw new ComposeProtocolError("工具请求块存在重复字段或无效行。")
       }
-      parsed[match[1]!] = match[2]!.trim()
+      const field = match[1]!
+      const value = match[3]!
+      if (match[2] === "=" && value.startsWith('"')) {
+        try {
+          // An attribute value may wrap an already serialized arguments object.
+          parsed[field] = JSON.parse(value)
+        } catch {
+          throw new ComposeProtocolError("工具请求块中的引号值无法解析。")
+        }
+      } else {
+        parsed[field] = value
+      }
     }
   }
   const name = parsed.name
