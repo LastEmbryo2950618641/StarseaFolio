@@ -166,6 +166,32 @@ describe("workspace locks", () => {
       .toEqual(["世界推演规则", "提示词", "设定集"])
   })
 
+  it("shows the root skill library next to prompts with read-only skill entries", () => {
+    const skillPath = "技能/draft-style-review.md"
+    const html = renderToStaticMarkup(React.createElement(WorkspaceTree, {
+      entries: [
+        { path: "设定集", kind: "directory" },
+        { path: skillPath, kind: "file", displayName: "去 AI 味审核" },
+        { path: "提示词", kind: "directory" },
+        { path: "提示词/技能/去AI味.md", kind: "file" },
+        { path: "技能", kind: "directory" },
+      ],
+      selectedPath: skillPath,
+      onSelect: () => {}, onSelectLineage: () => {}, onRefresh: () => {},
+      onCreateMarkdown: () => {}, onCreateDirectory: () => {}, onDeletePath: () => {},
+    }))
+    expect(html.indexOf('aria-label="提示词"')).toBeLessThan(html.indexOf('aria-label="技能"'))
+    expect(html.indexOf('aria-label="技能"')).toBeLessThan(html.indexOf('aria-label="设定集"'))
+    expect(html).toContain('aria-label="去 AI 味审核（技能）"')
+    expect(html).toContain('class="tree-row-virtual-badge">技能</span>')
+    expect(html).not.toContain("提示词/技能/")
+    expect(html).not.toContain('aria-label="新建 Markdown"')
+    expect(html).not.toContain('aria-label="在 技能 下新建文件夹"')
+    expect(canDeleteWorkspacePath(skillPath)).toBe(false)
+    expect(canCreateMarkdownInDirectory("技能")).toBe(false)
+    expect(canCreateFolderInDirectory("技能")).toBe(false)
+  })
+
   it("assembles nested inventory even when parents are missing from the list", () => {
     const tree = buildTree([
       { path: "设定集/人物/顾青衡.md", kind: "file" },

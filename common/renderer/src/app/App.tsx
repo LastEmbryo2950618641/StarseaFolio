@@ -1,5 +1,5 @@
 import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { CHARACTER_DIRECTORY, isCharacterProfilePath, emptyCharacterProfile, parseCharacterProfile, type CharacterUpdate } from "@starseafolio/contracts"
+import { CHARACTER_DIRECTORY, isCharacterProfilePath, isWorkspaceSkillPath, emptyCharacterProfile, parseCharacterProfile, type CharacterUpdate } from "@starseafolio/contracts"
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels"
 import { ArrowLeft, BookOpen, ChevronDown, Cloud, Cpu, FolderOpen, PanelLeftClose, PanelRightClose, Save, Settings2, X } from "lucide-react"
 import type {
@@ -473,7 +473,7 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
     // Use on-disk files only — registered-but-missing publish paths must not hide
     // current 梗概/细纲 after titles were renamed (e.g. 第三章 秤与约 → 北地来的信使).
     const onDiskPaths = new Set(
-      next.inventory.filter((entry) => entry.kind === "file").map((entry) => entry.path),
+      next.inventory.filter((entry) => entry.kind === "file" && !isWorkspaceSkillPath(entry.path)).map((entry) => entry.path),
     )
     const filePaths = [
       ...onDiskPaths,
@@ -1439,7 +1439,7 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
   }
 
   const saveFile = async (): Promise<void> => {
-    if (project === undefined || selectedPath === undefined) return
+    if (project === undefined || selectedPath === undefined || isWorkspaceSkillPath(selectedPath)) return
     const path = selectedPath
     const submittedContent = content
     try {
@@ -3711,7 +3711,16 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
           workspaceRootRef={project.workspaceRootRef}
           selectedPath={selectedPath}
           openedDocumentPath={openedDocumentPath}
-          openedDocuments={openedDocuments.map((document) => ({ path: document.path, dirty: document.content !== document.savedContent }))}
+          openedDocuments={openedDocuments.map((document) => {
+            const displayName = isWorkspaceSkillPath(document.path)
+              ? report.inventory.find((entry) => entry.path === document.path)?.displayName
+              : undefined
+            return {
+              path: document.path,
+              dirty: document.content !== document.savedContent,
+              ...(displayName === undefined ? {} : { displayName }),
+            }
+          })}
           {...(documentTabNotice === undefined ? {} : { documentTabNotice })}
           onSelectDocument={(path) => { void openFile(path) }}
           onCloseDocument={(path) => { void closeDocument(path) }}

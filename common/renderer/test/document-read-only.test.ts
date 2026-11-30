@@ -13,6 +13,7 @@ describe("workspace document read-only", () => {
   it("treats prompt and platform rule files as editable", () => {
     expect(isWorkspaceDocumentReadOnly("提示词/系统规则/写作基调.md")).toBe(false)
     expect(isWorkspaceDocumentReadOnly("提示词/技能/去AI味.md")).toBe(false)
+    expect(isWorkspaceDocumentReadOnly("技能/draft-style-review.md")).toBe(true)
     expect(isWorkspaceDocumentReadOnly("世界推演规则/基础规则/base-rules.md")).toBe(false)
     expect(isWorkspaceDocumentReadOnly("世界推演规则/总览.md")).toBe(false)
     expect(isWorkspaceDocumentReadOnly("设定集/人物/林照.md")).toBe(false)

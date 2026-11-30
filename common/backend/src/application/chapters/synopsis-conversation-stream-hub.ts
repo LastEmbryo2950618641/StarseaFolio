@@ -342,6 +342,14 @@ export class SynopsisConversationStreamHub {
     current.updatedAtMs = nowMs
   }
 
+  /** Resume live progress for host work that follows the model's final reply. */
+  public resumeHostWork(projectId: string, nowMs: number): void {
+    const current = this.byProject.get(projectId)
+    if (current?.status !== "completed") return
+    current.status = "running"
+    current.updatedAtMs = nowMs
+  }
+
   /** Upsert bash / Claude-style tool invocations shown as run(...). */
   public upsertToolRun(projectId: string, run: MutableRun, nowMs: number): void {
     const current = this.byProject.get(projectId)

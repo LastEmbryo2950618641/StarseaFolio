@@ -104,12 +104,28 @@ export type DiscussTurnClassification = Readonly<{
   usage: PhaseModelUsage
 }>
 
+export type DraftStyleReviewInput = Readonly<{
+  instructions: string
+  synopsis: string
+  outline: string
+  draft: string
+  signal?: AbortSignal
+}>
+
+export type DraftStyleReviewResult = Readonly<{
+  verdict: "pass" | "revise"
+  issues: readonly string[]
+  usage: PhaseModelUsage
+}>
+
 export interface AIModelPort {
   readonly info?: AIModelInfo
   execute(request: PhaseRequestEnvelope, options?: ModelExecutionOptions): Promise<PhaseModelExecution>
   /** Fold old context texts into a shorter continuity summary. Not a phase envelope call. */
   compressContext?(input: ContextCompressionInput): Promise<ContextCompressionResult>
   classifyDiscussTurn?(input: DiscussTurnClassificationInput): Promise<DiscussTurnClassification>
+  /** Review a saved draft in an isolated request with no conversation history or tools. */
+  reviewDraftStyle?(input: DraftStyleReviewInput): Promise<DraftStyleReviewResult>
 }
 
 export type PromptResource = Readonly<{

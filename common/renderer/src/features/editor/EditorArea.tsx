@@ -64,7 +64,7 @@ function syncChapterEditorWrap(
 type Props = Readonly<{
   selectedPath: string | undefined
   openedDocumentPath: string | undefined
-  openedDocuments?: readonly Readonly<{ path: string; dirty: boolean }>[]
+  openedDocuments?: readonly Readonly<{ path: string; dirty: boolean; displayName?: string }>[]
   documentTabNotice?: string
   onSelectDocument?(path: string): void
   onCloseDocument?(path: string): void
@@ -388,8 +388,8 @@ export function EditorArea(props: Props): React.JSX.Element {
           className={`editor-file-tab${props.selectedPath === document.path && mode !== "chapters" ? " active" : ""}`}
           data-testid="editor-file-tab"
         >
-          <button type="button" className="editor-file-tab-select" title={document.path} aria-label={`打开 ${document.path}`} onClick={() => { props.onSelectDocument?.(document.path) }}>
-            <span>{document.path.split("/").at(-1)}</span>
+          <button type="button" className="editor-file-tab-select" title={document.displayName ?? document.path} aria-label={`打开 ${document.displayName ?? document.path}`} onClick={() => { props.onSelectDocument?.(document.path) }}>
+            <span>{document.displayName ?? document.path.split("/").at(-1)}</span>
             {document.dirty ? <i aria-label="未保存" /> : null}
           </button>
           <button type="button" className="editor-file-tab-close" title="关闭文件" aria-label={`关闭 ${document.path}`} onClick={() => { props.onCloseDocument?.(document.path) }}><X size={13} /></button>

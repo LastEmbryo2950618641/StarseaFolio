@@ -26,6 +26,8 @@ import type {
   ContextCompressionResult,
   DiscussTurnClassification,
   DiscussTurnClassificationInput,
+  DraftStyleReviewInput,
+  DraftStyleReviewResult,
   ModelExecutionOptions,
   PhaseModelExecution,
   PromptResourcePort,
@@ -233,6 +235,46 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       if (response.finishReason === "content_filter") break
     }
     throw new Error("写入范围判断失败：模型未返回完整有效的 JSON，本轮尚未开始构思生成。请重试。")
+  }
+
+  public async reviewDraftStyle(input: DraftStyleReviewInput): Promise<DraftStyleReviewResult> {
+    input.signal?.throwIfAborted()
+    const client = await this.clientPromise
+    const startedAt = Date.now()
+    const timeout = AbortSignal.timeout(this.config.timeoutMs)
+    const signal = input.signal === undefined ? timeout : AbortSignal.any([timeout, input.signal])
+    const response = await client.complete({
+      model: this.config.model,
+      messages: [
+        { role: "system", content: input.instructions },
+        { role: "user", content: JSON.stringify({ synopsis: input.synopsis, outline: input.outline, draft: input.draft }) },
+      ],
+      thinking: { type: "disabled" },
+      ...(this.config.jsonModeEnabled ? { responseFormat: { type: "json_object" as const } } : {}),
+      signal,
+      maxTokens: 1_024,
+    })
+    signal.throwIfAborted()
+    const invalid = () => new Error("模型未返回完整、有效的文风审核结果。")
+    if (["length", "max_output_tokens", "content_filter", "refusal"].includes(response.finishReason ?? "")
+      || (response.toolCalls?.length ?? 0) > 0) throw invalid()
+    let value: unknown
+    try {
+      value = JSON.parse((response.content ?? "").trim().replace(/^```(?:json)?\s*|\s*```$/giu, ""))
+    } catch {
+      throw invalid()
+    }
+    const { verdict, issues } = asRecord(value)
+    if ((verdict !== "pass" && verdict !== "revise") || !Array.isArray(issues) || issues.length > 5
+      || issues.some((issue) => typeof issue !== "string" || issue.trim().length === 0 || issue.length > 200)
+      || (verdict === "pass" ? issues.length !== 0 : issues.length === 0)) {
+      throw invalid()
+    }
+    return {
+      verdict,
+      issues: issues.map((issue: string) => issue.replace(/\s+/gu, " ").trim()),
+      usage: { ...readUsage(response.usage), modelCalls: 1, latencyMs: Math.max(0, Date.now() - startedAt) },
+    }
   }
 
   public async execute(request: PhaseRequestEnvelope, options?: ModelExecutionOptions): Promise<PhaseModelExecution> {

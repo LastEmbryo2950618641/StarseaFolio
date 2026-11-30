@@ -49,7 +49,11 @@ export function buildInterruptedAssistantMessageFields(
     ...(peek.thinkingRounds.length === 0 ? {} : { thinkingRounds: peek.thinkingRounds }),
     ...(peek.searching.length === 0 ? {} : { searching: peek.searching }),
     ...(peek.editing.length === 0 ? {} : { editing: peek.editing }),
-    ...(peek.toolRuns.length === 0 ? {} : { toolRuns: peek.toolRuns }),
+    ...(peek.toolRuns.length === 0 ? {} : {
+      toolRuns: peek.toolRuns.map((run) => run.name === "review_draft_style" && run.status === "running"
+        ? { ...run, status: "failed" as const, resultSummary: `去 AI 味审核未完成：${errorLabel}。草稿已保存。` }
+        : run),
+    }),
     ...(peek.todos.length === 0 ? {} : { todos: peek.todos }),
     error: errorLabel.trim().length === 0 ? "本轮未完成" : errorLabel.trim(),
   }

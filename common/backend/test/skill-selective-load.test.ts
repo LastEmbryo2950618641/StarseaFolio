@@ -94,6 +94,20 @@ describe("skill selective loading", () => {
     }
   })
 
+  it("registers the audit-only skill and loads its standalone content on demand", async () => {
+    const adapter = new NodePromptResourceAdapter(packageRoot)
+    expect(await adapter.listSkills()).toContainEqual(expect.objectContaining({
+      id: "draft-style-review",
+      name: "去 AI 味审核",
+      injectPolicy: "onDemand",
+      defaultPhases: [],
+    }))
+    const review = await adapter.loadSkill("draft-style-review")
+    expect(review.text).toContain("# 去 AI 味审核")
+    expect(review.text).toContain('{"verdict":"pass","issues":[]}')
+    expect(review.text).toContain("不生成、续写、重写或替换小说段落")
+  })
+
   it("loads the canonical compose phase prompt for synopsis discussion", async () => {
     const adapter = new NodePromptResourceAdapter(packageRoot)
     const phase = await adapter.loadComposePrompt()

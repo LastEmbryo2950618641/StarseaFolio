@@ -440,6 +440,32 @@ describe("renderer workbench UI contract", () => {
     expect(html).not.toMatch(/agent-stream-activity[^>]*\sopen/)
   })
 
+  it("shows the independent style review in the live reply and in persisted history", () => {
+    const run = { runId: "style-review", name: "review_draft_style", action: "invoke" as const }
+    const live = renderToStaticMarkup(React.createElement(EditorArea, editorDefaults({
+      synopsisBusy: true,
+      synopsisStream: {
+        status: "running", thinking: "", thinkingRounds: [], searching: [], editing: [],
+        toolRuns: [{ ...run, status: "running" }], todos: [], compacting: false, updatedAtMs: 1,
+        content: "草稿已保存。", proceedProgress: { stage: "draft_discuss", status: "running" },
+      },
+    })))
+    expect(live).toContain("文风审核中")
+    expect(live).toContain("调用技能 · 去 AI 味审核")
+    expect(live).toContain("执行中")
+    const history = renderToStaticMarkup(React.createElement(EditorArea, editorDefaults({
+      synopsisMessages: [{
+        messageId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        sessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        projectId: "11111111-1111-4111-8111-111111111111",
+        role: "assistant", content: "草稿已保存。", createdAtMs: 2,
+        toolRuns: [{ ...run, status: "completed", resultSummary: "去 AI 味审核建议修改（v1）。" }],
+      }],
+    })))
+    expect(history).toContain('data-testid="draft-style-review"')
+    expect(history).toContain("去 AI 味审核建议修改（v1）。")
+  })
+
   it("hides completed and partially streamed protocol blocks from the discussion preview", () => {
     const html = renderToStaticMarkup(React.createElement(EditorArea, editorDefaults({
       synopsisBusy: true,

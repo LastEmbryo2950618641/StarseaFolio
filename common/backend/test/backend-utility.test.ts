@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { writeFile as writeFileAsync } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -12,6 +12,7 @@ import {
   runtimeMetricsSnapshotSchema,
   type ClientResponse,
 } from "@starseafolio/contracts"
+import { listPlatformSkills } from "@starseafolio/prompt-contracts"
 import { afterEach, describe, expect, it } from "vitest"
 
 import {
@@ -245,6 +246,58 @@ describe("backend utility runtime", () => {
       expect(started.error.message).toContain("DEEPSEEK_API_KEY")
     }
     expect(existsSync(join(workspaceRootRef, "章节正文", "第一章 世界种子.md"))).toBe(false)
+  })
+
+  it("projects every registered skill into the UI inventory without changing the workspace files", async () => {
+    const root = mkdtempSync(join(tmpdir(), "worldseed-skill-library-"))
+    temporaryDirectories.push(root)
+    const workspaceRootRef = join(root, "workspace")
+    const projectId = randomUUID()
+    const container = await BackendContainer.open({
+      applicationDataRoot: join(root, "application-data"),
+      promptPackageRoot: fileURLToPath(new URL("../../../common/packages/prompt-contracts/", import.meta.url)),
+      model: new FakeAiModelAdapter(randomUUID),
+    })
+    const facade = new BackendFacade(container)
+    openFacades.push(facade)
+    const request = (method: string, payload: Record<string, unknown> = {}) => facade.handle({
+      protocolVersion: PROTOCOL_VERSION, requestId: randomUUID(), method,
+      payload: { projectId, workspaceRootRef, ...payload },
+    })
+    expect(await request("project.create", { displayName: "Skill Library Test" })).toMatchObject({ ok: true })
+    const listed = await request("workspace.list")
+    expect(listed.ok).toBe(true)
+    const inventory = (listed.ok ? listed.data as { inventory: { path: string }[] } : undefined)?.inventory ?? []
+    const skills = listPlatformSkills()
+    expect(inventory.filter(({ path }) => path === "技能" || path.startsWith("技能/"))).toEqual([
+      { path: "技能", kind: "directory" },
+      ...skills.map(({ id, name }) => ({ path: `技能/${id}.md`, kind: "file", displayName: name })),
+    ])
+    for (const { id } of skills) {
+      const relativePath = `技能/${id}.md`
+      expect(await request("workspace.read", { relativePath })).toMatchObject({
+        ok: true, data: { relativePath, content: expect.stringContaining(`【skill:${id}】`) },
+      })
+    }
+    expect(await request("workspace.read", { relativePath: "技能/missing.md" })).toMatchObject({ ok: false })
+    const relativePath = "技能/draft-style-review.md"
+    for (const [method, payload] of [
+      ["workspace.save", { relativePath, content: "override" }],
+      ["workspace.delete", { relativePath }],
+      ["workspace.createDirectory", { relativePath: "技能/附录" }],
+    ] as const) {
+      expect(await request(method, payload)).toMatchObject({ ok: false, error: { message: expect.stringContaining("只读") } })
+    }
+    expect(existsSync(join(workspaceRootRef, "技能"))).toBe(false)
+    expect((await container.validateProject(workspaceRootRef)).inventory).not.toContainEqual({ path: "技能", kind: "directory" })
+
+    const legacyPath = "提示词/技能/去AI味.md"
+    mkdirSync(join(workspaceRootRef, "提示词", "技能"), { recursive: true })
+    await writeFileAsync(join(workspaceRootRef, legacyPath), "旧提示词\n")
+    expect(await request("workspace.save", { relativePath: legacyPath, content: "更新的旧提示词\n" })).toMatchObject({ ok: true })
+    expect(await request("workspace.read", { relativePath: legacyPath })).toMatchObject({
+      ok: true, data: { content: "更新的旧提示词\n" },
+    })
   })
 
   it("creates a project, runs a turn asynchronously, and serves the same protocol over MessagePort", async () => {

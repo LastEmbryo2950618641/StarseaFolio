@@ -22,6 +22,30 @@ import {
 const promptRoot = fileURLToPath(new URL("../../../common/packages/prompt-contracts/", import.meta.url))
 
 describe("DeepSeekAiModelAdapter", () => {
+  it("reviews only the supplied chapter materials in an independent tool-free request", async () => {
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({
+      content: '{"verdict":"pass","issues":[]}',
+    })
+    const prompts = new NodePromptResourceAdapter(promptRoot)
+    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+      { getSecret: () => Promise.resolve("test-key") }, prompts, { complete })
+    const { text: instructions } = await prompts.loadSkill("draft-style-review")
+    const materials = { synopsis: "本章梗概", outline: "本章细纲", draft: "本章草稿" }
+
+    expect(await adapter.reviewDraftStyle({ instructions, ...materials })).toMatchObject({ verdict: "pass", issues: [] })
+    expect(complete).toHaveBeenCalledOnce()
+    expect(complete.mock.calls[0]?.[0]).toMatchObject({
+      messages: [{ role: "system", content: instructions }, { role: "user", content: JSON.stringify(materials) }],
+      thinking: { type: "disabled" },
+    })
+    expect(complete.mock.calls[0]?.[0].tools).toBeUndefined()
+
+    complete.mockResolvedValueOnce({ content: '{"verdict":"pass","issues":[]}', finishReason: "length" })
+    await expect(adapter.reviewDraftStyle({ instructions, ...materials })).rejects.toThrow("有效的文风审核结果")
+    complete.mockResolvedValueOnce({ content: '{"verdict":"revise","issues":[]}' })
+    await expect(adapter.reviewDraftStyle({ instructions, ...materials })).rejects.toThrow("有效的文风审核结果")
+  })
+
   it("renders the context-compression instructions and preserves literal fragment text", async () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: "旧站台熄灯了。" })
     const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,

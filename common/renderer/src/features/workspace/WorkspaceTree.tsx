@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { CHARACTER_DIRECTORY, isCharacterProfilePath } from "@starseafolio/contracts"
+import { CHARACTER_DIRECTORY, WORKSPACE_SKILLS_DIRECTORY, isCharacterProfilePath, isWorkspaceSkillPath } from "@starseafolio/contracts"
 import { Eye, EyeOff, FilePlus2, Folder, FolderOpen, FolderPlus, History, LockKeyhole, RefreshCw, Trash2 } from "lucide-react"
 
 import type { InventoryEntry } from "../../api/client.js"
@@ -38,6 +38,7 @@ type TreeNode = {
   name: string
   path: string
   kind: "directory" | "file" | "virtual"
+  displayName?: string
   children: TreeNode[]
 }
 
@@ -70,10 +71,11 @@ export function WorkspaceTree({
     [entries, showSceneCards],
   )
   const tree = useMemo(() => buildTree(visibleEntries), [visibleEntries])
+  const selectedLibraryPath = isPromptPath(selectedPath ?? "") || isWorkspaceSkillPath(selectedPath ?? "")
   const expandedBySelection = useMemo(() => ancestorDirectoryPaths(selectedPath), [selectedPath])
   const closeContextMenu = useCallback((): void => { setContextMenu(undefined) }, [])
   const openContextMenu = useCallback((event: React.MouseEvent, path: string): void => {
-    if (resolveAbsolutePath === undefined) return
+    if (resolveAbsolutePath === undefined || isWorkspaceSkillPath(path)) return
     event.preventDefault()
     event.stopPropagation()
     setContextMenu({ path, x: event.clientX, y: event.clientY })
@@ -93,7 +95,7 @@ export function WorkspaceTree({
             {showSceneCards ? <Eye size={15} /> : <EyeOff size={15} />}
           </button>
         </UiTooltip>
-        {!isPromptPath(selectedPath ?? "") && <UiTooltip label={selectedPath === CHARACTER_DIRECTORY || isCharacterProfilePath(selectedPath ?? "") ? "新增人物" : "新建 Markdown（相对当前选中位置）"}>
+        {!selectedLibraryPath && <UiTooltip label={selectedPath === CHARACTER_DIRECTORY || isCharacterProfilePath(selectedPath ?? "") ? "新增人物" : "新建 Markdown（相对当前选中位置）"}>
           <button
             type="button"
             aria-label={selectedPath === CHARACTER_DIRECTORY || isCharacterProfilePath(selectedPath ?? "") ? "新增人物" : "新建 Markdown"}
@@ -103,7 +105,7 @@ export function WorkspaceTree({
             <FilePlus2 size={15} />
           </button>
         </UiTooltip>}
-        {!isPromptPath(selectedPath ?? "") && <UiTooltip label="新建文件夹（相对当前选中位置）">
+        {!selectedLibraryPath && <UiTooltip label="新建文件夹（相对当前选中位置）">
           <button
             type="button"
             aria-label="新建文件夹"
@@ -171,8 +173,10 @@ function TreeRow({
   // Prompt files are editable; show the fixed/message/stage tag instead of the scaffold lock.
   const promptFile = node.kind === "file" && isPromptPath(node.path)
   const promptBadge = promptFile ? promptTag(node.path) ?? "提示词" : undefined
+  const skillFile = node.kind === "file" && isWorkspaceSkillPath(node.path)
+  const fileBadge = skillFile ? "技能" : promptBadge
   const directoryBadge = node.kind === "directory" ? workspaceDirectoryBadge(node.path) : undefined
-  const displayName = workspaceTreeLabel(node.path, node.name)
+  const displayName = node.displayName ?? workspaceTreeLabel(node.path, node.name)
   const displayNameTitle = displayName === node.name ? undefined : `${displayName}（${node.name}）`
   const selected = node.kind === "file" && !lineageActive && selectedPath === node.path
   const virtualSelected = node.kind === "virtual" && lineageActive
@@ -221,17 +225,17 @@ function TreeRow({
       <button
         type="button"
         className="tree-row-main"
-        aria-label={promptFile
-          ? `${displayName}（${promptBadge ?? "提示词"}）`
+        aria-label={fileBadge !== undefined
+          ? `${displayName}（${fileBadge}）`
           : lockKind === undefined ? displayName : `${displayName}（${lockTooltip(lockKind)}）`}
         onClick={() => { onSelect(node.path); }}
       >
         <span className="tree-row-icon tree-row-file-dot" aria-hidden="true" />
         <span className="tree-row-label" title={displayNameTitle}>{displayName}</span>
       </button>
-      {promptFile
-        ? <UiTooltip label="平台提示词，可编辑；保存前会确认写入全局提示词库">
-            <span className="tree-row-virtual-badge">{promptBadge}</span>
+      {fileBadge !== undefined
+        ? <UiTooltip label={skillFile ? "平台技能正文，只读预览" : "平台提示词，可编辑；保存前会确认写入全局提示词库"}>
+            <span className="tree-row-virtual-badge">{fileBadge}</span>
           </UiTooltip>
         : lockKind === undefined
           ? null
@@ -358,7 +362,7 @@ function LockBadge({ kind }: { kind: WorkspaceLockKind }): React.JSX.Element {
 /** Order-independent tree assembly: ensure parent directories exist before linking children. */
 export function buildTree(entries: readonly InventoryEntry[]): TreeNode[] {
   const rootOrder = new Map(
-    ["世界推演规则", "提示词", "设定集", "设定沿革", "大纲", "暂存区", "参考文件", "表现输出", "章节正文"]
+    ["世界推演规则", "提示词", WORKSPACE_SKILLS_DIRECTORY, "设定集", "设定沿革", "大纲", "暂存区", "参考文件", "表现输出", "章节正文"]
       .map((path, index): readonly [string, number] => [path, index]),
   )
   const nodes = new Map<string, TreeNode>()
@@ -389,10 +393,12 @@ export function buildTree(entries: readonly InventoryEntry[]): TreeNode[] {
         name: parts.at(-1) ?? entry.path,
         path: entry.path,
         kind: entry.kind,
+        ...(entry.displayName === undefined ? {} : { displayName: entry.displayName }),
         children: [],
       })
-    } else if (entry.kind === "file") {
-      existing.kind = "file"
+    } else {
+      if (entry.kind === "file") existing.kind = "file"
+      if (entry.displayName !== undefined) existing.displayName = entry.displayName
     }
   }
 

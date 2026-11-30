@@ -1,8 +1,15 @@
 import { z } from "zod"
 
-export const WORLD_RULES_OVERVIEW_PATH = "世界推演规则/总览.md"
-
 import { idSchema } from "./ids.js"
+
+export const WORLD_RULES_OVERVIEW_PATH = "世界推演规则/总览.md"
+export const WORKSPACE_SKILLS_DIRECTORY = "技能"
+
+/** Read-only paths projected from the platform skill registry into the workspace tree. */
+export function isWorkspaceSkillPath(path: string): boolean {
+  const normalized = path.replaceAll("\\", "/").replace(/^\.\//u, "").replace(/\/+$/u, "")
+  return normalized === WORKSPACE_SKILLS_DIRECTORY || normalized.startsWith(`${WORKSPACE_SKILLS_DIRECTORY}/`)
+}
 
 export const workspaceOperationStatusValues = ["queued", "running", "completed", "failed"] as const
 export const workspaceOperationStatusSchema = z.enum(workspaceOperationStatusValues)

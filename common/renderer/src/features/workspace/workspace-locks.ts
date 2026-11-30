@@ -4,7 +4,7 @@
  * 平台提示词（`提示词/**` 与 `世界推演规则` 镜像）在 UI 里可编辑；保存由
  * backend 的 prompt-library 路由写入全局库，因此这里不再产出 `platform_readonly`。
  */
-import { CHARACTER_DIRECTORY, CHARACTER_RULE_PATH, WORLD_RULES_OVERVIEW_PATH, isCharacterProfilePath } from "@starseafolio/contracts"
+import { CHARACTER_DIRECTORY, CHARACTER_RULE_PATH, WORLD_RULES_OVERVIEW_PATH, isCharacterProfilePath, isWorkspaceSkillPath } from "@starseafolio/contracts"
 
 import {
   isChapterPlanningMarkdownPath,
@@ -224,7 +224,7 @@ export function canDeleteWorkspacePath(
 ): boolean {
   const normalized = normalizeWorkspacePath(path)
   // Prompt files are global scaffolding; editing is fine, deleting would break the mirror/library.
-  if (isPromptPath(normalized)) return false
+  if (isPromptPath(normalized) || isWorkspaceSkillPath(normalized)) return false
   if (isChapterVolumeContainerPath(normalized)) {
     return options?.hasChapterBodies !== true
   }

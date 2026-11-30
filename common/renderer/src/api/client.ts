@@ -83,7 +83,7 @@ export type DesktopModelProfiles = Readonly<{
   activeProfileId: string
 }>
 
-export type InventoryEntry = Readonly<{ path: string; kind: "directory" | "file" }>
+export type InventoryEntry = Readonly<{ path: string; kind: "directory" | "file"; displayName?: string }>
 export type WorkspaceIssue = Readonly<{ code: string; path: string; message: string }>
 export type WorkspaceReport = Readonly<{
   sharedPresentationRoot?: string

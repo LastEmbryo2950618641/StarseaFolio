@@ -3,7 +3,7 @@ import { rmSync } from "node:fs"
 import { join } from "node:path"
 import Database from "better-sqlite3"
 import { describe, expect, it } from "vitest"
-import { PROTOCOL_VERSION, type SynopsisConversationSendResult } from "@starseafolio/contracts"
+import { PROTOCOL_VERSION, type RevisionDraftVersion, type SynopsisConversationSendResult } from "@starseafolio/contracts"
 import type { DiscussTurnWriteScope } from "@starseafolio/prompt-contracts"
 import type { AIModelPort, DiscussTurnClassificationInput, TurnPhaseInput } from "../src/application/turns/ports/ai-model-port.js"
 import { synopsisConversationStreamHub } from "../src/application/chapters/synopsis-conversation-stream-hub.js"
@@ -54,10 +54,12 @@ function createPreciseModel(input: Readonly<{
   discussCalls?: DiscussCall[]
   phaseCalls?: PhaseCall[]
   reply?: (call: DiscussCall) => string | undefined
+  reviewDraftStyle?: NonNullable<AIModelPort["reviewDraftStyle"]>
 }>): AIModelPort {
   const delegate = new FakeAiModelAdapter(randomUUID)
   const scripted: AIModelPort = {
     info: delegate.info,
+    ...(input.reviewDraftStyle === undefined ? {} : { reviewDraftStyle: input.reviewDraftStyle }),
     ...(input.classifier === undefined ? {} : {
       classifyDiscussTurn(args: DiscussTurnClassificationInput) {
         input.classifyCalls?.push(args.message)
@@ -170,7 +172,21 @@ describe("precise chapter progression", () => {
     const classifyCalls: string[] = []
     const discussCalls: DiscussCall[] = []
     let replies = 0
+    let reviewedVersionId: string | undefined
+    let draftAtReview: RevisionDraftVersion | undefined
+    let streamAtReview: ReturnType<typeof synopsisConversationStreamHub.peek> | undefined
+    const reviewInputs: Parameters<NonNullable<AIModelPort["reviewDraftStyle"]>>[0][] = []
     const model = createPreciseModel({
+      reviewDraftStyle: async (input) => {
+        reviewInputs.push(input)
+        const listed = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.list", {})
+        reviewedVersionId = listed.session.draftVersionId
+        streamAtReview = synopsisConversationStreamHub.peek(harness.projectId, listed.session.sessionId)
+        if (reviewedVersionId !== undefined) {
+          draftAtReview = await invoke<RevisionDraftVersion>(harness, "chapter.revision.draftVersion.read", { versionId: reviewedVersionId })
+        }
+        return { verdict: "revise", issues: ["站台上车前补足林烬改变决定的理由。"], usage: { inputTokens: 7, outputTokens: 2, latencyMs: 0 } }
+      },
       classifier: (message) => {
         if (message === "开始构思") throw new Error("explicit precise start must bypass the classifier")
         return {}
@@ -214,6 +230,32 @@ describe("precise chapter progression", () => {
 
       const assistant = sent.messages.filter((message) => message.role === "assistant").at(-1)
       expect(assistant?.content).toContain("已完成构思")
+      expect(reviewInputs).toHaveLength(1)
+      expect(reviewedVersionId).toBe(sent.appendedDraft?.draftVersionId)
+      expect(draftAtReview?.body).toBe(composeDraft)
+      expect(reviewInputs[0]).toMatchObject({
+        draft: expect.stringContaining(composeDraft),
+        synopsis: expect.stringContaining("末班车广播前追上失踪者留下的线索"),
+        outline: expect.stringContaining("林烬发现车票背面有字"),
+        instructions: expect.stringContaining("# 去 AI 味审核"),
+      })
+      const preview = await invoke<{ content: string }>(harness, "workspace.read", {
+        relativePath: "技能/draft-style-review.md",
+      })
+      expect(preview.content).toBe(reviewInputs[0]?.instructions)
+      expect(streamAtReview?.status).toBe("running")
+      expect(streamAtReview?.toolRuns.filter((run) => run.action === "invoke").map((run) => run.name).slice(-4)).toEqual([
+        "write_synopsis", "write_outline", "write_draft", "review_draft_style",
+      ])
+      expect(streamAtReview?.toolRuns.at(-1)?.status).toBe("running")
+      const review = assistant?.toolRuns?.find((run) => run.name === "review_draft_style")
+      expect(review).toMatchObject({ status: "completed", resultSummary: expect.stringContaining("建议修改") })
+      expect(review?.resultSummary).toContain("站台上车前补足林烬改变决定的理由。")
+      expect(JSON.parse(review?.arguments ?? "{}")).toEqual({
+        skillId: "draft-style-review", draftVersionId: reviewedVersionId,
+      })
+      const reloaded = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.list", {})
+      expect(reloaded.messages.at(-1)?.toolRuns?.at(-1)).toEqual(review)
       expect(assistant?.choices?.map((choice) => choice.action)).toEqual([
         "promote_draft_to_body",
         "discuss_only",
@@ -227,6 +269,58 @@ describe("precise chapter progression", () => {
         expect.objectContaining({ action: "discuss_only", chapterSequence: 1 }),
       ]))
       expect(assistant?.choices?.some((choice) => choice.action === "start_compose")).toBe(false)
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it("keeps the draft saved and records an independent review failure", async () => {
+    const model = createPreciseModel({
+      reply: () => composeAll,
+      reviewDraftStyle: async () => { throw new Error("provider unavailable") },
+    })
+    const harness = await openChapterHarness("Precise review failure", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const sent = await send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      expect(sent.session.draftVersionId).toBe(sent.appendedDraft?.draftVersionId)
+      expect(sent.appendedDraft).toBeDefined()
+      expect(sent.autoContinue).toBeUndefined()
+      expect(sent.messages.at(-1)?.toolRuns?.at(-1)).toMatchObject({
+        name: "review_draft_style", status: "failed", resultSummary: expect.stringContaining("草稿已保存"),
+      })
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it("cancels the live review without losing the saved draft or leaving a running tool in history", async () => {
+    const reviewStarted = Promise.withResolvers<AbortSignal>()
+    const model = createPreciseModel({
+      reply: () => composeAll,
+      reviewDraftStyle: ({ signal }) => new Promise((_, reject) => {
+        if (signal === undefined) return reject(new Error("review signal missing"))
+        reviewStarted.resolve(signal)
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+      }),
+    })
+    const harness = await openChapterHarness("Precise review cancellation", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const sending = expectSendRejects(harness,
+        { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" }, /cancel|停止/iu)
+      const reviewSignal = await Promise.race([
+        reviewStarted.promise,
+        sending.then(() => { throw new Error("send ended before the review started") }),
+      ])
+      await invoke(harness, "synopsis.conversation.discardLastUserTurn", {})
+      await sending
+      expect(reviewSignal.aborted).toBe(true)
+      const listed = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.list", {})
+      expect(listed.session.draftVersionId).toBeDefined()
+      expect(listed.messages.at(-1)?.toolRuns?.at(-1)).toMatchObject({
+        name: "review_draft_style", status: "failed", resultSummary: expect.stringMatching(/停止.*草稿已保存/u),
+      })
     } finally {
       await closeHarness(harness)
     }

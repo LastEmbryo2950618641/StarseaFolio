@@ -648,6 +648,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
                 <ProceedStageBar
                   mode={proceedMode}
                   agentMode={agentMode}
+                  reviewingDraft={props.stream?.toolRuns.some((run) => run.name === "review_draft_style" && run.status === "running") === true}
                   {...((() => {
                     const progress = props.stream?.proceedProgress ?? lastProceedProgress
                     return progress === undefined
@@ -1458,6 +1459,21 @@ const AgentStructuredBody = memo(function AgentStructuredBody({
         </LazyOpenDetails>
       : null}
     {outputSegments.map((segment, index) => {
+      if (segment.kind === "style-review") {
+        const call = formatSynopsisToolRunCall(segment.run)
+        return <div key={segment.run.runId} className="agent-stream-block running" role="status" data-testid="draft-style-review">
+          <div className="agent-stream-run-meta">
+            {segment.run.status === "running"
+              ? <Loader2 size={13} aria-hidden="true" className="agent-stream-spinner" />
+              : <FileText size={13} aria-hidden="true" />}
+            <strong>{call}</strong>
+            <small>{formatSynopsisToolRunStatus(segment.run)}</small>
+          </div>
+          {segment.run.resultSummary === undefined
+            ? null
+            : <pre className="agent-stream-run-output">{segment.run.resultSummary}</pre>}
+        </div>
+      }
       if (segment.kind === "resulting") {
         const noun = segment.active ? "resulting" : "resulted"
         const present = segment.fields.filter((field) => field.present)
@@ -1827,8 +1843,10 @@ function ProceedStageBar(props: Readonly<{
   agentMode: DiscussAgentMode
   activeStage?: DiscussProceedStage
   activeStatus?: "waiting" | "running" | "done"
+  reviewingDraft?: boolean
 }>): React.JSX.Element {
-  const activeDisplay = props.activeStage === undefined ? undefined : displayStageForProceedStage(props.activeStage)
+  const activeDisplay = props.reviewingDraft ? "compose_discuss"
+    : props.activeStage === undefined ? undefined : displayStageForProceedStage(props.activeStage)
   const activeIndex = activeDisplay === undefined
     ? -1
     : PROCEED_DISPLAY_STAGE_ORDER.indexOf(activeDisplay)
@@ -1847,7 +1865,7 @@ function ProceedStageBar(props: Readonly<{
         })
         const isActive = activeDisplay === stage
         const isDone = activeIndex >= 0 && index < activeIndex
-        const status = isActive ? (props.activeStatus ?? "running") : undefined
+        const status = isActive ? (props.reviewingDraft ? "running" : props.activeStatus ?? "running") : undefined
         const stateClass = isActive
           ? ` is-active status-${status ?? "running"}`
           : isDone
@@ -1855,7 +1873,7 @@ function ProceedStageBar(props: Readonly<{
             : " is-todo"
         const label = PROCEED_DISPLAY_STAGE_LABELS[stage]
         // Past materials show 完成; current shows 当前; future shows gate mode.
-        const gateText = isActive ? "当前" : isDone ? "完成" : auto ? "自动" : "停等"
+        const gateText = isActive ? (props.reviewingDraft ? "文风审核中" : "当前") : isDone ? "完成" : auto ? "自动" : "停等"
         const content = <>
           <span className="creation-desk-proceed-stage-label">{label}</span>
           <span className="creation-desk-proceed-stage-gate">{gateText}</span>

@@ -1292,6 +1292,11 @@ export class SynopsisConversationService {
       if (remainingCallsAfterRouting !== undefined && remainingCallsAfterRouting <= 0) {
         throw new SynopsisInvalidStateError("本轮调用预算已用于识别写入范围，尚未写入任何内容。")
       }
+      const shouldReviewComposedDraft = preciseHostAction === "start_compose"
+        || automationStep === "chapter_plan"
+        || (!batchAutomation && !draftReadyAtStart && (writeScope === undefined || writeScope.draft === "write"))
+      const reserveStyleReviewCall = shouldReviewComposedDraft && input.model.reviewDraftStyle !== undefined
+        && remainingCallsAfterRouting !== undefined && remainingCallsAfterRouting > 1
       // The synthetic「开始构思」label replaces the user's actual brief. Carry the discussion
       // requirements the user typed before pressing Start into this turn's model history.
       const startComposeRequirements = preciseHostAction === "start_compose"
@@ -1369,7 +1374,9 @@ export class SynopsisConversationService {
         ...(input.signal === undefined ? {} : { signal: input.signal }),
         ...(input.chapterIntent === undefined ? {} : { chapterIntent: input.chapterIntent }),
         ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
-        ...(remainingCallsAfterRouting === undefined ? {} : { maxModelCalls: remainingCallsAfterRouting }),
+        ...(remainingCallsAfterRouting === undefined ? {} : {
+          maxModelCalls: remainingCallsAfterRouting - (reserveStyleReviewCall ? 1 : 0),
+        }),
         ...(input.deadlineMs === undefined ? {} : {
           deadlineMs: Math.max(1, input.deadlineMs - (this.dependencies.now() - routeStartedAt)),
         }),
@@ -1394,12 +1401,16 @@ export class SynopsisConversationService {
         }
       }
       const planningWriteIntent = assist.planningWriteIntent
-      // Mark stream completed as soon as the visible reply is ready, so the UI can leave
-      // the "Stop / streaming" state while we still persist files and messages.
-      synopsisConversationStreamHub.complete(input.projectId, this.dependencies.now(), {
-        ...(assist.reasoningContent === undefined ? {} : { thinking: assist.reasoningContent }),
-        content: assist.content,
-      })
+      // Keep the stream active while a composed draft may still need an independent review.
+      if (shouldReviewComposedDraft) {
+        synopsisConversationStreamHub.resumeHostWork(input.projectId, this.dependencies.now())
+        synopsisConversationStreamHub.setContent(input.projectId, assist.content, this.dependencies.now())
+      } else {
+        synopsisConversationStreamHub.complete(input.projectId, this.dependencies.now(), {
+          ...(assist.reasoningContent === undefined ? {} : { thinking: assist.reasoningContent }),
+          content: assist.content,
+        })
+      }
       if (isSynopsisSendCancelled(input.projectId)) {
         throw new SynopsisSendCancelledError()
       }
@@ -2099,9 +2110,8 @@ export class SynopsisConversationService {
         await this.tryRemoveEmptyVolumeDirectory(input.workspaceRootRef, volumeCleanupFolder)
       }
 
-      const hasOutlineOnDisk = hasPlanningContent(
-        await this.readSynopsisFile(input.workspaceRootRef, outlinePath), false,
-      )
+      const outlineMarkdownAfterWrites = await this.readSynopsisFile(input.workspaceRootRef, outlinePath)
+      const hasOutlineOnDisk = hasPlanningContent(outlineMarkdownAfterWrites, false)
       if (
         assist.planningWriteIntent?.outline !== undefined
         && !isCurrentUserFocusChange(assist.focusChange, input.message)
@@ -2508,6 +2518,41 @@ export class SynopsisConversationService {
       const savedDraft = draftApply.appended
       const savedDraftPublished = savedDraft !== undefined && this.dependencies.revisions !== undefined
         && (await this.dependencies.revisions.readRevision(savedDraft.revisionTaskId)).status === "completed"
+      const draftToReview = shouldReviewComposedDraft && synopsisReadyForOutline && hasOutlineOnDisk
+        && !draftSaveBlocked && !savedDraftPublished && appliedFocusSequence === undefined
+        ? savedDraft ?? (draftApply.unchanged === true
+          ? await this.findPublishableFocusDraft(input.projectId, session.chapterSequence)
+          : undefined)
+        : undefined
+      let styleReviewNeedsAttention = false
+      if (draftToReview !== undefined) {
+        // Persist the chapter pointers before the cancellable review. Stop must leave the saved draft reachable.
+        await this.dependencies.conversation.updateSession({
+          sessionId: session.sessionId,
+          synopsisPath,
+          title: sessionTitle,
+          ...(lastAgentDigest === undefined ? {} : { lastAgentDigest }),
+          ...(lastOutlineAgentDigest === undefined ? {} : { lastOutlineAgentDigest }),
+          synopsisContentState: nextSynopsisContentState,
+          outlineContentState: nextOutlineContentState,
+          draftContentState: "ai_written",
+          draftVersionId: draftToReview.draftVersionId,
+          synopsisConfirmedAtMs: nextSynopsisConfirmedAtMs === undefined ? null : nextSynopsisConfirmedAtMs,
+          updatedAtMs: nowMs + 1,
+        })
+        styleReviewNeedsAttention = await this.reviewComposedDraft({
+          projectId: input.projectId,
+          model: input.model,
+          draftVersionId: draftToReview.draftVersionId,
+          draftLabel: draftToReview.draftLabel,
+          synopsis: synopsisMarkdownAfterWrites,
+          outline: outlineMarkdownAfterWrites,
+          assistantContent,
+          callBudgetAvailable: remainingCallsAfterRouting === undefined || reserveStyleReviewCall,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+          ...(input.deadlineMs === undefined ? {} : { deadlineAtMs: routeStartedAt + input.deadlineMs }),
+        })
+      }
       const synopsisProgressCompleted = wroteSynopsisBody && synopsisReadyForOutline
       const outlineProgressCompleted = wroteOutlineThisTurn && hasOutlineOnDisk
       // Restage clears session draft pointers; do not keep turn-start draftReady which would
@@ -2557,7 +2602,7 @@ export class SynopsisConversationService {
       // Proceed continues only on 入库 / setup events, or within-stage auto discussion —
       // never by treating a bare discuss turn as "advance to next unfinished material".
       const shouldAutoContinue = discussResult.autoContinueBlocked !== true
-        && !draftSaveBlocked
+        && !draftSaveBlocked && !styleReviewNeedsAttention
         && agentMode !== "plan" && !batchAutomation && !coldStartStyleNeedsChoice
         && (
           styleSelectionCompleted
@@ -2885,6 +2930,92 @@ export class SynopsisConversationService {
         throw error instanceof SynopsisSendCancelledError ? error : new SynopsisSendCancelledError()
       }
       throw error
+    }
+  }
+
+  private async reviewComposedDraft(input: Readonly<{
+    projectId: ProjectId
+    model: AIModelPort
+    draftVersionId: string
+    draftLabel: string
+    synopsis: string
+    outline: string
+    assistantContent: string
+    callBudgetAvailable: boolean
+    deadlineAtMs?: number
+    signal?: AbortSignal
+  }>): Promise<boolean> {
+    const run = {
+      runId: this.dependencies.createId(),
+      name: "review_draft_style",
+      action: "invoke" as const,
+      arguments: JSON.stringify({ skillId: "draft-style-review", draftVersionId: input.draftVersionId }),
+    }
+    const now = this.dependencies.now()
+    synopsisConversationStreamHub.resumeHostWork(input.projectId, now)
+    synopsisConversationStreamHub.setContent(input.projectId, input.assistantContent, now)
+    synopsisConversationStreamHub.upsertToolRun(input.projectId, { ...run, status: "running" }, now)
+    const finish = (status: "completed" | "failed", summary: string, needsAttention: boolean) => {
+      synopsisConversationStreamHub.upsertToolRun(input.projectId, {
+        ...run, status, resultSummary: summary,
+      }, this.dependencies.now())
+      return needsAttention
+    }
+    const fail = (reason: string) => finish("failed", `去 AI 味审核未完成（${input.draftLabel}）：${reason}。草稿已保存。`, true)
+    const cancellation = new AbortController()
+    const cancelled = () => input.signal?.aborted === true || isSynopsisSendCancelled(input.projectId)
+    const remainingMs = input.deadlineAtMs === undefined ? undefined : input.deadlineAtMs - now
+    const deadline = remainingMs === undefined ? undefined : AbortSignal.timeout(Math.max(1, remainingMs))
+    const signal = AbortSignal.any([
+      cancellation.signal,
+      ...(input.signal === undefined ? [] : [input.signal]),
+      ...(deadline === undefined ? [] : [deadline]),
+    ])
+    const poll = setInterval(() => {
+      if (cancelled()) cancellation.abort(new SynopsisSendCancelledError())
+    }, 100)
+    poll.unref()
+    try {
+      if (cancelled()) throw new SynopsisSendCancelledError()
+      if (input.model.reviewDraftStyle === undefined) return fail("当前模型适配器不支持独立审核")
+      if (!input.callBudgetAvailable) return fail("本轮模型调用预算不足")
+      if (remainingMs !== undefined && remainingMs <= 0) return fail("本轮执行时间已用尽")
+      const draft = await this.dependencies.revisions?.readDraftVersion(input.draftVersionId)
+      if (draft === undefined) return fail("无法读取已保存的草稿版本")
+      const skill = await this.dependencies.prompts.loadSkill("draft-style-review")
+      if (skill.text.trim().length === 0) return fail("审核技能内容为空")
+      if (cancelled()) throw new SynopsisSendCancelledError()
+      signal.throwIfAborted()
+      const result = await input.model.reviewDraftStyle({
+        instructions: skill.text,
+        synopsis: input.synopsis,
+        outline: input.outline,
+        draft: assembleChapterDocument(draft.heading, draft.body),
+        signal,
+      })
+      if (cancelled()) throw new SynopsisSendCancelledError()
+      signal.throwIfAborted()
+      synopsisConversationStreamHub.addUsage(input.projectId, result.usage, this.dependencies.now())
+      if (result.verdict === "pass") return finish("completed", `去 AI 味审核通过（${input.draftLabel}）。`, false)
+      const issues = result.issues.map((issue, index) => `${String(index + 1)}. ${issue}`).join("\n")
+      return finish("completed", `去 AI 味审核建议修改（${input.draftLabel}）：\n${issues}`, true)
+    } catch (error) {
+      if (cancelled() || error instanceof SynopsisSendCancelledError) {
+        fail("用户停止了审核")
+        throw new SynopsisSendCancelledError()
+      }
+      if (deadline?.aborted === true || (error instanceof Error && error.name === "TimeoutError")) {
+        return fail("审核请求超时")
+      }
+      runtimeLog("warn", "synopsis-conversation", "draft_style_review.failed", {
+        projectId: input.projectId, draftVersionId: input.draftVersionId,
+        errorType: error instanceof Error ? error.name : typeof error,
+      })
+      return fail(error instanceof Error && error.message === "模型未返回完整、有效的文风审核结果。"
+        ? "模型未返回有效的审核结果"
+        : "读取审核材料或调用模型失败")
+    } finally {
+      clearInterval(poll)
     }
   }
 
@@ -8768,7 +8899,7 @@ function isPreciseHostSyntheticMessage(message: string): boolean {
  */
 function buildPreciseComposeOfferChoices(chapterSequence: number): SynopsisConversationChoice[] {
   return [
-    { label: "开始构思（梗概+细纲+草稿）", action: "start_compose", chapterSequence },
+    { label: "开始构思（梗概 → 细纲 → 草稿 → 去 AI 味审核）", action: "start_compose", chapterSequence },
     { label: "仅讨论（本轮不写入）", action: "discuss_only", chapterSequence },
   ]
 }

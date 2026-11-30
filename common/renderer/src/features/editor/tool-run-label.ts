@@ -18,6 +18,7 @@ export function formatSynopsisToolRunCall(run: Readonly<{
   action: "describe" | "invoke"
   arguments?: string | undefined
 }>): string {
+  if (run.name === "review_draft_style") return "调用技能 · 去 AI 味审核"
   if (run.action === "describe") {
     if (run.name === "load_skill") {
       const skillId = extractLoadSkillId(run.arguments)

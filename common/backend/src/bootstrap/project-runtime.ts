@@ -1130,6 +1130,10 @@ export class ProjectRuntime {
     return this.workspace.readMarkdown(this.workspaceRootRef, relativePath)
   }
 
+  public async readSkillMarkdown(skillId: string): Promise<string> {
+    return (await this.createPromptResourcePort().loadSkill(skillId)).text
+  }
+
   public async updateCharacter(update: import("@starseafolio/contracts").CharacterUpdate): Promise<string> {
     if (this.workspace.updateCharacter === undefined) throw new Error("人物字段接口不可用")
     const content = await this.workspace.updateCharacter(this.workspaceRootRef, update)

@@ -2,6 +2,8 @@ import { resolve } from "node:path"
 
 import {
   PROTOCOL_VERSION,
+  WORKSPACE_SKILLS_DIRECTORY,
+  isWorkspaceSkillPath,
   workspaceCharacterUpdatePayloadSchema,
   backendErrorSchema,
   clientRequestSchema,
@@ -115,7 +117,10 @@ import {
   worldEvolutionListPayloadSchema,
   worldQueryPayloadSchema,
 } from "@starseafolio/contracts"
+import { listPlatformSkills } from "@starseafolio/prompt-contracts"
+
 import { DEFAULT_VOLUME_FOLDER_NAME, digest, isChapterVolumeContainerPath, pickPreferredVolumeFolderName } from "../core/index.js"
+import { normalizeWorkspacePath } from "../core/workspace/workspace-policy.js"
 import {
   ChapterNotFoundError,
   ProjectLifecycleError,
@@ -393,15 +398,33 @@ export class BackendFacade {
         ) {
           await runtime.rematerializeMissingPublishedBodies()
         }
-        return this.container.validateProject(payload.workspaceRootRef)
+        const report = await this.container.validateProject(payload.workspaceRootRef)
+        // Only the UI inventory includes these entries. History and model catalogs use the disk inventory.
+        return {
+          ...report,
+          inventory: [
+            ...report.inventory.filter((entry) => !isWorkspaceSkillPath(entry.path)),
+            { path: WORKSPACE_SKILLS_DIRECTORY, kind: "directory" },
+            ...listPlatformSkills().map(({ id, name }) => ({
+              path: workspaceSkillFilePath(id), kind: "file", displayName: name,
+            })),
+          ],
+        }
       }
       case "workspace.read": {
         const payload = workspaceReadPayloadSchema.parse(request.payload)
         const runtime = await this.container.getRuntime(payload.projectId, payload.workspaceRootRef)
+        if (isWorkspaceSkillPath(payload.relativePath)) {
+          const path = normalizeWorkspacePath(payload.relativePath)
+          const skill = listPlatformSkills().find(({ id }) => workspaceSkillFilePath(id) === path)
+          if (skill === undefined) throw new FacadeOperationError("workspace_failure", `未找到技能：${path}`, false)
+          return { relativePath: path, content: await runtime.readSkillMarkdown(skill.id) }
+        }
         return { relativePath: payload.relativePath, content: await runtime.readMarkdown(payload.relativePath) }
       }
       case "workspace.save": {
         const payload = workspaceSavePayloadSchema.parse(request.payload)
+        assertNotWorkspaceSkillPath(payload.relativePath)
         const runtime = await this.container.getRuntime(payload.projectId, payload.workspaceRootRef)
         await runtime.ensureWritableHistoryBranch(this.container.now())
         await runtime.saveMarkdown(payload.relativePath, payload.content, payload.createOnly === true)
@@ -415,6 +438,7 @@ export class BackendFacade {
       }
       case "workspace.delete": {
         const payload = workspaceDeletePayloadSchema.parse(request.payload)
+        assertNotWorkspaceSkillPath(payload.relativePath)
         const runtime = await this.container.getRuntime(payload.projectId, payload.workspaceRootRef)
         await runtime.ensureWritableHistoryBranch(this.container.now())
         if (isChapterVolumeContainerPath(payload.relativePath)) {
@@ -426,6 +450,7 @@ export class BackendFacade {
       }
       case "workspace.createDirectory": {
         const payload = workspaceCreateDirectoryPayloadSchema.parse(request.payload)
+        assertNotWorkspaceSkillPath(payload.relativePath)
         const runtime = await this.container.getRuntime(payload.projectId, payload.workspaceRootRef)
         await runtime.ensureWritableHistoryBranch(this.container.now())
         await runtime.createDirectory(payload.relativePath)
@@ -433,6 +458,7 @@ export class BackendFacade {
       }
       case "workspace.importFiles": {
         const payload = workspaceImportFilesPayloadSchema.parse(request.payload)
+        assertNotWorkspaceSkillPath(payload.destination)
         const runtime = await this.container.getRuntime(payload.projectId, payload.workspaceRootRef)
         await runtime.ensureWritableHistoryBranch(this.container.now())
         const imported = await runtime.importMarkdownFiles(payload.destination, payload.sourcePaths)
@@ -440,6 +466,7 @@ export class BackendFacade {
       }
       case "workspace.importFolder": {
         const payload = workspaceImportFolderPayloadSchema.parse(request.payload)
+        assertNotWorkspaceSkillPath(payload.destination)
         const runtime = await this.container.getRuntime(payload.projectId, payload.workspaceRootRef)
         await runtime.ensureWritableHistoryBranch(this.container.now())
         const imported = await runtime.importMarkdownFolder(payload.destination, payload.sourceFolder)
@@ -1968,6 +1995,16 @@ class FacadeOperationError extends Error {
   ) {
     super(message)
     this.name = "FacadeOperationError"
+  }
+}
+
+function workspaceSkillFilePath(skillId: string): string {
+  return `${WORKSPACE_SKILLS_DIRECTORY}/${skillId}.md`
+}
+
+function assertNotWorkspaceSkillPath(path: string): void {
+  if (isWorkspaceSkillPath(path)) {
+    throw new FacadeOperationError("workspace_failure", "平台技能为只读，不能在作品工作目录中修改", false)
   }
 }
 

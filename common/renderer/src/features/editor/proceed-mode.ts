@@ -43,7 +43,7 @@ export const PROCEED_MODE_OPTIONS: ReadonlyArray<{
   label: string
   hint: string
 }> = [
-  { value: "precise", label: "精准推进", hint: "讨论后手动开始构思（梗概、细纲与草稿），核对草稿后手动发布" },
+  { value: "precise", label: "精准推进", hint: "讨论后手动开始构思：梗概 → 细纲 → 草稿 → 去 AI 味审核。核对后手动发布。" },
   { value: "batch", label: "批量推进", hint: "卷内自动连跑，可用对话框 Stop 暂停" },
 ]
 

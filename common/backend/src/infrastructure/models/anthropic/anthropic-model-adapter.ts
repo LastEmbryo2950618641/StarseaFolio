@@ -6,6 +6,8 @@ import type {
   ContextCompressionResult,
   DiscussTurnClassification,
   DiscussTurnClassificationInput,
+  DraftStyleReviewInput,
+  DraftStyleReviewResult,
   ModelExecutionOptions,
   PhaseModelExecution,
   PromptResourcePort,
@@ -89,6 +91,10 @@ export class AnthropicMessagesModelAdapter implements AIModelPort {
 
   public classifyDiscussTurn(input: DiscussTurnClassificationInput): Promise<DiscussTurnClassification> {
     return this.inner.classifyDiscussTurn(input)
+  }
+
+  public reviewDraftStyle(input: DraftStyleReviewInput): Promise<DraftStyleReviewResult> {
+    return this.inner.reviewDraftStyle(input)
   }
 
   public execute(request: PhaseRequestEnvelope, options?: ModelExecutionOptions): Promise<PhaseModelExecution> {
