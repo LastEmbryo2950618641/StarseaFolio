@@ -1,212 +1,31 @@
 import type { AIPhase } from "@starseafolio/contracts"
 
-export type SkillInjectPolicy = "always" | "default" | "onDemand"
-
-/**
- * Platform craft / discuss skills. Bodies stay in vendor or v1 guides;
- * only the index is sticky in system_rules.
- */
+/** A skill is available only through an explicit load_skill request. */
 export type SkillDefinition = Readonly<{
   id: string
   name: string
   summary: string
-  injectPolicy: SkillInjectPolicy
-  /** Phases that auto-load this skill when injectPolicy is `default`. */
-  defaultPhases: readonly (AIPhase | "synopsis_discuss")[]
   primaryResource: string
   referenceResources: readonly string[]
-  /** Package-relative scripts dir (optional). */
   scriptsDir?: string
-  /** Left-tree / catalog visibility hint. */
   treeVisibility: "primary" | "reference" | "hidden"
 }>
 
-const VENDOR = "resources/vendor/chinese-webnovel-skills" as const
+/** Prompt documents that the host may inject without a load_skill request. */
+export type PassivePromptDefinition = Readonly<{
+  id: string
+  resourcePath: string
+  stageDocument?: string
+  stageMarker?: string
+  defaultPhases: readonly (AIPhase | "synopsis_discuss")[]
+}>
 
+/** Explicitly loadable platform skills. */
 export const PLATFORM_SKILLS: readonly SkillDefinition[] = Object.freeze([
-  {
-    id: "webnovel-deslop",
-    name: "去 AI 味（deslop）",
-    summary: "已全文并入《去 AI 味与写作声音》系统提示词，无需再加载。",
-    injectPolicy: "always",
-    defaultPhases: [],
-    primaryResource: `${VENDOR}/skills/deslop.md`,
-    referenceResources: [
-      `${VENDOR}/references/anti-ai-checklist.md`,
-      `${VENDOR}/references/sentence-rhythm.md`,
-    ],
-    scriptsDir: "resources/skills/webnovel-deslop/scripts",
-    treeVisibility: "primary",
-  },
-  {
-    id: "webnovel-dialogue",
-    name: "对话与台词",
-    summary: "已全文并入《去 AI 味与写作声音》系统提示词，无需再加载。",
-    injectPolicy: "always",
-    defaultPhases: [],
-    primaryResource: `${VENDOR}/skills/dialogue.md`,
-    referenceResources: [`${VENDOR}/references/dialogue-library.md`],
-    scriptsDir: "resources/skills/webnovel-dialogue/scripts",
-    treeVisibility: "primary",
-  },
-  {
-    id: "webnovel-human",
-    name: "人味 / 失控感",
-    summary: "已并入《去 AI 味与写作声音》系统提示词；需要更长案例时再加载。",
-    injectPolicy: "always",
-    defaultPhases: [],
-    primaryResource: `${VENDOR}/skills/human.md`,
-    referenceResources: [`${VENDOR}/references/human-texture.md`],
-    treeVisibility: "primary",
-  },
-  {
-    id: "webnovel-emotion",
-    name: "情绪演出",
-    summary: "已并入《去 AI 味与写作声音》系统提示词；需要专项对照表时再加载。",
-    injectPolicy: "always",
-    defaultPhases: [],
-    primaryResource: `${VENDOR}/skills/emotion.md`,
-    referenceResources: [`${VENDOR}/references/show-emotion.md`],
-    treeVisibility: "primary",
-  },
-  {
-    id: "starsea-writing",
-    name: "星海写作主技能",
-    summary: "宿主无关主流程：创作台→设定抽取→图治理→正文落盘；.folio ui-state 协议。",
-    injectPolicy: "default",
-    defaultPhases: ["synopsis_discuss"],
-    primaryResource: "resources/skills/starsea-writing/SKILL.md",
-    referenceResources: [
-      "resources/skills/starsea-writing/schema/ui-state.schema.json",
-      "resources/skills/starsea-writing/schema/action.schema.json",
-    ],
-    scriptsDir: "resources/skills/starsea-writing/scripts",
-    treeVisibility: "primary",
-  },
-  {
-    id: "book-cold-start",
-    name: "开书冷启动",
-    summary: "一句话→绑笔风的风格备选→命名/对话硬落盘→卷大纲；未完成禁正文。",
-    // 未通过 workStyleGate 时由 discuss service 按轮注入。
-    injectPolicy: "onDemand",
-    defaultPhases: [],
-    primaryResource: "resources/skills/book-cold-start/SKILL.md",
-    referenceResources: [
-      "resources/skills/book-cold-start/references/style-pack-spec.md",
-      "resources/vendor/webnovel-handbook/docs/core-writing/37-project-style-bible-character-voice.md",
-      "resources/vendor/webnovel-handbook/docs/core-writing/106-naming-address-terminology-recognition-consistency.md",
-    ],
-    treeVisibility: "primary",
-  },
-  {
-    id: "style-bible",
-    name: "项目风格手册与声口",
-    summary: "开书/续写前定旁白距离、角色声音矩阵、称呼与禁改平项。",
-    injectPolicy: "always",
-    defaultPhases: [],
-    primaryResource:
-      "resources/vendor/webnovel-handbook/docs/core-writing/37-project-style-bible-character-voice.md",
-    referenceResources: [
-      "resources/vendor/webnovel-handbook/docs/advanced-craft/96-narrative-voice-attitude-narrator-persona.md",
-      "resources/vendor/webnovel-handbook/docs/core-writing/04-character-and-dialogue.md",
-    ],
-    treeVisibility: "primary",
-  },
-  {
-    id: "naming-consistency",
-    name: "命名称谓一致性",
-    summary: "人名/地名/称呼/术语防撞与前后一致；开书定命名或查撞名时用。",
-    injectPolicy: "always",
-    defaultPhases: [],
-    primaryResource:
-      "resources/vendor/webnovel-handbook/docs/core-writing/106-naming-address-terminology-recognition-consistency.md",
-    referenceResources: [],
-    treeVisibility: "primary",
-  },
-  {
-    id: "dialogue-subtext",
-    name: "对话潜台词与战术话轮",
-    summary: "对白有议程/潜台词/群戏分层；改审讯腔或同声对白时用。",
-    injectPolicy: "always",
-    defaultPhases: [],
-    primaryResource:
-      "resources/vendor/webnovel-handbook/docs/advanced-craft/75-dialogue-subtext-tactical-conversation.md",
-    referenceResources: [
-      "resources/vendor/oh-story-claudecode/skills/story-long-write/references/dialogue-mastery.md",
-      "resources/vendor/webnovel-handbook/docs/core-writing/59-dialogue-comparison-reference.md",
-    ],
-    treeVisibility: "primary",
-  },
-  {
-    id: "style-profile",
-    name: "文风剖析协议",
-    summary: "从对标书抽出句长/对话/情绪周期文风手册时用。",
-    injectPolicy: "always",
-    defaultPhases: [],
-    primaryResource:
-      "resources/vendor/oh-story-claudecode/skills/story-long-analyze/references/style-profile-generator.md",
-    referenceResources: [],
-    treeVisibility: "reference",
-  },
-  {
-    id: "discuss-workflow",
-    name: "创作台讨论工作流",
-    summary: "创作台 outcome/工具/门禁流程；讨论回合默认挂载。",
-    injectPolicy: "default",
-    defaultPhases: ["synopsis_discuss"],
-    primaryResource: "resources/v1/discuss-creation-desk-workflow.md",
-    referenceResources: [],
-    treeVisibility: "primary",
-  },
-  {
-    id: "plot-synopsis",
-    name: "梗概与细纲共同指南",
-    summary: "写/改梗概或细纲时用。",
-    injectPolicy: "default",
-    defaultPhases: ["synopsis_discuss"],
-    primaryResource: "resources/v1/plot-synopsis-guide.md",
-    referenceResources: [],
-    treeVisibility: "primary",
-  },
-  {
-    id: "user-to-synopsis",
-    name: "用户输入→梗概思维链",
-    summary: "把用户本轮要求收成章级梗概前的内部思考与落笔闸。",
-    // 梗概写入/梗概缺失时由 discuss service 按轮注入。
-    injectPolicy: "onDemand",
-    defaultPhases: [],
-    primaryResource: "resources/v1/user-to-synopsis-guide.md",
-    referenceResources: [],
-    treeVisibility: "primary",
-  },
-  {
-    id: "synopsis-to-outline",
-    name: "用户+梗概→细纲思维链",
-    summary: "写细纲前必须合并用户要求与梗概；禁止只扩写梗概。",
-    // 细纲写入/细纲缺失时由 discuss service 按轮注入。
-    injectPolicy: "onDemand",
-    defaultPhases: [],
-    primaryResource: "resources/v1/synopsis-to-outline-guide.md",
-    referenceResources: [],
-    treeVisibility: "primary",
-  },
-  {
-    id: "outline-to-draft",
-    name: "用户+梗概+细纲→草稿思维链",
-    summary: "仅写正文时用：续写正典清单与断点规划；设定沉淀走抽取/暂存。规划梗概/细纲勿挂载。",
-    injectPolicy: "default",
-    // draft 阶段默认挂载；讨论侧写草稿时由 synopsis_discuss 阶段提示点名 load/遵守，避免规划轮误套续写规则。
-    defaultPhases: ["draft"],
-    primaryResource: "resources/v1/outline-to-draft-guide.md",
-    referenceResources: [],
-    treeVisibility: "primary",
-  },
   {
     id: "edit-draft",
     name: "已有草稿局部修订",
-    summary: "局部改已有草稿前用：edit_draft 用法、去 AI 味提醒与写前自检。",
-    injectPolicy: "onDemand",
-    defaultPhases: [],
+    summary: "局部改已有草稿前加载的编辑用法、去 AI 味提醒和自检。",
     primaryResource: "resources/v1/edit-draft-guide.md",
     referenceResources: [],
     treeVisibility: "primary",
@@ -215,26 +34,74 @@ export const PLATFORM_SKILLS: readonly SkillDefinition[] = Object.freeze([
     id: "draft-style-review",
     name: "去 AI 味审核",
     summary: "对照本章梗概、细纲和草稿，给出风格审核结论及可定位的修改意见。",
-    injectPolicy: "onDemand",
-    defaultPhases: [],
     primaryResource: "resources/skills/draft-style-review/SKILL.md",
-    referenceResources: [],
-    treeVisibility: "primary",
-  },
-  {
-    id: "settings-revision",
-    name: "设定修订指南",
-    summary: "改设定集、对齐冲突设定时用。",
-    // settings_extraction 阶段默认挂载《设定集修订规则》；讨论侧仍由阶段提示点名 load_skill 按需加载。
-    injectPolicy: "default",
-    defaultPhases: ["settings_extraction"],
-    primaryResource: "resources/v1/settings-revision-guide.md",
     referenceResources: [],
     treeVisibility: "primary",
   },
 ] as const)
 
+/** Host-injected prompt resources. These are intentionally absent from listSkills. */
+export const PASSIVE_PROMPTS: readonly PassivePromptDefinition[] = Object.freeze([
+  {
+    id: "starsea-writing",
+    resourcePath: "resources/skills/starsea-writing/SKILL.md",
+    stageDocument: "compose",
+    stageMarker: "skill:starsea-writing",
+    defaultPhases: ["synopsis_discuss"],
+  },
+  {
+    id: "discuss-workflow",
+    resourcePath: "resources/v1/discuss-creation-desk-workflow.md",
+    stageDocument: "compose",
+    stageMarker: "skill:discuss-workflow",
+    defaultPhases: ["synopsis_discuss"],
+  },
+  {
+    id: "plot-synopsis",
+    resourcePath: "resources/v1/plot-synopsis-guide.md",
+    stageDocument: "compose",
+    stageMarker: "skill:plot-synopsis",
+    defaultPhases: ["synopsis_discuss"],
+  },
+  {
+    id: "book-cold-start",
+    resourcePath: "resources/skills/book-cold-start/SKILL.md",
+    stageDocument: "compose",
+    stageMarker: "skill:book-cold-start",
+    defaultPhases: [],
+  },
+  {
+    id: "user-to-synopsis",
+    resourcePath: "resources/v1/user-to-synopsis-guide.md",
+    stageDocument: "compose",
+    stageMarker: "skill:user-to-synopsis",
+    defaultPhases: [],
+  },
+  {
+    id: "synopsis-to-outline",
+    resourcePath: "resources/v1/synopsis-to-outline-guide.md",
+    stageDocument: "compose",
+    stageMarker: "skill:synopsis-to-outline",
+    defaultPhases: [],
+  },
+  {
+    id: "outline-to-draft",
+    resourcePath: "resources/v1/outline-to-draft-guide.md",
+    stageDocument: "compose",
+    stageMarker: "skill:outline-to-draft",
+    defaultPhases: ["draft"],
+  },
+  {
+    id: "settings-revision",
+    resourcePath: "resources/v1/settings-revision-guide.md",
+    stageDocument: "ingestion",
+    stageMarker: "skill:settings-revision",
+    defaultPhases: ["settings_extraction"],
+  },
+] as const)
+
 const skillById = new Map(PLATFORM_SKILLS.map((skill) => [skill.id, skill]))
+const passivePromptById = new Map(PASSIVE_PROMPTS.map((prompt) => [prompt.id, prompt]))
 
 export function resolveSkillDefinition(skillId: string): SkillDefinition | undefined {
   return skillById.get(skillId.trim())
@@ -244,14 +111,26 @@ export function listPlatformSkills(): readonly SkillDefinition[] {
   return PLATFORM_SKILLS
 }
 
-export function defaultSkillIdsForPhase(phase: AIPhase | "synopsis_discuss"): readonly string[] {
-  return PLATFORM_SKILLS
-    .filter((skill) => skill.injectPolicy === "default" && skill.defaultPhases.includes(phase))
-    .map((skill) => skill.id)
+export function resolvePassivePromptDefinition(promptId: string): PassivePromptDefinition | undefined {
+  return passivePromptById.get(promptId.trim())
+}
+
+export function listPassivePrompts(): readonly PassivePromptDefinition[] {
+  return PASSIVE_PROMPTS
+}
+
+export function defaultPromptIdsForPhase(phase: AIPhase | "synopsis_discuss"): readonly string[] {
+  return PASSIVE_PROMPTS
+    .filter((prompt) => prompt.defaultPhases.includes(phase))
+    .map((prompt) => prompt.id)
 }
 
 export function formatSkillEvidenceHeader(skillId: string, includeReferences: boolean): string {
   return `【skill:${skillId}】${includeReferences ? "（含 references）" : "（仅 SKILL 正文）"}`
 }
 
-export const SYNOPSIS_SKILLS_PROTOCOL = "synopsis-skills-v1" as const
+export function formatPromptEvidenceHeader(promptId: string): string {
+  return `【prompt:${promptId}】`
+}
+
+export const SYNOPSIS_PROMPTS_PROTOCOL = "synopsis-prompts-v1" as const

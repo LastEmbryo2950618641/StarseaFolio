@@ -165,17 +165,17 @@ export interface PromptResourcePort {
   loadNewChapterDiscussion?(): Promise<PromptResource>
   loadComposePrompt?(): Promise<PromptResource>
   loadChapterIngestion?(): Promise<PromptResource>
-  /** Load one platform skill body (+ optional references). */
+  /** Load one platform skill body (+ optional references) after an explicit load_skill request. */
   loadSkill(skillId: string, options?: Readonly<{ includeReferences?: boolean }>): Promise<LoadedSkillResource>
+  /** Load one passive prompt resource for host-side phase assembly. */
+  loadPrompt(promptId: string): Promise<PromptResource>
   listSkills(): Promise<readonly Readonly<{
     id: string
     name: string
     summary: string
-    injectPolicy: string
-    defaultPhases: readonly string[]
   }>[]>
-  /** Default skill pack for a phase (compressible; not sticky system_rules). */
-  loadDefaultSkillPack(phase: AIPhase | "synopsis_discuss"): Promise<PromptResource>
+  /** Default passive prompt pack for a phase. It is never exposed as a skill catalog entry. */
+  loadDefaultPromptPack(phase: AIPhase | "synopsis_discuss"): Promise<PromptResource>
   /** @deprecated Provider requests use loadUserMessageBrackets for the active message. */
   loadAfterUserMessageReminder?(): Promise<PromptResource>
   /** Load the Markdown to place immediately before and after the active input on the provider wire. */

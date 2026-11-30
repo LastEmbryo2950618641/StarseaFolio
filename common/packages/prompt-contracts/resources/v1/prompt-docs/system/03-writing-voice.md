@@ -18,7 +18,7 @@ title: 03 去AI味与写作声音
 
 供正文草稿、正式推演和修订正文时参考。按作品定位、人物声口和场景取用写法，并核对明确的剧情与设定要求。
 
-> **去 AI 味 / 对话 / 人味 / 情绪演出 / 句式节奏**：以平台 Skill（阶段默认包或 `load_skill`）加载的 vendor 原文为准（`resources/vendor/chinese-webnovel-skills/`，[tance-mang/chinese-webnovel-skills](https://github.com/tance-mang/chinese-webnovel-skills) MIT）。系统规则只常驻短索引，不塞全文。本文件**不替代**那些 skill。  
+> **去 AI 味 / 对话 / 人味 / 情绪演出 / 句式节奏**：写稿与改稿时直接遵循本系统提示词中的对应材料；这些材料保留了 vendor 来源（`resources/vendor/chinese-webnovel-skills/`，[tance-mang/chinese-webnovel-skills](https://github.com/tance-mang/chinese-webnovel-skills) MIT）。
 > **本文件专责**：StarseaFolio 交付约束、场景功能与读者体验、叙事连续性，以及平台特有规则（共体、标签、计数等）。
 > 另参考（未全文 vendor）：[zenstory-ai/oh-story-claudecode](https://github.com/zenstory-ai/oh-story-claudecode)、[op7418/Humanizer-zh](https://github.com/op7418/Humanizer-zh)、[LifelongLazyLearner/qu-ai-wei](https://github.com/LifelongLazyLearner/qu-ai-wei)、[LAY-lgtm/novel-writing-framework](https://github.com/LAY-lgtm/novel-writing-framework)。无许可证仓库不纳入。
 
@@ -2154,9 +2154,9 @@ set 操作示例：{"op":"set","field":"所属阵营","value":"观星社"}；del
 卷信息面板显示目标章节进度 `x/N`、已有字数/预计字数、卷梗概与卷大纲写入次数。后续用户或 AI 都可调整目标、梗概和大纲；首次写入门禁通过后，不得要求重复首次写入。每卷完成规划的目标章节正文链路后，才开始下一卷的卷规划。
 
 <!-- source:platform/specialized-references.md -->
-# 专项参考要点（常驻摘要；全文按需加载）
+# 专项参考要点（常驻摘要）
 
-以下四类专项参考资料的核心判断已并入本系统提示词，写稿与改稿时直接按这些要点判断；需要完整案例、对照表或模板时再按需加载对应 skill 全文。不要在正文或讨论里复述本节。
+以下四类专项参考资料的核心判断已并入本系统提示词，写稿与改稿时直接按这些要点判断。需要完整案例、对照表或模板时，参考本系统提示词前文的原文材料。不要在正文或讨论里复述本节。
 
 ## 项目风格手册与声口（style-bible）
 

@@ -32,13 +32,13 @@ Query grounding failed: preserve every original question condition, cite read ev
 
 Source retrieval still reports missing evidence, so a definitive answer cannot be approved.
 
-## phase-skill-pack
+## phase-prompt-pack
 
-【skill-pack:{{phase}}】默认挂载（不含 references；可用 load_skill 加深）
+【prompt-pack:{{phase}}】宿主默认提供的阶段提示词，按本轮动作直接遵循。
 
-## empty-skill-pack
+## empty-prompt-pack
 
-（本阶段无默认 skill 包）
+（本阶段无默认提示词包）
 
 ## work-name
 
@@ -98,7 +98,7 @@ Source retrieval still reports missing evidence, so a definitive answer cannot b
 
 按作者本轮最新明确要求写作。结合本轮可用的有效细纲、梗概、作品风格及已发布前文。正式场景、事件与审计要求仍遵循本阶段的已批准计划与协议。收到会话存档提示时，如果续写或重写所需的旧要求缺失，可按需搜索并核对原话。
 
-阶段默认 skill 包会挂载 `outline-to-draft`（`世界推演规则/基础规则/outline-to-draft-guide.md`）以及 deslop / dialogue。**正文写作方法、禁止层与写前/写后自检统一按草稿指南执行**；写 `contentMarkdown` 前按草稿指南 §2 核对材料和落笔计划，`selfReview` 简要记录写后检查。结构化交付遵循本阶段与 `webnovel-prose-logic` 的要求。
+直接遵循宿主提供的 `outline-to-draft`（`世界推演规则/基础规则/outline-to-draft-guide.md`）与系统提示词《去 AI 味与写作声音》。**正文写作方法、禁止层与写前/写后自检统一按草稿指南执行**；写 `contentMarkdown` 前按草稿指南 §2 核对材料和落笔计划，`selfReview` 简要记录写后检查。结构化交付遵循本阶段与 `webnovel-prose-logic` 的要求。
 
 `selfReview` 按草稿指南核对用户必达情节实际呈现、字数符合界面口径、人物和世界事实连贯；按作品及本章情境检查语气、人物声口、节奏和读者体验；检查视点的信息边界、已建立的伏笔、角色主体性、共体状态、称谓和计数口径。删除已经由情节交代清楚的解释、元叙述和无意义的对白接力。
 

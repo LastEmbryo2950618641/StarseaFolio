@@ -104,7 +104,7 @@ describe("prompt library", () => {
     expect((await prompts.loadChapterIngestion()).text).toBe("入库专用\n")
     expect((await prompts.loadPhase("interpret", "ingestion")).text).not.toContain("新章专用")
     expect((await prompts.loadPhase("revision_review", "ingestion")).text).toContain("revision_review")
-    expect((await prompts.loadDefaultSkillPack("settings_extraction")).text).toContain("设定集修订规则")
+    expect((await prompts.loadDefaultPromptPack("settings_extraction")).text).toContain("设定集修订规则")
     expect((await prompts.loadOutlineToDraftGuide()).text).toContain("草稿")
     await library.write("基础规则/消息前后/02-用户消息后.md", "保存后的第二版\n")
     expect((await prompts.loadUserMessageBrackets({ phase: "interpret" })).after).toBe("保存后的第二版\n")

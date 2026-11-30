@@ -66,7 +66,7 @@ export function sharedStageMarkdown(markdown: string): string {
   return markdown.replace(/<!-- ((?:phase|skill):[\w-]+) -->[\s\S]*?<!-- \/\1 -->/gu, "").trimEnd() + "\n"
 }
 
-export const STAGE_SKILL_DOCS: Readonly<Record<string, Readonly<{ doc: string; marker: string }>>> = Object.freeze({
+export const STAGE_PROMPT_SECTIONS: Readonly<Record<string, Readonly<{ doc: string; marker: string }>>> = Object.freeze({
   "plot-synopsis": { doc: "compose", marker: "skill:plot-synopsis" },
   "discuss-workflow": { doc: "compose", marker: "skill:discuss-workflow" },
   "starsea-writing": { doc: "compose", marker: "skill:starsea-writing" },
@@ -77,10 +77,15 @@ export const STAGE_SKILL_DOCS: Readonly<Record<string, Readonly<{ doc: string; m
   "settings-revision": { doc: "ingestion", marker: "skill:settings-revision" },
 })
 
-export function stagePromptDocForSkill(skillId: string): PromptDocDefinition | undefined {
-  const mapping = STAGE_SKILL_DOCS[skillId]
+export function stagePromptDocForPrompt(promptId: string): PromptDocDefinition | undefined {
+  const mapping = STAGE_PROMPT_SECTIONS[promptId]
   return mapping === undefined ? undefined : STAGE_PROMPT_DOCS.find((doc) => doc.id === mapping.doc)
 }
+
+/** @deprecated Stage sections are passive prompts, not skills. */
+export const STAGE_SKILL_DOCS = STAGE_PROMPT_SECTIONS
+/** @deprecated Stage sections are passive prompts, not skills. */
+export const stagePromptDocForSkill = stagePromptDocForPrompt
 
 export function extractPromptDocSection(markdown: string, marker: string): string {
   const start = `<!-- ${marker} -->`

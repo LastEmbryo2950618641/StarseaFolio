@@ -132,7 +132,7 @@ describe("discussion authorizes and verifies current-turn writes", () => {
     }
   })
 
-  it("refreshes an upgraded session's skills and retries when the requested synopsis was replaced by an outline", async () => {
+  it("refreshes an upgraded session's prompt pack and retries when the requested synopsis was replaced by an outline", async () => {
     let rewrite = false
     let rewriteCalls = 0
     const model = {
@@ -141,17 +141,18 @@ describe("discussion authorizes and verifies current-turn writes", () => {
       },
       execute(request, options) {
         if (!rewrite) return Promise.resolve(modelReply(request, {}))
-        const pack = options?.contextMessages?.filter(item => item.content.startsWith("【skill-pack:synopsis_discuss】"))
-        // 历史只追加：旧的技能包仍留在链里，本轮最新一份必须是刷新后的基础包。
-        expect(pack?.length ?? 0).toBeGreaterThanOrEqual(1)
-        const latestPack = pack?.at(-1)?.content ?? ""
-        // 刷新后的基础包只含 3 个共同 skill；梗概改写阶段 skill 只挂在本次 phasePrompt。
-        expect(latestPack).toContain("【skill:discuss-workflow】")
-        expect(latestPack).toContain("【skill:plot-synopsis】")
-        expect(latestPack).not.toContain("【skill:user-to-synopsis】")
-        expect(options?.phasePrompt?.text).toContain("【skill:user-to-synopsis】")
+        const context = options?.contextMessages ?? []
+        const packs = context.filter(({ content }) => content.startsWith("【prompt-pack:synopsis_discuss】"))
+        expect(packs).toHaveLength(1)
+        expect(context.some(({ content }) => content.startsWith("【skill-pack:synopsis_discuss】"))).toBe(false)
+        const currentPack = packs[0]!.content
+        // 默认包只有三份通用提示；阶段专用正文仅在本轮阶段提示中。
+        expect(currentPack.match(/【prompt:[a-z0-9-]+】/gu)).toEqual([
+          "【prompt:starsea-writing】", "【prompt:discuss-workflow】", "【prompt:plot-synopsis】",
+        ])
+        expect(options?.phasePrompt?.text).toContain("【prompt:user-to-synopsis】")
         expect(options?.phasePrompt?.text).toContain("通读并抽正典清单")
-        expect(options?.phasePrompt?.text).toContain("【skill:synopsis-to-outline】")
+        expect(options?.phasePrompt?.text).toContain("【prompt:synopsis-to-outline】")
         expect(options?.phasePrompt?.text).toMatch(/完整构思|write_synopsis|交齐梗概/u)
         rewriteCalls += 1
         return Promise.resolve(modelReply(request, rewriteCalls === 1
@@ -169,14 +170,21 @@ describe("discussion authorizes and verifies current-turn writes", () => {
       const legacy = "【skill-pack:synopsis_discuss】旧包\n\n{\"protocol\":\"synopsis-skills-v1\",\"kind\":\"default_pack\",\"skillIds\":[\"plot-synopsis\"]}"
       const db = new Database(join(harness.applicationDataRoot, "projects", harness.projectId, "project.sqlite"))
       try {
-        db.prepare("UPDATE synopsis_discuss_context_messages SET content_text = ?, content_digest = ? WHERE content_text LIKE '【skill-pack:synopsis_discuss】%'")
-          .run(legacy, digest(legacy))
+        const replaced = db.prepare("UPDATE synopsis_discuss_context_messages SET content_text = ?, content_digest = ? WHERE session_id = ? AND content_text LIKE '【prompt-pack:synopsis_discuss】%'")
+          .run(legacy, digest(legacy), (first.data as SynopsisConversationSendResult).session.sessionId)
+        expect(replaced.changes).toBe(1)
       } finally { db.close() }
       rewrite = true
       const result = await send(harness, "把现在这一章的故事概括换成他直接上末班车。")
       if (!result.ok) throw new Error(result.error.message)
       expect(result).toMatchObject({ ok: true })
       expect(rewriteCalls).toBe(2)
+      const upgraded = new Database(join(harness.applicationDataRoot, "projects", harness.projectId, "project.sqlite"), { readonly: true })
+      try {
+        const stored = upgraded.prepare("SELECT content_text FROM synopsis_discuss_context_messages WHERE session_id = ? AND (content_text = ? OR content_text LIKE '【prompt-pack:synopsis_discuss】%') ORDER BY sequence_no")
+          .pluck().all((first.data as SynopsisConversationSendResult).session.sessionId, legacy)
+        expect(stored).toEqual([legacy, expect.stringContaining("【prompt-pack:synopsis_discuss】")])
+      } finally { upgraded.close() }
       expect(await harness.workspace.readMarkdown(harness.workspaceRootRef, path)).toContain("带着车票上了末班车")
       expect(await harness.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toContain("熟悉的身影")
       const composed = result.data as SynopsisConversationSendResult

@@ -50,23 +50,35 @@ describe("buildContextUsageBreakdown", () => {
     expect(result.categories.find((category) => category.id === "conversation")?.compressible).toBe(true)
   })
 
-  it("classifies skill packs as compressible skills", () => {
+  it.each([
+    "【skill-pack:synopsis_discuss】\n{\"protocol\":\"synopsis-skills-v1\",\"kind\":\"default_pack\"}\n【skill:plot-synopsis】正文",
+    "【prompt-pack:synopsis_discuss】\n{\"protocol\":\"synopsis-prompts-v1\",\"kind\":\"default_prompt_pack\"}\n【prompt:plot-synopsis】正文",
+    "【prompt:outline-to-draft】\n# 草稿指南",
+  ])("classifies passive stage instructions as phase prompts (%s)", (content) => {
     const result = buildContextUsageBreakdown({
       contextWindowTokens: 100_000,
-      messages: [
-        message({ kind: "system_rules", sequence: 0, content: "skill index only", role: "system" }),
-        message({
-          kind: "phase_instruction",
-          sequence: 1,
-          content: "【skill-pack:synopsis_discuss】\n{\"protocol\":\"synopsis-skills-v1\",\"kind\":\"default_pack\"}\n【skill:webnovel-deslop】body",
-          role: "system",
-        }),
-      ],
+      messages: [message({ kind: "phase_instruction", sequence: 0, role: "system", content })],
     })
-    const skills = result.categories.find((category) => category.id === "skills")
-    expect(skills?.tokens).toBeGreaterThan(0)
-    expect(skills?.compressible).toBe(true)
-    expect(result.categories.find((category) => category.id === "system_rules")?.label).toContain("索引")
+    expect(result.categories).toEqual([expect.objectContaining({
+      id: "phase_prompt", tokens: estimateModelMessageTokens(content), compressible: false,
+    })])
+  })
+
+  it("classifies a successful load_skill result as a compressible skill", () => {
+    const content = JSON.stringify({
+      protocol: "synopsis-skills-v1",
+      name: "load_skill",
+      status: "skill_loaded",
+      skillId: "edit-draft",
+      result: { skillId: "edit-draft", text: "【skill:edit-draft】\n# 已有草稿局部修订" },
+    })
+    const result = buildContextUsageBreakdown({
+      contextWindowTokens: 100_000,
+      messages: [message({ kind: "phase_instruction", sequence: 0, role: "system", content })],
+    })
+    expect(result.categories).toEqual([expect.objectContaining({
+      id: "skills", tokens: estimateModelMessageTokens(content), compressible: true,
+    })])
   })
 
   it("does not mislabel markdown phase prompts as tools", () => {

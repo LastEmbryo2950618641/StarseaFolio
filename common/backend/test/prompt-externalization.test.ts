@@ -40,7 +40,9 @@ describe("externalized runtime prompts", () => {
   })
 
   it("keeps the revision review user input and post-publish note externalized", () => {
-    expect(renderRuntimePrompt("turn-context", "revision-review-user-input")).toBe("审核用户编辑后的章节正文，并给出连续性建议。")
+    const revisionReview = renderRuntimePrompt("turn-context", "revision-review-user-input")
+    expect(revisionReview).toContain("审核用户编辑后的章节正文，并给出连续性建议。")
+    expect(revisionReview).toContain("旧正文与新正文已在本请求的 revision 字段中完整提供")
     expect(renderRuntimePrompt("turn-context", "published-outline-note")).toBe("本章已发布；请对照开推前梗概核对兑现与偏差。")
   })
 

@@ -2,7 +2,7 @@
 
 从用户**一句话卖点**到「可写卷大纲」的硬门禁。未完成前禁止卷大纲、章规划、正文草稿与批量推演。
 
-详细命名/对话清单见同 skill 的 `references/style-pack-spec.md`。更深手册可按需 `load_skill`：`style-bible`、`naming-consistency`、`dialogue-subtext`（vendor 许可见 `resources/vendor/README.md`）。
+命名和对话按下文八维模板执行，详细清单的仓内来源为 `resources/skills/book-cold-start/references/style-pack-spec.md`。更深入的风格手册、命名称谓一致性和对话潜台词（`style-bible`、`naming-consistency`、`dialogue-subtext`）见系统提示词《去 AI 味与写作声音》的专项参考要点（vendor 许可见 `resources/vendor/README.md`）。
 
 ## 门禁（首轮强制）
 
@@ -33,7 +33,7 @@
 
 `表现输出/笔风规则/{已有文件名}.md`
 
-**通用规则优先**：候选范围由工作区真实 Markdown 清单决定。逐份阅读小说大类、小说次大类和笔风规则正文，再结合构思比较适配性；不得依据题材关键词、固定映射表、平台名称或文件名猜选。平台/类别约束必须从选中文档正文提取，不得硬编码进 skill。
+**通用规则优先**：候选范围由工作区真实 Markdown 清单决定。逐份阅读小说大类、小说次大类和笔风规则正文，再结合构思比较适配性；不得依据题材关键词、固定映射表、平台名称或文件名猜选。平台/类别约束必须从选中文档正文提取，不得硬编码进本指南。
 
 **预设只读**：不得 `presentationWrites` 改写上述规则文件。用户选定后，门禁会把三条规则路径写入作品风格文档并校验一致；系统同步到写作设置下拉。卷规划阶段结合题材与目标字数，用 `artifact.creationDeskSettings` 建议其余写作参数。
 

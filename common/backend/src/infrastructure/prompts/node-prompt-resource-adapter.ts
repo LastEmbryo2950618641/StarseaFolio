@@ -8,29 +8,26 @@ import {
   BASE_RULES_RESOURCE,
   CONTENT_HANDLING_RESOURCE,
   DISCUSS_CREATION_DESK_WORKFLOW_RESOURCE,
-  OUTLINE_TO_DRAFT_GUIDE_RESOURCE,
   PLOT_SYNOPSIS_GUIDE_RESOURCE,
   PROMPT_CONTRACT_VERSION,
   SETTINGS_QUERY_GUIDE_RESOURCE,
   SETTINGS_REVISION_GUIDE_RESOURCE,
-  SYNOPSIS_TO_OUTLINE_GUIDE_RESOURCE,
-  USER_TO_SYNOPSIS_GUIDE_RESOURCE,
   WEBNOVEL_PROSE_LOGIC_RESOURCE,
   WORLD_RULES_OVERVIEW_RESOURCE,
   PLATFORM_BASE_RULE_RESOURCES,
   SYNOPSIS_DISCUSS_BASE_RULE_RESOURCES,
-  defaultSkillIdsForPhase,
+  defaultPromptIdsForPhase,
   tryExtractPromptDocSection,
   sharedStageMarkdown,
   STAGE_PROMPT_DOCS,
+  formatPromptEvidenceHeader,
   formatSkillEvidenceHeader,
   listPlatformSkills,
+  resolvePassivePromptDefinition,
   resolvePromptDefinition,
   resolveSkillDefinition,
   stagePromptDocForPhase,
-  stagePromptDocForSkill,
-  STAGE_SKILL_DOCS,
-  SYNOPSIS_SKILLS_PROTOCOL,
+  SYNOPSIS_PROMPTS_PROTOCOL,
 } from "@starseafolio/prompt-contracts"
 
 import type {
@@ -71,15 +68,15 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
   }
 
   public async loadUserToSynopsisGuide(): Promise<PromptResource> {
-    return this.loadStageGuide("user-to-synopsis", USER_TO_SYNOPSIS_GUIDE_RESOURCE)
+    return this.loadPrompt("user-to-synopsis")
   }
 
   public async loadSynopsisToOutlineGuide(): Promise<PromptResource> {
-    return this.loadStageGuide("synopsis-to-outline", SYNOPSIS_TO_OUTLINE_GUIDE_RESOURCE)
+    return this.loadPrompt("synopsis-to-outline")
   }
 
   public async loadOutlineToDraftGuide(): Promise<PromptResource> {
-    return this.loadStageGuide("outline-to-draft", OUTLINE_TO_DRAFT_GUIDE_RESOURCE)
+    return this.loadPrompt("outline-to-draft")
   }
 
   public async loadSettingsQueryGuide(): Promise<PromptResource> {
@@ -117,16 +114,29 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
     id: string
     name: string
     summary: string
-    injectPolicy: string
-    defaultPhases: readonly string[]
   }>[]> {
-    return listPlatformSkills().map((skill) => ({
-      id: skill.id,
-      name: skill.name,
-      summary: skill.summary,
-      injectPolicy: skill.injectPolicy,
-      defaultPhases: [...skill.defaultPhases],
-    }))
+    return listPlatformSkills().map(({ id, name, summary }) => ({ id, name, summary }))
+  }
+
+  public async loadPrompt(promptId: string): Promise<PromptResource> {
+    const prompt = resolvePassivePromptDefinition(promptId)
+    if (prompt === undefined) throw new Error(`Unknown passive prompt: ${promptId}`)
+    const section = prompt.stageMarker === undefined || prompt.stageDocument === undefined
+      ? undefined
+      : tryExtractPromptDocSection(
+          await this.readBundledOrOverride(
+            STAGE_PROMPT_DOCS.find((doc) => doc.id === prompt.stageDocument)?.resourcePath ?? prompt.resourcePath,
+          ),
+          prompt.stageMarker,
+        )
+    const body = section ?? await this.readBundledOrOverride(prompt.resourcePath)
+    const text = composePromptTexts([formatPromptEvidenceHeader(prompt.id), body])
+    return {
+      ref: `${PROMPT_CONTRACT_VERSION}:prompt:${prompt.id}`,
+      version: PROMPT_CONTRACT_VERSION,
+      digest: digest(text),
+      text,
+    }
   }
 
   public async loadSkill(
@@ -138,30 +148,14 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
       throw new Error(`Unknown skill: ${skillId}`)
     }
     const includeReferences = options?.includeReferences === true
-    const stageSkill = STAGE_SKILL_DOCS[skillId]
-    if (stageSkill !== undefined) {
-      const stageDoc = stagePromptDocForSkill(skillId)
-      if (stageDoc === undefined) throw new Error(`Missing stage document for skill: ${skillId}`)
-      const markdown = await this.readBundledOrOverride(stageDoc.resourcePath)
-      const text = composePromptTexts([
-        formatSkillEvidenceHeader(skill.id, includeReferences),
-        tryExtractPromptDocSection(markdown, stageSkill.marker) ?? (await this.load(skill.primaryResource)).text,
-      ])
-      return {
-        skillId: skill.id,
-        includeReferences,
-        ref: `${PROMPT_CONTRACT_VERSION}:skill:${skill.id}`,
-        version: PROMPT_CONTRACT_VERSION,
-        digest: digest(text),
-        text,
-      }
-    }
     const paths = includeReferences
       ? [skill.primaryResource, ...skill.referenceResources]
       : [skill.primaryResource]
     const parts = await Promise.all(paths.map((resourcePath) => this.load(resourcePath)))
-    const header = formatSkillEvidenceHeader(skill.id, includeReferences)
-    const text = composePromptTexts([header, ...parts.map((part) => part.text)])
+    const text = composePromptTexts([
+      formatSkillEvidenceHeader(skill.id, includeReferences),
+      ...parts.map((part) => part.text),
+    ])
     return {
       skillId: skill.id,
       includeReferences,
@@ -209,45 +203,35 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
     return { ref: `${PROMPT_CONTRACT_VERSION}:${resourcePath}#${section}`, version: PROMPT_CONTRACT_VERSION, digest: digest(text), text }
   }
 
-  public async loadDefaultSkillPack(phase: AIPhase | "synopsis_discuss"): Promise<PromptResource> {
-    const skillIds = defaultSkillIdsForPhase(phase)
-    if (skillIds.length === 0) {
-      const empty = `${formatSkillEvidenceHeader("none", false)}\n${renderRuntimePrompt("turn-context", "empty-skill-pack", {}, this.promptPackageRoot)}\n`
+  public async loadDefaultPromptPack(phase: AIPhase | "synopsis_discuss"): Promise<PromptResource> {
+    const promptIds = defaultPromptIdsForPhase(phase)
+    if (promptIds.length === 0) {
+      const empty = `${formatPromptEvidenceHeader("none")}\n${renderRuntimePrompt("turn-context", "empty-prompt-pack", {}, this.promptPackageRoot)}\n`
       return {
-        ref: `${PROMPT_CONTRACT_VERSION}:skill-pack:${phase}:empty`,
+        ref: `${PROMPT_CONTRACT_VERSION}:prompt-pack:${phase}:empty`,
         version: PROMPT_CONTRACT_VERSION,
         digest: digest(empty),
         text: empty,
       }
     }
-    const loaded = await Promise.all(skillIds.map((id) => this.loadSkill(id, { includeReferences: false })))
+    const loaded = await Promise.all(promptIds.map((id) => this.loadPrompt(id)))
     const envelope = JSON.stringify({
-      protocol: SYNOPSIS_SKILLS_PROTOCOL,
-      kind: "default_pack",
+      protocol: SYNOPSIS_PROMPTS_PROTOCOL,
+      kind: "default_prompt_pack",
       phase,
-      skillIds,
+      promptIds,
     })
     const text = composePromptTexts([
-      renderRuntimePrompt("turn-context", "phase-skill-pack", { phase }, this.promptPackageRoot),
+      renderRuntimePrompt("turn-context", "phase-prompt-pack", { phase }, this.promptPackageRoot),
       envelope,
       ...loaded.map((part) => part.text),
     ])
     return {
-      ref: `${PROMPT_CONTRACT_VERSION}:skill-pack:${phase}`,
+      ref: `${PROMPT_CONTRACT_VERSION}:prompt-pack:${phase}`,
       version: PROMPT_CONTRACT_VERSION,
       digest: digest(text),
       text,
     }
-  }
-
-  private async loadStageGuide(skillId: string, fallbackResource: string): Promise<PromptResource> {
-    const doc = stagePromptDocForSkill(skillId)
-    const marker = STAGE_SKILL_DOCS[skillId]?.marker
-    if (doc === undefined || marker === undefined) return this.load(fallbackResource)
-    const section = tryExtractPromptDocSection(await this.readBundledOrOverride(doc.resourcePath), marker)
-    if (section === undefined) return this.load(fallbackResource)
-    const text = normalizePrompt(section)
-    return { ref: `${PROMPT_CONTRACT_VERSION}:${doc.resourcePath}#${marker}`, version: PROMPT_CONTRACT_VERSION, digest: digest(text), text }
   }
 
   private async load(resourcePath: string): Promise<PromptResource> {

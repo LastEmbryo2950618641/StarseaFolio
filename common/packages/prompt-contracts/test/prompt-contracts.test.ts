@@ -20,7 +20,7 @@ import {
   PLATFORM_BASE_RULE_RESOURCES,
   SYNOPSIS_DISCUSS_BASE_RULE_RESOURCES,
   PLATFORM_SKILLS,
-  defaultSkillIdsForPhase,
+  defaultPromptIdsForPhase,
   resolveSkillDefinition,
   assertFrontierSettlementCoversReview,
   assertGraphGovernanceReferenceContract,
@@ -98,11 +98,11 @@ describe("prompt contracts", () => {
     for (const vendor of WEBNOVEL_VENDOR_WRITE_RULE_RESOURCES) {
       expect(PLATFORM_BASE_RULE_RESOURCES).not.toContain(vendor)
     }
-    expect(defaultSkillIdsForPhase("draft")).toEqual(["outline-to-draft"])
+    expect(defaultPromptIdsForPhase("draft")).toEqual(["outline-to-draft"])
     // settings_extraction 需要《设定集修订规则》正式子集；settings-revision 随之由 onDemand 升为阶段默认。
-    expect(defaultSkillIdsForPhase("settings_extraction")).toContain("settings-revision")
+    expect(defaultPromptIdsForPhase("settings_extraction")).toContain("settings-revision")
     // discuss 基础包只保留共同指南；阶段 skill 由 service 按本轮动作注入。
-    expect(defaultSkillIdsForPhase("synopsis_discuss")).toEqual([
+    expect(defaultPromptIdsForPhase("synopsis_discuss")).toEqual([
       "starsea-writing",
       "discuss-workflow",
       "plot-synopsis",
@@ -117,10 +117,10 @@ describe("prompt contracts", () => {
       "outline-to-draft",
       "edit-draft",
     ]) {
-      expect(defaultSkillIdsForPhase("synopsis_discuss")).not.toContain(stageSkillId)
+      expect(defaultPromptIdsForPhase("synopsis_discuss")).not.toContain(stageSkillId)
     }
     expect(resolveSkillDefinition("edit-draft")?.primaryResource).toContain("edit-draft-guide.md")
-    expect(PLATFORM_SKILLS.length).toBeGreaterThanOrEqual(7)
+    expect(PLATFORM_SKILLS.map(({ id }) => id)).toEqual(["edit-draft", "draft-style-review"])
   })
 
   it("uses shared Markdown rules for cold-start category and prose recommendations", () => {
@@ -259,29 +259,23 @@ describe("prompt contracts", () => {
     expect(coldStart).toContain("表现输出/笔风规则/")
     expect(coldStart).toContain("时代科技生活")
     expect(coldStart).toContain("不调用 `todo_write`")
-    expect(defaultSkillIdsForPhase("synopsis_discuss")).toContain("discuss-workflow")
-    expect(defaultSkillIdsForPhase("synopsis_discuss")).toContain("plot-synopsis")
-    expect(defaultSkillIdsForPhase("synopsis_discuss")).not.toContain("book-cold-start")
-    const stageOnlySkills = ["book-cold-start", "user-to-synopsis", "synopsis-to-outline", "edit-draft"]
-    for (const skillId of stageOnlySkills) {
-      expect(PLATFORM_SKILLS.find((skill) => skill.id === skillId)?.injectPolicy).toBe("onDemand")
+    expect(defaultPromptIdsForPhase("synopsis_discuss")).toContain("discuss-workflow")
+    expect(defaultPromptIdsForPhase("synopsis_discuss")).toContain("plot-synopsis")
+    expect(defaultPromptIdsForPhase("synopsis_discuss")).not.toContain("book-cold-start")
+    for (const id of ["book-cold-start", "user-to-synopsis", "synopsis-to-outline", "settings-revision"]) {
+      expect(resolveSkillDefinition(id)).toBeUndefined()
     }
     expect(readResource(EDIT_DRAFT_GUIDE_RESOURCE)).toContain("去 AI 味提醒")
     expect(readResource(EDIT_DRAFT_GUIDE_RESOURCE)).toContain("自检")
-    // settings-revision 已升为 settings_extraction 的阶段默认包，讨论侧仍是按需加载。
-    expect(PLATFORM_SKILLS.find((skill) => skill.id === "settings-revision")).toMatchObject({
-      injectPolicy: "default",
-      defaultPhases: ["settings_extraction"],
-    })
-    expect(defaultSkillIdsForPhase("settings_extraction")).toEqual(["settings-revision"])
-    expect(defaultSkillIdsForPhase("synopsis_discuss")).not.toContain("settings-revision")
+    expect(defaultPromptIdsForPhase("settings_extraction")).toEqual(["settings-revision"])
+    expect(defaultPromptIdsForPhase("synopsis_discuss")).not.toContain("settings-revision")
     // 阶段提示保留《设定集修订规则》引用，并说明本阶段已默认挂载 settings-revision。
     const settingsExtractionPrompt = readResource(promptDefinitions.settings_extraction.resourcePath)
     expect(settingsExtractionPrompt).toContain("《设定集修订规则》")
     expect(settingsExtractionPrompt).toContain("本阶段默认已挂载 `settings-revision`")
     expect(readResource(SETTINGS_REVISION_GUIDE_RESOURCE)).toContain("# 设定集修订规则")
     for (const skillId of ["webnovel-deslop", "webnovel-dialogue"]) {
-      expect(PLATFORM_SKILLS.find((skill) => skill.id === skillId)?.defaultPhases).toEqual([])
+      expect(resolveSkillDefinition(skillId)).toBeUndefined()
     }
     expect(readResource(promptDefinitions.synopsis_discuss.resourcePath)).not.toContain("presentationWrites 给出完整 Markdown、`relativePath`（仅 `表现输出/描写规则/*.md`")
     expect(readResource(PLOT_SYNOPSIS_GUIDE_RESOURCE)).toContain("表现输出/本作品描写/")
@@ -427,7 +421,7 @@ describe("prompt contracts", () => {
     expect(synopsisDiscuss).not.toContain("未确认禁 `outlineBody`/`bodyEdits`")
     expect(synopsisDiscuss).not.toContain("若你准备改写法或拆章，须")
     expect(synopsisDiscuss).toContain("只有拟议方案会改变用户明确合同中的必达项、范围或本轮交付内容时，才须明示差异并征询")
-    expect(synopsisDiscuss).toContain("宿主若发现草稿提案已返回但指南仍未加载，会先注入指南并要求本轮重新生成")
+    expect(synopsisDiscuss).toContain("直接遵循宿主提供的 `# 用户要求 + 梗概 + 细纲 → 正文草稿`（`outline-to-draft`）")
     expect(synopsisDiscuss).toContain("有任何梗概、细纲、草稿或整卷规划结构化写入时，`planningWriteIntent` 必须存在且逐项匹配写入产物")
     expect(synopsisDiscuss).toContain("planningWriteIntent`（按完整语义标记梗概 `create`|`rewrite`、细纲 `create`|`rewrite`|`patch`、草稿 `write`、整卷规划 `whole_volume`")
     expect(prose).toContain("蒙太奇保结果")

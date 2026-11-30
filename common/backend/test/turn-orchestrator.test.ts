@@ -4440,13 +4440,11 @@ describe("TurnOrchestrator", () => {
       allowWorkspaceChapterReads: false,
     })
     if (first.kind !== "turn") throw new Error("Expected a committed turn")
-    // draft 行为不变：仍只挂自己的三个默认 skill。
+    // 草稿阶段只加载自己的默认提示。
     const draftPrompt = promptsByPhase.get("draft")?.[0] ?? ""
-    expect(draftPrompt).toContain("【skill-pack:draft】")
-    for (const skillId of ["outline-to-draft"]) {
-      expect(draftPrompt.match(new RegExp(`【skill:${skillId}】`, "gu"))).toHaveLength(1)
-    }
-    expect(draftPrompt).not.toContain("【skill:settings-revision】")
+    expect(draftPrompt).toContain("【prompt-pack:draft】")
+    expect(draftPrompt.match(/【prompt:[a-z0-9-]+】/gu)).toEqual(["【prompt:outline-to-draft】"])
+    expect(draftPrompt).not.toMatch(/【skill(?:-pack)?:/u)
 
     const chapter = (await fixture.documentRepository.listCommittedChapters(fixture.projectId))[0]
     if (chapter === undefined) throw new Error("Expected a committed chapter")
@@ -4468,16 +4466,16 @@ describe("TurnOrchestrator", () => {
     expect(extractionPrompts).toHaveLength(1)
     const extractionPrompt = extractionPrompts[0]
     if (extractionPrompt === undefined) throw new Error("Expected a settings_extraction phase prompt")
-    // 阶段提示本身在最前，skill 包追加在同一次请求末尾。
+    // 阶段提示本身在最前，passive prompt 包追加在同一次请求末尾。
     expect(extractionPrompt.startsWith("# settings_extraction")).toBe(true)
-    expect(extractionPrompt).toContain("【skill-pack:settings_extraction】")
-    expect(extractionPrompt.match(/【skill:settings-revision】/gu)).toHaveLength(1)
+    expect(extractionPrompt).toContain("【prompt-pack:settings_extraction】")
+    expect(extractionPrompt.match(/【prompt:settings-revision】/gu)).toHaveLength(1)
     expect(extractionPrompt.match(/^# 设定集修订规则$/gmu)).toHaveLength(1)
     expect(extractionPrompt).toContain("一主题一文件优先")
     for (const [phase, capturedPrompts] of promptsByPhase) {
       if (phase === "settings_extraction") continue
       for (const promptText of capturedPrompts) {
-        expect(promptText, phase).not.toContain("【skill:settings-revision】")
+        expect(promptText, phase).not.toContain("【prompt:settings-revision】")
       }
     }
   })

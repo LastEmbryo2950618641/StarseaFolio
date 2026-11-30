@@ -51,10 +51,7 @@ export const PLATFORM_BASE_RULE_RESOURCES = Object.freeze([
   ...SYSTEM_PROMPT_DOCS,
 ] as const)
 
-/**
- * Discuss sticky prefix. The standalone skill index was removed: writing skills are
- * merged into the voice system prompt, and阶段 skill 由默认技能包按阶段注入。
- */
+/** Discuss uses the shared fixed system prompts. Stage prompts and explicit skills are loaded separately. */
 export const SYNOPSIS_DISCUSS_BASE_RULE_RESOURCES = Object.freeze([
   ...PLATFORM_BASE_RULE_RESOURCES,
 ] as const)

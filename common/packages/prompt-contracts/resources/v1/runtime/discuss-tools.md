@@ -30,7 +30,7 @@
 
 ## write-draft-guide
 
-【write_draft】追加**当前焦点章**完整草稿版本。body 为小说正文；可选 heading（不含「第N章」前缀）。完整构思时须在 write_synopsis → write_outline 之后调用。宿主会追加草稿版本，不覆盖历史。整章新写／重写走本工具或 chapter_workflow；已有草稿的局部改用 edit_draft。正文过长（约超过 1200 字）或曾因工具 JSON 截断失败时：用 `mode=chunk`，`chunkIndex` 从 0 递增，每块较短正文，最后一块 `done=true`；heading 仅 chunkIndex=0 可带；宿主拼接后只追加一个版本。原生调用时把 `action`/`body`/`mode`/`chunkIndex`/`done` 放在顶层字段，不要再套一层 `arguments` JSON 字符串。上下文已有 outline-to-draft 指南或「宿主已注入」时勿再 load；缺失时先 load_skill(outline-to-draft)。不要再用 `<compose-draft>` 标签交付。
+【write_draft】追加**当前焦点章**完整草稿版本。body 为小说正文；可选 heading（不含「第N章」前缀）。完整构思时须在 write_synopsis → write_outline 之后调用。宿主会追加草稿版本，不覆盖历史。整章新写／重写走本工具或 chapter_workflow；已有草稿的局部改用 edit_draft。正文过长（约超过 1200 字）或曾因工具 JSON 截断失败时：用 `mode=chunk`，`chunkIndex` 从 0 递增，每块较短正文，最后一块 `done=true`；heading 仅 chunkIndex=0 可带；宿主拼接后只追加一个版本。原生调用时把 `action`/`body`/`mode`/`chunkIndex`/`done` 放在顶层字段，不要再套一层 `arguments` JSON 字符串。直接遵循宿主提供的 `outline-to-draft` 正文草稿指南，不用 `load_skill` 请求该指南。不要再用 `<compose-draft>` 标签交付。
 
 ## edit-draft-guide
 
@@ -50,7 +50,7 @@
 
 ## bash-guide
 
-【bash】在项目**工作区**内执行 shell（Windows 为 cmd；默认 cwd=工作区根）。硬约束：cwd 必须在工作区内；创建/修改/删除/重定向等变更只能落在工作区内。允许：从工作区外 copy/cp/robocopy 等**拷入**工作区后再改；只读列举/查看外部路径可以。读本机目录/正文：优先 request_read 绝对路径，不要先用 bash 硬闯含中文/全角标点/感叹号的路径。禁止：在工作区外落地修改；把正式正文发布、图治理、梗概确认等权威流程用 bash 冒充。失败时：把 exitCode/stderr 直接告诉用户，禁止默默改用工作区材料顶替本机路径内容。区分：工作区=整部项目根（含设定集/章节正文/大纲/暂存区等）；暂存区=工作区内的 `暂存区/` 中间态，不是设定集权威。command 为一条非交互命令；超长输出会被截断。详规见《创作台讨论工作流》。平台 skill 只读校验（需已知绝对路径）：scan-template-tells.mjs / scan-dialogue-pingpong.mjs（见 skill-script-whitelist）。
+【bash】在项目**工作区**内执行 shell（Windows 为 cmd；默认 cwd=工作区根）。硬约束：cwd 必须在工作区内；创建/修改/删除/重定向等变更只能落在工作区内。允许：从工作区外 copy/cp/robocopy 等**拷入**工作区后再改；只读列举/查看外部路径可以。读本机目录/正文：优先 request_read 绝对路径，不要先用 bash 硬闯含中文/全角标点/感叹号的路径。禁止：在工作区外落地修改；把正式正文发布、图治理、梗概确认等权威流程用 bash 冒充。失败时：把 exitCode/stderr 直接告诉用户，禁止默默改用工作区材料顶替本机路径内容。区分：工作区=整部项目根（含设定集/章节正文/大纲/暂存区等）；暂存区=工作区内的 `暂存区/` 中间态，不是设定集权威。command 为一条非交互命令；超长输出会被截断。详规见《创作台讨论工作流》。仅在宿主明确提供可执行脚本的绝对路径时，才使用只读校验脚本 scan-template-tells.mjs / scan-dialogue-pingpong.mjs。
 
 ## todo-write-guide
 
@@ -62,7 +62,7 @@
 
 ## load-skill-guide
 
-【load_skill】按需加载平台写作/讨论 skill 全文（去味、对话、人味、情绪、工作流、草稿局部修订等）。写正文草稿：若上下文已有「# 用户要求 + 梗概 + 细纲 → 正文草稿」或「宿主已注入 outline-to-draft」，视为已加载，禁止再 load outline-to-draft，也禁止因工具列表无 load_skill 而停顿；仅该标题缺失时才 load。**局部改已有草稿**：调用 `edit_draft` 前须先 load `edit-draft`（已有「# 已有草稿局部修订」或「【skill:edit-draft】」则跳过）。系统规则只含短索引；默认阶段包可能已挂主 skill，仍缺细则时再 load。includeReferences=true 会明显增大上下文，仅在主正文不够用时开启。描写场面卡不在本工具：用 request_read + sourceKinds:["rule"] 读 表现输出/描写规则/。
+【load_skill】仅用于按需加载 `edit-draft` 和 `draft-style-review`。**局部改已有草稿**：调用 `edit_draft` 前须先加载 `edit-draft`（已有「# 已有草稿局部修订」或「【skill:edit-draft】」则跳过）。`draft-style-review` 用于草稿笔风审查。创作工作流、阶段指南与《去 AI 味与写作声音》由宿主提供，直接遵循，不用本工具请求。这两项技能直接提供指南正文，无须开启 `includeReferences`。描写场面卡不在本工具：用 request_read + sourceKinds:["rule"] 读 表现输出/描写规则/。
 
 ## conversation-archive-guide
 
@@ -182,11 +182,11 @@
 
 ## load-skill-definition
 
-按需注入平台 skill 正文（去味/对话/人味/情绪/讨论指南等）。
+按需加载局部草稿修订或草稿笔风审查指南。
 
 ## load-skill-scenario
 
-索引不够、默认包未覆盖、或需要 references 细则时。
+已有草稿需要局部修订，或本轮任务需要审查草稿笔风时。
 
 ## conversation-archive-definition
 
@@ -366,11 +366,11 @@ string (target=topic 时必填；如 preferences.md，落在 世界推演规则/
 
 ## load-skill-parameter-skill-id
 
-string (required；见系统规则中的 Skill 索引)
+string (required；`edit-draft` 或 `draft-style-review`)
 
 ## load-skill-parameter-include-references
 
-boolean (optional；true 时附带 references 长文，默认 false)
+boolean (optional；兼容参数，默认 false，当前指南不含独立 references)
 
 ## conversation-archive-parameter-operation
 

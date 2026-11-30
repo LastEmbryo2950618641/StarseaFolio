@@ -585,10 +585,10 @@ describe("discuss session chain", () => {
           "这一章从雨夜站台开始",
           "把站台雨声再压一点",
         ])
-        // 第一轮注入的技能包与阶段提示仍在链里：只追加，不因下一轮而消失。
-        const firstTurnMessages = stored.filter((message) => message.kind === "phase_instruction"
-          && message.content?.startsWith("【skill-pack:synopsis_discuss】") === true)
-        expect(firstTurnMessages.length).toBeGreaterThanOrEqual(2)
+        // 多轮只持久化一份相同的阶段提示包。
+        const promptPacks = stored.filter((message) => message.kind === "phase_instruction"
+          && message.content?.startsWith("【prompt-pack:synopsis_discuss】") === true)
+        expect(promptPacks).toHaveLength(1)
         expect(stored.filter((message) => message.kind === "author_bracket").length).toBeGreaterThan(0)
       } finally {
         await database.destroy()

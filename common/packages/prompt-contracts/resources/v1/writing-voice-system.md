@@ -9,7 +9,7 @@
 
 供正文草稿、正式推演和修订正文时参考。按作品定位、人物声口和场景取用写法，并核对明确的剧情与设定要求。
 
-> **去 AI 味 / 对话 / 人味 / 情绪演出 / 句式节奏**：以平台 Skill（阶段默认包或 `load_skill`）加载的 vendor 原文为准（`resources/vendor/chinese-webnovel-skills/`，[tance-mang/chinese-webnovel-skills](https://github.com/tance-mang/chinese-webnovel-skills) MIT）。系统规则只常驻短索引，不塞全文。本文件**不替代**那些 skill。  
+> **去 AI 味 / 对话 / 人味 / 情绪演出 / 句式节奏**：写稿与改稿时直接遵循系统提示词《去 AI 味与写作声音》中的对应材料；这些材料保留了 vendor 来源（`resources/vendor/chinese-webnovel-skills/`，[tance-mang/chinese-webnovel-skills](https://github.com/tance-mang/chinese-webnovel-skills) MIT）。
 > **本文件专责**：StarseaFolio 交付约束、场景功能与读者体验、叙事连续性，以及平台特有规则（共体、标签、计数等）。
 > 另参考（未全文 vendor）：[zenstory-ai/oh-story-claudecode](https://github.com/zenstory-ai/oh-story-claudecode)、[op7418/Humanizer-zh](https://github.com/op7418/Humanizer-zh)、[LifelongLazyLearner/qu-ai-wei](https://github.com/LifelongLazyLearner/qu-ai-wei)、[LAY-lgtm/novel-writing-framework](https://github.com/LAY-lgtm/novel-writing-framework)。无许可证仓库不纳入。
 

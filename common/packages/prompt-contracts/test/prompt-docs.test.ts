@@ -6,7 +6,7 @@ import {
   extractPromptDocSection,
   STAGE_PROMPT_DOCS,
   stagePromptDocForPhase,
-  stagePromptDocForSkill,
+  stagePromptDocForPrompt,
   sharedStageMarkdown,
   BEFORE_USER_MESSAGE_PROMPT_DOC,
   AFTER_USER_MESSAGE_PROMPT_DOC,
@@ -63,7 +63,7 @@ describe("canonical compose stage", () => {
     for (const [filename, skills] of Object.entries(legacySkills)) {
       const legacy = readResource(`resources/v1/prompt-docs/stages/${filename}`)
       for (const id of skills) {
-        expect(stagePromptDocForSkill(id)?.resourcePath).toBe(composePath)
+        expect(stagePromptDocForPrompt(id)?.resourcePath).toBe(composePath)
         const section = extractPromptDocSection(document, `skill:${id}`)
         if (["plot-synopsis", "user-to-synopsis", "synopsis-to-outline"].includes(id)) {
           expect(section).toMatch(/完整构思[^\n]*同一讨论循环/u)

@@ -3054,14 +3054,14 @@ export class TurnOrchestrator {
     const basePrompt = await this.dependencies.prompts.loadPhase(input.phase)
     // 只有带默认 skill 包的阶段才加载，避免给其余阶段追加空包噪声。
     // query draft 只回答事实，不加载 outline-to-draft/deslop/dialogue 写作包。
-    const defaultSkillPackPhase = input.phase === "settings_extraction"
+    const defaultPromptPackPhase = input.phase === "settings_extraction"
       ? "settings_extraction"
       : input.phase === "draft" && input.input.workflow !== "query"
         ? "draft"
         : undefined
-    const skillPack = defaultSkillPackPhase === undefined
+    const promptPack = defaultPromptPackPhase === undefined
       ? undefined
-      : await this.dependencies.prompts.loadDefaultSkillPack(defaultSkillPackPhase)
+      : await this.dependencies.prompts.loadDefaultPromptPack(defaultPromptPackPhase)
     const workflowSection = workflowAppendixSection(input.phase, input.input.workflow)
     // 只读查询分节已归到 turn-context；作者消息前后两份文档只保留消息夹注。
     const workflowAppendix = workflowSection === undefined
@@ -3078,7 +3078,7 @@ export class TurnOrchestrator {
       chapterNarrativeIntentPhaseAppendix(input.input.chapterIntent, input.phase),
       chapterPresentationPhaseAppendix(input.input.presentation, input.phase),
       workflowAppendix,
-      skillPack?.text,
+      promptPack?.text,
       canReadArchive ? renderRuntimePrompt("turn-context", "archive") : undefined,
     ].filter((text): text is string => text !== undefined && text.trim().length > 0)
     // 章节入库提示不进可折叠历史：发布流水线的每一次模型调用都重新装上。

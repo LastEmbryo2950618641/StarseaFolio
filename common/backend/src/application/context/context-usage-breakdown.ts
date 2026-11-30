@@ -35,7 +35,7 @@ export type ContextUsageBreakdown = Readonly<{
 }>
 
 const CATEGORY_LABELS: Readonly<Record<ContextUsageCategoryId, string>> = {
-  system_rules: "系统规则(索引)",
+  system_rules: "系统规则",
   skills: "已加载 Skills",
   phase_prompt: "阶段指令/协议",
   tools: "工具目录",
@@ -211,16 +211,17 @@ function estimateFromContent(content: string | undefined): number {
 
 function classifyPhaseInstruction(content: string | undefined): ContextUsageCategoryId {
   if (content === undefined || content.length === 0) return "phase_prompt"
-  if (content.includes("【skill:") || content.includes("【skill-pack:") || content.includes("synopsis-skills-v1")) {
-    return "skills"
-  }
+  const text = content.trimStart()
+  // Both pack formats were assembled by the host, including those with the old skill-pack name.
+  if (/^【(?:prompt-pack|skill-pack|prompt):/u.test(text)) return "phase_prompt"
+  if (text.startsWith("【skill:")) return "skills"
   try {
     const parsed: unknown = JSON.parse(content)
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return "phase_prompt"
     const record = parsed as Record<string, unknown>
     // Ephemeral tool catalog injected for the wire call (rarely persisted).
     if (record.protocol === "synopsis-tools-v1" && Array.isArray(record.tools)) return "tools"
-    if (record.protocol === "synopsis-skills-v1") return "skills"
+    if (record.protocol === "synopsis-skills-v1" && record.status === "skill_loaded") return "skills"
     // Tool results, discussion gates, and archive notices are conversation state.
     if (record.protocol === "synopsis-tools-v1"
       || record.protocol === "discuss-gate-v1"

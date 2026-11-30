@@ -10,17 +10,18 @@ import { synopsisConversationStreamHub } from "../src/application/chapters/synop
 import { digest, siblingPlanningMarkdownPath } from "../src/core/index.js"
 import { FakeAiModelAdapter } from "../src/infrastructure/models/fake-ai-model-adapter.js"
 import { openChapterHarness, prepareChapterPlanning, prepareVolumePlanning, seedCommittedChapter, type ChapterHarness } from "./helpers/chapter-coordination-harness.js"
+import { textFixtureModel } from "./helpers/discuss-fixture-text.js"
 
-/** discuss 基础包 = 三个阶段共用的指南；其余 skill 由 service 按本轮动作注入 phasePrompt。 */
-const BASE_DISCUSS_SKILL_IDS = ["starsea-writing", "discuss-workflow", "plot-synopsis"] as const
-const STAGE_ONLY_SKILL_IDS = [
+/** discuss 基础包 = 三个阶段共用的指南；其余 prompt 由 service 按本轮动作注入 phasePrompt。 */
+const BASE_DISCUSS_PROMPT_IDS = ["starsea-writing", "discuss-workflow", "plot-synopsis"] as const
+const STAGE_ONLY_PROMPT_IDS = [
   "user-to-synopsis",
   "synopsis-to-outline",
   "book-cold-start",
   "settings-revision",
   "outline-to-draft",
 ] as const
-const DRAFT_GUIDE_HEADER = "# 用户要求 + 梗概 + 细纲 → 正文草稿"
+const DRAFT_GUIDE_HEADER = "【prompt:outline-to-draft】"
 
 const synopsis = "# 第一章 雨夜旧站台 剧情梗概\n\n林烬在末班车广播响起前，必须决定是否追查失踪者的线索。"
 const outline = "# 第一章 雨夜旧站台 剧情细纲\n\n- 章定位：雨夜站台的选择。\n- 分场：广播响起、车票、回头。\n"
@@ -105,39 +106,41 @@ async function send(harness: ChapterHarness, message: string): Promise<SynopsisC
   return result.data as SynopsisConversationSendResult
 }
 
-function skillPackMessages(capture: DiscussCapture): readonly string[] {
+function promptPackMessages(capture: DiscussCapture): readonly string[] {
   return capture.contextMessages
-    .filter((message) => message.content.startsWith("【skill-pack:synopsis_discuss】"))
+    .filter((message) => message.content.startsWith("【prompt-pack:synopsis_discuss】"))
     .map((message) => message.content)
 }
 
-function expectBaseSkillPack(capture: DiscussCapture): void {
-  const packs = skillPackMessages(capture)
-  // 讨论链只追加：多轮会累积多份技能包，这里校验本轮最后追加的那一份。
-  expect(packs.length).toBeGreaterThanOrEqual(1)
-  const pack = packs.at(-1)!
-  for (const skillId of BASE_DISCUSS_SKILL_IDS) {
-    expect(pack).toContain(`【skill:${skillId}】`)
+function expectBasePromptPack(capture: DiscussCapture): void {
+  const packs = promptPackMessages(capture)
+  expect(packs).toHaveLength(1)
+  const pack = packs[0]!
+  expect(pack).not.toMatch(/【skill(?:-pack)?:/u)
+  expect(capture.phasePromptText).not.toMatch(/【skill(?:-pack)?:/u)
+  for (const promptId of BASE_DISCUSS_PROMPT_IDS) {
+    expect(pack).toContain(`【prompt:${promptId}】`)
   }
-  expect(pack.match(/【skill:[a-z0-9-]+】/gu)).toHaveLength(BASE_DISCUSS_SKILL_IDS.length)
-  for (const skillId of STAGE_ONLY_SKILL_IDS) {
-    expect(pack).not.toContain(`【skill:${skillId}】`)
+  expect(pack.match(/【prompt:[a-z0-9-]+】/gu)).toHaveLength(BASE_DISCUSS_PROMPT_IDS.length)
+  for (const promptId of STAGE_ONLY_PROMPT_IDS) {
+    expect(pack).not.toContain(`【prompt:${promptId}】`)
   }
 }
 
-function expectPhaseSkillIds(harness: ChapterHarness, capture: DiscussCapture, expected: readonly string[]): void {
-  for (const skillId of expected) {
-    expect(capture.phasePromptText).toContain(`【skill:${skillId}】`)
-    expect(capture.phasePromptText.match(new RegExp(`【skill:${skillId}】`, "gu"))).toHaveLength(1)
+function expectPhasePromptIds(harness: ChapterHarness, capture: DiscussCapture, expected: readonly string[]): void {
+  for (const promptId of expected) {
+    expect(capture.phasePromptText).toContain(`【prompt:${promptId}】`)
+    expect(capture.phasePromptText.match(new RegExp(`【prompt:${promptId}】`, "gu"))).toHaveLength(1)
   }
-  for (const skillId of STAGE_ONLY_SKILL_IDS) {
-    if (expected.includes(skillId)) continue
-    expect(capture.phasePromptText).not.toContain(`【skill:${skillId}】`)
+  for (const promptId of STAGE_ONLY_PROMPT_IDS) {
+    if (expected.includes(promptId)) continue
+    expect(capture.phasePromptText).not.toContain(`【prompt:${promptId}】`)
   }
   expect(capture.phasePromptDigest).toBe(digest(capture.phasePromptText))
-  // 阶段 skill 只活在本轮 phasePrompt，不写进持久 discuss context。
-  for (const skillId of STAGE_ONLY_SKILL_IDS) {
-    expect(countPersistedContextMatches(harness, `【skill:${skillId}】`), skillId).toBe(0)
+  // 草稿指南单独附加；其余条件提示只活在本轮 phasePrompt。
+  for (const promptId of STAGE_ONLY_PROMPT_IDS) {
+    if (promptId === "outline-to-draft") continue
+    expect(countPersistedContextMatches(harness, `【prompt:${promptId}】`), promptId).toBe(0)
   }
 }
 
@@ -153,7 +156,7 @@ function countPersistedContextMatches(harness: ChapterHarness, needle: string): 
   }
 }
 
-describe("discuss stage skill injection", () => {
+describe("discuss stage prompt injection", () => {
   it("uses plain text without a schema repair for explicitly read-only discussion", async () => {
     const model = createDiscussModel({ captures: [], classifyScope: () => ({}), artifact: () => ({
       assistantMessage: "已处理本章请求。\n<creative-choices>\n- 缩短开场铺垫\n- 保留铺垫，提前揭示线索\n</creative-choices>",
@@ -199,18 +202,18 @@ describe("discuss stage skill injection", () => {
     }
   })
 
-  it("keeps the default pack at the three shared skills and only adds stage skills to the turn prompt", async () => {
+  it("keeps the default pack at the three shared prompts and only adds stage prompts to the turn prompt", async () => {
     const captures: DiscussCapture[] = []
     const model = createDiscussModel({ captures })
-    const harness = await openChapterHarness("Discuss base skill pack", { model })
+    const harness = await openChapterHarness("Discuss base prompt pack", { model })
     try {
       await prepareChapterPlanning(harness)
       await send(harness, "我们聊聊这一章怎么写。")
       const capture = captures[0]
       expect(capture).toBeDefined()
-      expectBaseSkillPack(capture!)
+      expectBasePromptPack(capture!)
       // 已有细纲时注入写草稿指南；讨论链只追加，指南会留在历史里供后续轮次继续可见。
-      expectPhaseSkillIds(harness, capture!, [])
+      expectPhasePromptIds(harness, capture!, [])
       expect(capture!.contextMessages.filter((message) => message.content.startsWith(DRAFT_GUIDE_HEADER)))
         .toHaveLength(1)
     } finally {
@@ -222,14 +225,14 @@ describe("discuss stage skill injection", () => {
   it("injects user-to-synopsis when the synopsis is missing", async () => {
     const captures: DiscussCapture[] = []
     const model = createDiscussModel({ captures })
-    const harness = await openChapterHarness("Discuss missing synopsis skill", { model })
+    const harness = await openChapterHarness("Discuss missing synopsis prompt", { model })
     try {
       await prepareVolumePlanning(harness)
       await send(harness, "先把第一章梗概聊出来。")
       const capture = captures[0]
       expect(capture).toBeDefined()
-      expectBaseSkillPack(capture!)
-      expectPhaseSkillIds(harness, capture!, ["user-to-synopsis"])
+      expectBasePromptPack(capture!)
+      expectPhasePromptIds(harness, capture!, ["user-to-synopsis"])
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })
@@ -249,14 +252,14 @@ describe("discuss stage skill injection", () => {
         ].join("\n"),
       }),
     })
-    const harness = await openChapterHarness("Discuss synopsis write skill", { model })
+    const harness = await openChapterHarness("Discuss synopsis write prompt", { model: textFixtureModel(model) })
     try {
       await prepareChapterPlanning(harness)
       const result = await send(harness, "把梗概改成他赶上末班车。")
       const capture = captures[0]
       expect(capture).toBeDefined()
-      expectBaseSkillPack(capture!)
-      expectPhaseSkillIds(harness, capture!, ["user-to-synopsis", "synopsis-to-outline"])
+      expectBasePromptPack(capture!)
+      expectPhasePromptIds(harness, capture!, ["user-to-synopsis", "synopsis-to-outline"])
       expect(result.appendedDraft).toBeDefined()
     } finally {
       await harness.container.close()
@@ -267,7 +270,7 @@ describe("discuss stage skill injection", () => {
   it("injects synopsis-to-outline when the outline is missing but the synopsis is valid", async () => {
     const captures: DiscussCapture[] = []
     const model = createDiscussModel({ captures })
-    const harness = await openChapterHarness("Discuss missing outline skill", { model })
+    const harness = await openChapterHarness("Discuss missing outline prompt", { model })
     try {
       await prepareChapterPlanning(harness)
       const listed = await harness.facade.handle({
@@ -283,8 +286,8 @@ describe("discuss stage skill injection", () => {
       await send(harness, "接着把细纲补出来。")
       const capture = captures[0]
       expect(capture).toBeDefined()
-      expectBaseSkillPack(capture!)
-      expectPhaseSkillIds(harness, capture!, ["synopsis-to-outline"])
+      expectBasePromptPack(capture!)
+      expectPhasePromptIds(harness, capture!, ["synopsis-to-outline"])
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })
@@ -300,14 +303,14 @@ describe("discuss stage skill injection", () => {
         assistantMessage: `${COMPOSE_TAGS.outlineStart}\n${outline}\n${COMPOSE_TAGS.outlineEnd}`,
       }),
     })
-    const harness = await openChapterHarness("Discuss outline write skill", { model })
+    const harness = await openChapterHarness("Discuss outline write prompt", { model })
     try {
       await prepareChapterPlanning(harness)
       await send(harness, "细纲再细一点。")
       const capture = captures[0]
       expect(capture).toBeDefined()
-      expectBaseSkillPack(capture!)
-      expectPhaseSkillIds(harness, capture!, ["synopsis-to-outline"])
+      expectBasePromptPack(capture!)
+      expectPhasePromptIds(harness, capture!, ["synopsis-to-outline"])
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })
@@ -323,16 +326,16 @@ describe("discuss stage skill injection", () => {
         assistantMessage: `${COMPOSE_TAGS.draftStart}\n# 第一章 雨夜旧站台\n\n广播响了三遍。林烬把车票按在掌心里，最后没有回头。\n${COMPOSE_TAGS.draftEnd}`,
       }),
     })
-    const harness = await openChapterHarness("Discuss draft write skills", { model })
+    const harness = await openChapterHarness("Discuss draft write prompts", { model })
     try {
       await prepareChapterPlanning(harness)
       await send(harness, "按细纲写一版正文。")
       const capture = captures[0]
       expect(capture).toBeDefined()
-      expectBaseSkillPack(capture!)
-      expectPhaseSkillIds(harness, capture!, [])
-      // outline-to-draft 仍只走既有 discussionDraftGuide，不在阶段 skill 里重复。
-      expect(capture!.phasePromptText).not.toContain("【skill:outline-to-draft】")
+      expectBasePromptPack(capture!)
+      expectPhasePromptIds(harness, capture!, [])
+      // outline-to-draft 仍只走既有 discussionDraftGuide，不在阶段 prompt 里重复。
+      expect(capture!.phasePromptText).not.toContain("【prompt:outline-to-draft】")
       expect(capture!.contextMessages.filter((message) => message.content.startsWith(DRAFT_GUIDE_HEADER)))
         .toHaveLength(1)
     } finally {
@@ -359,26 +362,26 @@ describe("discuss stage skill injection", () => {
         return delegate.execute(request, options)
       },
     }
-    const harness = await openChapterHarness("Discuss cold start skill", { model, workStyleGateReady: false })
+    const harness = await openChapterHarness("Discuss cold start prompt", { model, workStyleGateReady: false })
     try {
       const idea = "灾变来临前，主角发现自己能预知危险。"
       const started = await send(harness, idea)
       expect(started.autoContinue?.message).toBe(idea)
       await send(harness, idea)
-      const capture = captures.find((item) => item.phasePromptText.includes("【skill:book-cold-start】"))
+      const capture = captures.find((item) => item.phasePromptText.includes("【prompt:book-cold-start】"))
       expect(capture).toBeDefined()
-      expectBaseSkillPack(capture!)
-      expectPhaseSkillIds(harness, capture!, ["book-cold-start"])
+      expectBasePromptPack(capture!)
+      expectPhasePromptIds(harness, capture!, ["book-cold-start"])
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })
     }
   })
-  it.each([false, true])("validates an authorized compose response before writing (truncated=%s)", async (truncated) => {
+  it.each([false, true])("requires writing tools for an authorized composition (legacy tags=%s)", async (legacyTags) => {
     const full = [
       COMPOSE_TAGS.synopsisStart, "林烬在末班车前追上线索。", COMPOSE_TAGS.synopsisEnd,
       COMPOSE_TAGS.outlineStart, "- 章定位：追查。", COMPOSE_TAGS.outlineEnd,
-      ...(truncated ? [] : [COMPOSE_TAGS.draftStart, "# 第一章 末班车", "", "林烬跑向站台。", COMPOSE_TAGS.draftEnd]),
+      COMPOSE_TAGS.draftStart, "# 第一章 末班车", "", "林烬跑向站台。", COMPOSE_TAGS.draftEnd,
     ].join("\n")
     const model = createDiscussModel({
       captures: [],
@@ -389,14 +392,14 @@ describe("discuss stage skill injection", () => {
     model.execute = async (request, options) => {
       if (request.phase === "synopsis_discuss") {
         expect(options?.outputMode).toBe("text")
-        expect(options?.phasePrompt?.text).toContain("一次生成并交齐梗概、细纲和草稿")
+        expect(options?.phasePrompt?.text).toContain("本轮执行完整构思：在同一讨论循环内按序各 invoke 一次 write_synopsis → write_outline → write_draft")
         expect(options?.phasePrompt?.text).not.toContain("输出 JSON：顶层含")
         expect(options?.onSchemaRepair).toBeUndefined()
         for (const chunk of [full.slice(0, 20), full.slice(20)]) options?.onPartial?.({ contentDelta: chunk })
       }
       return execute(request, options)
     }
-    const harness = await openChapterHarness("Discuss compose text", { model })
+    const harness = await openChapterHarness("Discuss compose text", { model: legacyTags ? model : textFixtureModel(model) })
     try {
       await prepareChapterPlanning(harness)
       const database = new Database(join(harness.applicationDataRoot, "projects", harness.projectId, "project.sqlite"))
@@ -409,12 +412,13 @@ describe("discuss stage skill injection", () => {
       const readPlanning = (): string[] => currentPaths().map((path) => readFileSync(join(harness.workspaceRootRef, path), "utf8"))
       try {
         const before = readPlanning()
-        const result = send(harness, "重写梗概和细纲，然后接着写草稿。")
-        if (truncated) {
-          await expect(result).rejects.toThrow(/本次响应不会写入/u)
+        const result = await send(harness, "重写梗概和细纲，然后接着写草稿。")
+        if (legacyTags) {
+          expect(result.appendedDraft).toBeUndefined()
+          expect(result.messages.at(-1)?.content).toContain("本轮写入未通过校验，文件未保存")
           expect(readPlanning()).toEqual(before)
         } else {
-          await expect(result).resolves.toMatchObject({ appendedDraft: { draftVersionId: expect.any(String) } })
+          expect(result.appendedDraft).toMatchObject({ draftVersionId: expect.any(String) })
           expect(readPlanning()).toEqual([expect.stringContaining("林烬在末班车前追上线索。"), expect.stringContaining("- 章定位：追查。")])
         }
       } finally {

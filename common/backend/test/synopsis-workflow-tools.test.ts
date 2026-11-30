@@ -300,16 +300,21 @@ describe("synopsis workflow progressive disclosure", () => {
 
   it("describes and invokes load_skill", async () => {
     const { execute, callbacks, describeTool } = setup()
-    await describeTool("load_skill")
+    const description = await describeTool("load_skill")
+    expect(JSON.stringify(description)).toContain("edit-draft")
+    expect(JSON.stringify(description)).toContain("draft-style-review")
+    for (const removed of ["webnovel-deslop", "outline-to-draft", "book-cold-start"]) {
+      expect(JSON.stringify(description)).not.toContain(removed)
+    }
     expect(await execute({
       name: "load_skill",
       action: "invoke",
-      arguments: JSON.stringify({ skillId: "webnovel-dialogue", includeReferences: false }),
+      arguments: JSON.stringify({ skillId: "edit-draft", includeReferences: false }),
     })).toMatchObject({
       status: "skill_loaded",
       protocol: "synopsis-skills-v1",
-      skillId: "webnovel-dialogue",
-      result: { skillId: "webnovel-dialogue" },
+      skillId: "edit-draft",
+      result: { skillId: "edit-draft" },
     })
     expect(callbacks.loadSkill).toHaveBeenCalledOnce()
   })

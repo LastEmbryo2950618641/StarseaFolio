@@ -1,6 +1,6 @@
-# 星海写作主 Skill（starsea-writing）
+# 星海写作主指南（starsea-writing）
 
-通用写作 skill：提示词、落盘脚本、`.folio/ui-state.json` 协议一体。  
+通用写作指南，涵盖提示词、落盘脚本和 `.folio/ui-state.json` 协议。
 Codex、Claude 和星海余页共用创作阶段。星海余页应用通过结构化产物与宿主编排写入。独立脚本宿主使用 `.folio` 协议写入。
 
 ## 宿主差异
@@ -13,7 +13,7 @@ Codex、Claude 和星海余页共用创作阶段。星海余页应用通过结�
 
 ## 阶段顺序（不可跳）
 
-1. 开书 / 风格（可 `load_skill`：`book-cold-start`）
+1. 开书 / 风格（遵循宿主提供的 `book-cold-start` 开书指南）
 2. 卷规划 → 章梗概/细纲 → 草稿
 3. 用户确认草稿（「草稿可以，发布正文」或等价确认）
 4. 设定抽取 → 图治理 → 正文发布
@@ -40,6 +40,6 @@ Codex、Claude 和星海余页共用创作阶段。星海余页应用通过结�
 见 `schema/ui-state.schema.json`、`schema/action.schema.json`。  
 脚本与宿主运行器写完磁盘后必须刷新 `ui-state.json`。
 
-## 与既有 craft skill
+## 写作技法参考
 
-默认挂载的去 AI 味与对话 skill 在执笔或润色时按需参考。句段、语气、对白、详略和停顿服从作者明确要求与作品的实际场面。工具列表提供 `load_skill` 时，可按需加载其他参考。
+执笔或润色时直接参考系统提示词《去 AI 味与写作声音》中的去味与对话规则。句段、语气、对白、详略和停顿服从作者明确要求与作品的实际场面。

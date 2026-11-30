@@ -269,6 +269,7 @@ describe("backend utility runtime", () => {
     expect(listed.ok).toBe(true)
     const inventory = (listed.ok ? listed.data as { inventory: { path: string }[] } : undefined)?.inventory ?? []
     const skills = listPlatformSkills()
+    expect(skills.map(({ id }) => id)).toEqual(["edit-draft", "draft-style-review"])
     expect(inventory.filter(({ path }) => path === "技能" || path.startsWith("技能/"))).toEqual([
       { path: "技能", kind: "directory" },
       ...skills.map(({ id, name }) => ({ path: `技能/${id}.md`, kind: "file", displayName: name })),
@@ -279,7 +280,9 @@ describe("backend utility runtime", () => {
         ok: true, data: { relativePath, content: expect.stringContaining(`【skill:${id}】`) },
       })
     }
-    expect(await request("workspace.read", { relativePath: "技能/missing.md" })).toMatchObject({ ok: false })
+    for (const id of ["webnovel-deslop", "settings-query", "book-cold-start", "outline-to-draft", "missing"]) {
+      expect(await request("workspace.read", { relativePath: `技能/${id}.md` })).toMatchObject({ ok: false })
+    }
     const relativePath = "技能/draft-style-review.md"
     for (const [method, payload] of [
       ["workspace.save", { relativePath, content: "override" }],
