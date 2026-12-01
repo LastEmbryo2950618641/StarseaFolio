@@ -1459,21 +1459,6 @@ const AgentStructuredBody = memo(function AgentStructuredBody({
         </LazyOpenDetails>
       : null}
     {outputSegments.map((segment, index) => {
-      if (segment.kind === "style-review") {
-        const call = formatSynopsisToolRunCall(segment.run)
-        return <div key={segment.run.runId} className="agent-stream-block running" role="status" data-testid="draft-style-review">
-          <div className="agent-stream-run-meta">
-            {segment.run.status === "running"
-              ? <Loader2 size={13} aria-hidden="true" className="agent-stream-spinner" />
-              : <FileText size={13} aria-hidden="true" />}
-            <strong>{call}</strong>
-            <small>{formatSynopsisToolRunStatus(segment.run)}</small>
-          </div>
-          {segment.run.resultSummary === undefined
-            ? null
-            : <pre className="agent-stream-run-output">{segment.run.resultSummary}</pre>}
-        </div>
-      }
       if (segment.kind === "resulting") {
         const noun = segment.active ? "resulting" : "resulted"
         const present = segment.fields.filter((field) => field.present)

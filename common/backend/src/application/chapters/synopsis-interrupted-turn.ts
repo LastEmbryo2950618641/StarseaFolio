@@ -50,9 +50,15 @@ export function buildInterruptedAssistantMessageFields(
     ...(peek.searching.length === 0 ? {} : { searching: peek.searching }),
     ...(peek.editing.length === 0 ? {} : { editing: peek.editing }),
     ...(peek.toolRuns.length === 0 ? {} : {
-      toolRuns: peek.toolRuns.map((run) => run.name === "review_draft_style" && run.status === "running"
-        ? { ...run, status: "failed" as const, resultSummary: `去 AI 味审核未完成：${errorLabel}。草稿已保存。` }
-        : run),
+      toolRuns: peek.toolRuns.map((run) => {
+        if (run.status !== "running") return run
+        const draftStyleStep = run.name === "review_draft_style"
+          || ((run.name === "load_skill" || run.name === "edit_draft")
+            && run.arguments?.includes('"skillId":"draft-style-review"') === true)
+        return draftStyleStep
+          ? { ...run, status: "failed" as const, resultSummary: `去 AI 味流程未完成：${errorLabel}。草稿已保存。` }
+          : run
+      }),
     }),
     ...(peek.todos.length === 0 ? {} : { todos: peek.todos }),
     error: errorLabel.trim().length === 0 ? "本轮未完成" : errorLabel.trim(),

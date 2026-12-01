@@ -247,12 +247,12 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       model: this.config.model,
       messages: [
         { role: "system", content: input.instructions },
-        { role: "user", content: JSON.stringify({ synopsis: input.synopsis, outline: input.outline, draft: input.draft }) },
+        { role: "user", content: JSON.stringify({ synopsis: input.synopsis, outline: input.outline, draft: input.draft, wordCount: input.wordCount }) },
       ],
       thinking: { type: "disabled" },
       ...(this.config.jsonModeEnabled ? { responseFormat: { type: "json_object" as const } } : {}),
       signal,
-      maxTokens: 1_024,
+      maxTokens: 4_096,
     })
     signal.throwIfAborted()
     const invalid = () => new Error("模型未返回完整、有效的文风审核结果。")
@@ -264,15 +264,22 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     } catch {
       throw invalid()
     }
-    const { verdict, issues } = asRecord(value)
+    const { verdict, issues, ops = [] } = asRecord(value)
     if ((verdict !== "pass" && verdict !== "revise") || !Array.isArray(issues) || issues.length > 5
       || issues.some((issue) => typeof issue !== "string" || issue.trim().length === 0 || issue.length > 200)
       || (verdict === "pass" ? issues.length !== 0 : issues.length === 0)) {
       throw invalid()
     }
+    if (!Array.isArray(ops) || ops.length > 12 || (verdict === "pass" && ops.length > 0)) throw invalid()
+    const replacements = ops.map((op) => {
+      const { oldText, newText } = asRecord(op)
+      if (typeof oldText !== "string" || oldText.trim().length === 0 || typeof newText !== "string") throw invalid()
+      return { oldText, newText }
+    })
     return {
       verdict,
       issues: issues.map((issue: string) => issue.replace(/\s+/gu, " ").trim()),
+      ops: replacements,
       usage: { ...readUsage(response.usage), modelCalls: 1, latencyMs: Math.max(0, Date.now() - startedAt) },
     }
   }

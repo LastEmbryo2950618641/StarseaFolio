@@ -110,6 +110,7 @@ import type { WorkspaceCatalogPort } from "../retrieval/ports/workspace-catalog.
 import type { WebResearchPort } from "../retrieval/ports/web-research-port.js"
 import type { ChapterResolveService } from "./chapter-resolve-service.js"
 import {
+  RevisionConflictError,
   RevisionInvalidStateError,
   type ChapterRevisionService,
 } from "./chapter-revision-service.js"
@@ -2539,7 +2540,7 @@ export class SynopsisConversationService {
       const volumePlanningCompletedThisTurn = volumePlanningNeedsFirstWrite
         && !volumeStoryNeedsUser
         && (await this.readVolumePlanningContext(input.workspaceRootRef, nextVolume, volumePlanningState)).ready
-      const savedDraft = draftApply.appended
+      let savedDraft = draftApply.appended
       const savedDraftPublished = savedDraft !== undefined && this.dependencies.revisions !== undefined
         && (await this.dependencies.revisions.readRevision(savedDraft.revisionTaskId)).status === "completed"
       const draftToReview = shouldReviewComposedDraft && synopsisReadyForOutline && hasOutlineOnDisk
@@ -2559,13 +2560,14 @@ export class SynopsisConversationService {
           ...(lastOutlineAgentDigest === undefined ? {} : { lastOutlineAgentDigest }),
           synopsisContentState: nextSynopsisContentState,
           outlineContentState: nextOutlineContentState,
-          draftContentState: "ai_written",
-          draftVersionId: draftToReview.draftVersionId,
           synopsisConfirmedAtMs: nextSynopsisConfirmedAtMs === undefined ? null : nextSynopsisConfirmedAtMs,
           updatedAtMs: nowMs + 1,
         })
-        styleReviewNeedsAttention = await this.reviewComposedDraft({
+        const review = await this.reviewComposedDraft({
           projectId: input.projectId,
+          workspaceRootRef: input.workspaceRootRef,
+          sessionId: session.sessionId,
+          chapterSequence: session.chapterSequence,
           model: input.model,
           draftVersionId: draftToReview.draftVersionId,
           draftLabel: draftToReview.draftLabel,
@@ -2573,9 +2575,24 @@ export class SynopsisConversationService {
           outline: outlineMarkdownAfterWrites,
           assistantContent,
           callBudgetAvailable: remainingCallsAfterRouting === undefined || reserveStyleReviewCall,
+          ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
           ...(input.signal === undefined ? {} : { signal: input.signal }),
           ...(input.deadlineMs === undefined ? {} : { deadlineAtMs: routeStartedAt + input.deadlineMs }),
         })
+        styleReviewNeedsAttention = review.needsAttention
+        if (review.appended !== undefined) {
+          savedDraft = review.appended
+          const { unchanged: _unchanged, ...delivery } = draftApply
+          draftApply = { ...delivery, appended: review.appended }
+        }
+        assistantContent += `\n\n${review.summary}`
+        // The draft service owns the version pointer, including manual edits made during review.
+        const currentSession = await this.dependencies.conversation.findSession(session.sessionId)
+        if (currentSession?.draftVersionId !== savedDraft?.draftVersionId) {
+          const { appended: _appended, ...delivery } = draftApply
+          draftApply = delivery
+          savedDraft = undefined
+        }
       }
       const synopsisProgressCompleted = wroteSynopsisBody && synopsisReadyForOutline
       const outlineProgressCompleted = wroteOutlineThisTurn && hasOutlineOnDisk
@@ -2863,7 +2880,7 @@ export class SynopsisConversationService {
           ...(lastOutlineAgentDigest === undefined ? {} : { lastOutlineAgentDigest }),
           synopsisContentState: nextSynopsisContentState,
           outlineContentState: nextOutlineContentState,
-          ...(draftApply.appended === undefined
+          ...(draftToReview !== undefined || draftApply.appended === undefined
             ? {}
             : {
                 draftContentState: "ai_written",
@@ -2959,6 +2976,9 @@ export class SynopsisConversationService {
 
   private async reviewComposedDraft(input: Readonly<{
     projectId: ProjectId
+    workspaceRootRef: string
+    sessionId: string
+    chapterSequence: number
     model: AIModelPort
     draftVersionId: string
     draftLabel: string
@@ -2966,26 +2986,33 @@ export class SynopsisConversationService {
     outline: string
     assistantContent: string
     callBudgetAvailable: boolean
+    presentation?: SynopsisToolContext["presentation"]
     deadlineAtMs?: number
     signal?: AbortSignal
-  }>): Promise<boolean> {
-    const run = {
-      runId: this.dependencies.createId(),
-      name: "review_draft_style",
-      action: "invoke" as const,
-      arguments: JSON.stringify({ skillId: "draft-style-review", draftVersionId: input.draftVersionId }),
-    }
+  }>): Promise<Readonly<{
+    summary: string
+    needsAttention: boolean
+    appended?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
+  }>> {
     const now = this.dependencies.now()
     synopsisConversationStreamHub.resumeHostWork(input.projectId, now)
     synopsisConversationStreamHub.setContent(input.projectId, input.assistantContent, now)
-    synopsisConversationStreamHub.upsertToolRun(input.projectId, { ...run, status: "running" }, now)
-    const finish = (status: "completed" | "failed", summary: string, needsAttention: boolean) => {
-      synopsisConversationStreamHub.upsertToolRun(input.projectId, {
-        ...run, status, resultSummary: summary,
-      }, this.dependencies.now())
-      return needsAttention
+    const start = (name: string, args: object) => {
+      const run = { runId: this.dependencies.createId(), name, action: "invoke" as const, arguments: JSON.stringify(args) }
+      synopsisConversationStreamHub.upsertToolRun(input.projectId, { ...run, status: "running" }, this.dependencies.now())
+      return run
     }
-    const fail = (reason: string) => finish("failed", `去 AI 味审核未完成（${input.draftLabel}）：${reason}。草稿已保存。`, true)
+    const args = { skillId: "draft-style-review", draftVersionId: input.draftVersionId }
+    let run: ReturnType<typeof start> | undefined
+    const finish = (status: "completed" | "failed", summary: string, needsAttention: boolean) => {
+      if (run !== undefined) {
+        synopsisConversationStreamHub.upsertToolRun(input.projectId, {
+          ...run, status, resultSummary: summary,
+        }, this.dependencies.now())
+      }
+      return { summary, needsAttention }
+    }
+    const fail = (reason: string) => finish("failed", `去 AI 味${run?.name === "edit_draft" ? "修订" : "审核"}未完成（${input.draftLabel}），${reason}。草稿已保存。`, true)
     const cancellation = new AbortController()
     const cancelled = () => input.signal?.aborted === true || isSynopsisSendCancelled(input.projectId)
     const remainingMs = input.deadlineAtMs === undefined ? undefined : input.deadlineAtMs - now
@@ -3004,25 +3031,73 @@ export class SynopsisConversationService {
       if (input.model.reviewDraftStyle === undefined) return fail("当前模型适配器不支持独立审核")
       if (!input.callBudgetAvailable) return fail("本轮模型调用预算不足")
       if (remainingMs !== undefined && remainingMs <= 0) return fail("本轮执行时间已用尽")
-      const draft = await this.dependencies.revisions?.readDraftVersion(input.draftVersionId)
-      if (draft === undefined) return fail("无法读取已保存的草稿版本")
-      const skill = await this.dependencies.prompts.loadSkill("draft-style-review")
+      run = start("load_skill", { skillId: args.skillId })
+      const skill = await this.dependencies.prompts.loadSkill(args.skillId)
       if (skill.text.trim().length === 0) return fail("审核技能内容为空")
       if (cancelled()) throw new SynopsisSendCancelledError()
       signal.throwIfAborted()
+      finish("completed", "已加载去 AI 味审核技能。", false)
+      run = start("review_draft_style", args)
+      const revisions = this.dependencies.revisions
+      if (revisions === undefined) return fail("无法读取已保存的草稿版本")
+      const draft = await revisions.readDraftVersion(input.draftVersionId)
       const result = await input.model.reviewDraftStyle({
         instructions: skill.text,
         synopsis: input.synopsis,
         outline: input.outline,
         draft: assembleChapterDocument(draft.heading, draft.body),
+        wordCount: {
+          current: countDraftBodyCharacters(draft.body),
+          ...(input.presentation === undefined ? {} : {
+            minimum: input.presentation.minimumWordCount,
+            maximum: input.presentation.maximumWordCount,
+          }),
+        },
         signal,
       })
       if (cancelled()) throw new SynopsisSendCancelledError()
       signal.throwIfAborted()
       synopsisConversationStreamHub.addUsage(input.projectId, result.usage, this.dependencies.now())
       if (result.verdict === "pass") return finish("completed", `去 AI 味审核通过（${input.draftLabel}）。`, false)
-      const issues = result.issues.map((issue, index) => `${String(index + 1)}. ${issue}`).join("\n")
-      return finish("completed", `去 AI 味审核建议修改（${input.draftLabel}）：\n${issues}`, true)
+      const ops = result.ops ?? []
+      const notes = result.issues.map((issue, index) => `${String(index + 1)}. ${issue}`).join("\n")
+      finish("completed", `去 AI 味审核已完成（${input.draftLabel}）。\n${notes}`, true)
+      if (ops.length === 0) {
+        return { summary: `去 AI 味审核未生成可应用的局部修订，草稿仍为 ${input.draftLabel}。`, needsAttention: true }
+      }
+      run = start("edit_draft", { ...args, editCount: ops.length })
+      const replaced = applySearchReplace(draft.body, ops)
+      if (!replaced.ok) return fail(replaced.reason)
+      const body = stripHeadingFromDraftBody(draft.heading, replaced.content)
+      if (body.length === 0 || digest(body) === draft.bodyDigest) return fail("修订正文为空或没有实际改动")
+      if (ops.some((op) => op.oldText === op.newText) || ops.length > 12
+        || ops.reduce((total, op) => total + op.oldText.length, 0) >= draft.body.length) {
+        return fail("补丁须为有效的局部修改")
+      }
+      assertDiscussDraftLength(input.chapterSequence, body, input.presentation)
+      const stored = await revisions.appendDraftVersion({
+        revisionTaskId: draft.revisionTaskId,
+        source: "agent",
+        heading: draft.heading,
+        body,
+        expectedBase: draft,
+        beforeSave: async () => {
+          const session = await this.dependencies.conversation.findSession(input.sessionId)
+          const current = await revisions.getDraftWorkspace({ projectId: input.projectId, chapterSequence: input.chapterSequence })
+          if (session?.chapterSequence !== input.chapterSequence || session.draftVersionId !== draft.versionId
+            || current?.revisionTaskId !== draft.revisionTaskId || !PUBLISHABLE_DRAFT_STATUSES.has(current.status)
+            || !(await this.hasCompleteFocusedPlanning(input.workspaceRootRef, session))) {
+            throw new SynopsisInvalidStateError("审核期间章节或草稿状态已变更")
+          }
+          if (cancelled()) throw new SynopsisSendCancelledError()
+          signal.throwIfAborted()
+        },
+      })
+      return {
+        ...finish("completed", `已按审核更新草稿（${input.draftLabel} → ${stored.label}，${String(replaced.appliedCount)} 处）。`, false),
+        appended: { revisionTaskId: stored.revisionTaskId, chapterId: (await revisions.readRevision(stored.revisionTaskId)).chapterId,
+          draftVersionId: stored.versionId, draftLabel: stored.label },
+      }
     } catch (error) {
       if (cancelled() || error instanceof SynopsisSendCancelledError) {
         fail("用户停止了审核")
@@ -3035,6 +3110,10 @@ export class SynopsisConversationService {
         projectId: input.projectId, draftVersionId: input.draftVersionId,
         errorType: error instanceof Error ? error.name : typeof error,
       })
+      if (error instanceof DiscussDraftLengthError || error instanceof SynopsisInvalidStateError
+        || error instanceof RevisionConflictError) return fail(error.message)
+      if (run?.name === "edit_draft") return fail("校验或保存修订草稿失败")
+      if (run?.name === "load_skill") return fail("加载审核技能失败")
       return fail(error instanceof Error && error.message === "模型未返回完整、有效的文风审核结果。"
         ? "模型未返回有效的审核结果"
         : "读取审核材料或调用模型失败")
@@ -4253,9 +4332,32 @@ export class SynopsisConversationService {
                       setBuffer: (next) => { draftChunkBuffer = next },
                     })
                   }
-                  const written = await this.executeWriteDraftTool(request)
-                  draftChunkBuffer = undefined
-                  return written
+                  try {
+                    const written = await this.executeWriteDraftTool(request)
+                    draftChunkBuffer = undefined
+                    return written
+                  } catch (error) {
+                    if (!(error instanceof DiscussDraftLengthError) || error.count === 0 || error.count >= error.minimum) {
+                      throw error
+                    }
+                    if (draftChunkBuffer !== undefined) {
+                      throw new SynopsisInvalidStateError(
+                        `${error.message}。本次整稿未替换已暂存的正文。${draftContinuationHint(error, draftChunkBuffer)}`,
+                      )
+                    }
+                    draftChunkBuffer = {
+                      chunks: [`${request.body.trimEnd()}\n\n`],
+                      nextIndex: 1,
+                      receivedChars: error.count,
+                      ...(request.heading === undefined ? {} : { heading: request.heading }),
+                    }
+                    return {
+                      notices: [
+                        `${error.message}。已将整稿作为第 0 块暂存于本轮，尚未保存草稿版本。${draftContinuationHint(error, draftChunkBuffer)}`,
+                      ],
+                      chunk: { index: 0, nextIndex: 1, receivedChars: error.count, done: false },
+                    }
+                  }
                 },
               }),
            ...(allowChapterWorkflowTools && chapterWorkflowEnabled && executeWorkflowTool !== undefined
@@ -4620,7 +4722,8 @@ export class SynopsisConversationService {
             authorMessage,
             phasePrompt: (() => {
                const textToolFormat = [
-                 "需要非读取工具时，另起一个 <tool-request> 文本块。每个字段占一行，字段名后用半角冒号；name 和 action 的值不加引号，invoke 时 arguments 使用单行 JSON。以下仅为格式示例，工具名和参数以本轮任务为准：",
+                 "读取资料只使用接口提供的原生函数 request_read（直接传入 reads 数组参数对象 {\"reads\":[...]}，不加 action）；不在正文里输出 <tool-request> 或 <request_read> 来读取。已有资料足够则直接推进。",
+                 "需要非读取工具时，可以另起一个 <tool-request> 文本块。每个字段占一行，字段名后用半角冒号；name 和 action 的值不加引号，invoke 时 arguments 使用单行 JSON。以下仅为非读取工具格式示例，工具名和参数以本轮任务为准：",
                  "<tool-request>",
                  "name: write_synopsis",
                  "action: invoke",
@@ -4940,7 +5043,7 @@ export class SynopsisConversationService {
             remainingCalls -= 1
             await noteDiscussBlock(
               "text_protocol",
-              `${message} 请严格按本轮协议重新提交：<tool-request> 块内每行一个字段，字段名后用半角冒号而不是等号、值不加引号，例如 name: write_synopsis / action: invoke / arguments: {"markdown":"..."}（arguments 为单行 JSON）。构思写入用 write_synopsis / write_outline / write_draft；局部改已有草稿用 edit_draft；其它宿主标签保持原格式。`,
+              `${message} 若要补资料，直接发起原生 request_read 函数调用，参数为 {"reads":[...]}，不要输出任何读取标签；材料已齐则跳过读取。只有非读取工具可使用 <tool-request> 文本块：每行一个字段，用半角冒号，name 和 action 值不加引号，arguments 为单行 JSON。构思写入用 write_synopsis / write_outline / write_draft；局部改已有草稿用 edit_draft。`,
             )
             attempt += 1
             continue
@@ -7088,7 +7191,7 @@ export class SynopsisConversationService {
       if (error instanceof DiscussDraftLengthError && error.count < error.minimum) {
         input.setBuffer({ ...nextBuffer, receivedChars: error.count })
         throw new SynopsisInvalidStateError(
-          `${error.message}。本块已接收但未保存草稿版本。请调用 write_draft，mode=chunk、chunkIndex=${String(nextIndex)}，补写至少 ${String(error.minimum - error.count)} 字、至多 ${String(error.maximum - error.count)} 字；补齐后的最后一块设 done=true。不要重复之前的分块，也不要调用 edit_draft 修改这份暂存稿。`,
+          `${error.message}。本块已接收但未保存草稿版本。${draftContinuationHint(error, { nextIndex, receivedChars: error.count })}不要调用 edit_draft 修改这份暂存稿。`,
         )
       }
       throw error
@@ -9164,6 +9267,16 @@ function discussDraftProposalLengthIssues(
   })
 }
 
+function draftContinuationHint(
+  range: Pick<DiscussDraftLengthError, "minimum" | "maximum">,
+  buffer: Pick<DiscussDraftChunkBuffer, "nextIndex" | "receivedChars">,
+): string {
+  const minimum = Math.max(1, range.minimum - buffer.receivedChars)
+  const maximum = range.maximum - buffer.receivedChars
+  if (maximum < minimum) return "请用 mode=full 提交一份符合字数要求的完整正文。"
+  return `下一步调用 write_draft，mode=chunk、chunkIndex=${String(buffer.nextIndex)}，body 只写新增正文，补写至少 ${String(minimum)} 字、至多 ${String(maximum)} 字。沿暂存正文结尾续写，不重交前文或标题，累计达标时设 done=true。`
+}
+
 function assertDiscussDraftLength(chapterSequence: number, body: string, presentation: SynopsisToolContext["presentation"]): void {
   if (presentation === undefined) return
   const count = countDraftBodyCharacters(body)
@@ -9236,7 +9349,7 @@ function discussWriteTransitionHint(
   }
   if (toolName === "write_outline" && status === "outline_written") {
     return intent?.draft === "write"
-      ? "系统衔接：本轮细纲已收到并暂存。立即执行下一步：调用 write_draft（先 describe 再 invoke，完整草稿放 arguments.body）。本轮不要再调用 write_outline。"
+      ? "系统衔接：本轮细纲已收到并暂存。下一步调用 write_draft（先 describe 再 invoke；目标正文超过 1200 字时优先用 mode=chunk，按回执续写至达标）。本轮不要再调用 write_outline。"
       : "系统衔接：本轮细纲已收到并暂存。若本轮还需草稿，下一步调用 write_draft；写入已齐则输出简短收尾说明。本轮不要重复调用 write_outline。"
   }
   if (toolName === "write_draft" && status === "draft_written") {

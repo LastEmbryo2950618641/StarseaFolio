@@ -46,6 +46,30 @@ describe("DeepSeekAiModelAdapter", () => {
     await expect(adapter.reviewDraftStyle({ instructions, ...materials })).rejects.toThrow("有效的文风审核结果")
   })
 
+  it("preserves exact replacement text and rejects invalid style-review patches", async () => {
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>()
+    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+      { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
+    const input = { instructions: "审核技能", synopsis: "梗概", outline: "细纲", draft: "广播响了。\n他没动。",
+      wordCount: { current: 9, minimum: 5, maximum: 20 } }
+    const ops = [{ oldText: "响了。\n他", newText: "停了。\n他" }]
+    complete.mockResolvedValueOnce({ content: JSON.stringify({ verdict: "revise", issues: ["补足停顿"], ops }) })
+    expect(await adapter.reviewDraftStyle(input)).toMatchObject({ verdict: "revise", ops })
+    expect(complete.mock.calls[0]?.[0]).toMatchObject({
+      maxTokens: 4_096,
+      messages: [expect.anything(), { role: "user", content: expect.stringContaining(JSON.stringify(input.wordCount)) }],
+    })
+
+    for (const invalid of [
+      { verdict: "pass", issues: [], ops },
+      { verdict: "revise", issues: ["停顿"], ops: [{ oldText: " ", newText: "停了" }] },
+      { verdict: "revise", issues: ["停顿"], ops: Array.from({ length: 13 }, () => ops[0]) },
+    ]) {
+      complete.mockResolvedValueOnce({ content: JSON.stringify(invalid) })
+      await expect(adapter.reviewDraftStyle(input)).rejects.toThrow("有效的文风审核结果")
+    }
+  })
+
   it("renders the context-compression instructions and preserves literal fragment text", async () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: "旧站台熄灯了。" })
     const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,

@@ -23,6 +23,7 @@ import { FolioWorkspace } from "../application/folio/folio-workspace.js"
 import {
   TurnOrchestrator,
   ChapterRevisionService,
+  RevisionConflictError,
   ChapterResolveService,
   ChapterSynopsisService,
   ChapterBodyRematerializeService,
@@ -422,6 +423,7 @@ export class ProjectRuntime {
     const reviewed = await revisions.review({
       revisionTaskId: input.revisionTaskId,
       draftVersionId: input.draftVersionId,
+      requireLatestDraft: true,
       workspaceRootRef: input.workspaceRootRef,
     }, input.model)
     const reviewId = reviewed.review?.reviewId
@@ -429,6 +431,7 @@ export class ProjectRuntime {
     const submitted = await this.submitChapterRevision({
       revisionTaskId: input.revisionTaskId,
       draftVersionId: input.draftVersionId,
+      requireLatestDraft: true,
       workspaceRootRef: input.workspaceRootRef,
       mode: "reviewed",
       forced: false,
@@ -561,6 +564,8 @@ export class ProjectRuntime {
       }
     }).catch(async (error: unknown) => {
       rejectReady(error)
+      // An obsolete confirmation must leave the current working draft alone.
+      if (input.requireLatestDraft === true && error instanceof RevisionConflictError) return
       const repository = new SqliteChapterRevisionRepository(this.database)
       const failed = await repository.find(input.revisionTaskId)
       if (failed !== undefined && failed.status !== "completed" && failed.status !== "retired") {

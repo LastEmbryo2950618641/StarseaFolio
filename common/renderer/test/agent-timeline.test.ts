@@ -53,6 +53,20 @@ describe("toAgentTimeline", () => {
     expect(segments.map((item) => item.kind)).toEqual(["thinking", "searching", "final"])
   })
 
+  it("keeps host style review steps in order inside the tool activity", () => {
+    const steps = ["load_skill", "review_draft_style", "edit_draft"]
+    const segments = toAgentTimeline({
+      toolRuns: [
+        { runId: "draft", name: "write_draft", action: "invoke", status: "completed", round: 3 },
+        ...steps.map((name) => ({ runId: name, name, action: "invoke" as const, status: "completed" as const })),
+      ],
+      content: "草稿已更新至 v2。",
+    })
+    expect(segments.map((item) => item.kind)).toEqual(["running", "running", "final"])
+    expect(segments.flatMap((item) => item.kind === "running" ? item.items.map((run) => run.name) : []))
+      .toEqual(["write_draft", ...steps])
+  })
+
   it("interleaves Claude-style tool runs with thinking by round", () => {
     const segments = toAgentTimeline({
       thinkingRounds: [{ round: 1, text: "先 bash" }],

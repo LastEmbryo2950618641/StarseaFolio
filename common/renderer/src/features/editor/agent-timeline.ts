@@ -18,7 +18,6 @@ export type AgentTimelineSegment =
   | Readonly<{ kind: "searching"; round: number; items: readonly SynopsisConversationStreamSearch[] }>
   | Readonly<{ kind: "running"; round: number; items: readonly SynopsisConversationStreamRun[] }>
   | Readonly<{ kind: "editing"; items: readonly SynopsisConversationStreamEdit[] }>
-  | Readonly<{ kind: "style-review"; run: SynopsisConversationStreamRun }>
   | Readonly<{
     kind: "resulting"
     active: boolean
@@ -44,8 +43,7 @@ export function toAgentTimeline(source: TimelineSource): AgentTimelineSegment[] 
   const searching = (source.searching ?? []).filter((item) => (
     !hideBootstrap || item.round !== 0
   ))
-  const toolRuns = (source.toolRuns ?? []).filter((run) => run.name !== "review_draft_style")
-  const styleReviewRuns = (source.toolRuns ?? []).filter((run) => run.name === "review_draft_style")
+  const toolRuns = source.toolRuns ?? []
   const editing = source.editing ?? []
   const content = source.content?.trim() ?? ""
   const rounds = resolveThinkingRounds(source)
@@ -54,9 +52,7 @@ export function toAgentTimeline(source: TimelineSource): AgentTimelineSegment[] 
     || toolRuns.some((item) => item.round !== undefined)
 
   if (!hasRoundMeta) {
-    const segments = buildFlatTimeline({ thinking: source.thinking, searching, toolRuns, editing, content: "" })
-    appendReviewAndFinal(segments, styleReviewRuns, content)
-    return segments
+    return buildFlatTimeline({ thinking: source.thinking, searching, toolRuns, editing, content })
   }
 
   const segments: AgentTimelineSegment[] = []
@@ -89,17 +85,8 @@ export function toAgentTimeline(source: TimelineSource): AgentTimelineSegment[] 
   if (editing.length > 0) {
     segments.push({ kind: "editing", items: editing })
   }
-  appendReviewAndFinal(segments, styleReviewRuns, content)
-  return segments
-}
-
-function appendReviewAndFinal(
-  segments: AgentTimelineSegment[],
-  reviews: readonly SynopsisConversationStreamRun[],
-  content: string,
-): void {
-  for (const run of reviews) segments.push({ kind: "style-review", run })
   if (content.length > 0) segments.push({ kind: "final", content })
+  return segments
 }
 
 export function timelineFromStream(

@@ -449,6 +449,65 @@ describe("discussion authorizes and verifies current-turn writes", () => {
     }
   })
 
+  it.each([true, false])("stages a short whole draft without saving a version (repair=%s)", async (repair) => {
+    const shortDraft = "雨".repeat(1_866)
+    const completion = "灯".repeat(134)
+    const replies = [
+      draftTool("write_draft"),
+      draftTool("write_draft", { mode: "full", heading: "雨夜旧站台", body: `# 雨夜旧站台\n\n${shortDraft}` }),
+      ...(repair ? [
+        draftTool("write_draft", { mode: "full", heading: "废弃标题", body: "空".repeat(1_900) }),
+        draftTool("write_draft", { mode: "chunk", chunkIndex: 1, body: "长".repeat(1_135), done: true }),
+        draftTool("write_draft", { mode: "chunk", chunkIndex: 1, body: completion, done: true }),
+      ] : []),
+    ]
+    const contexts: string[] = []
+    let call = 0
+    const model: AIModelPort = {
+      async classifyDiscussTurn() {
+        return { scope: { draft: "write" }, usage: { inputTokens: 20, outputTokens: 10, latencyMs: 0 } }
+      },
+      async execute(request, options) {
+        contexts.push((options?.contextMessages ?? []).map(({ content }) => content).join("\n"))
+        return modelReply(request, replies[call++] ?? {})
+      },
+    }
+    const harness = await openChapterHarness("Short whole draft recovery", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const result = await send(harness, "按细纲写完整草稿。", {
+        noProgressGuardEnabled: true, noProgressGuardLimit: 4,
+        presentation: { minimumWordCount: 2_000, maximumWordCount: 3_000 },
+      })
+      if (!result.ok) throw new Error(result.error.message)
+      const data = result.data as SynopsisConversationSendResult
+      const revisions = harness.container.getCurrentRuntime()!.createChapterRevisionService()
+      expect(contexts[2]).toContain('"status":"draft_chunk_accepted"')
+      expect(contexts[2]).toContain('"chunk":{"index":0,"nextIndex":1,"receivedChars":1866,"done":false}')
+      expect(contexts[2]).toMatch(/1866 字，要求 2000–3000 字.*chunkIndex=1.*至少 134 字、至多 1134 字/u)
+      expect(contexts[2]).not.toContain('"status":"draft_written"')
+      const publishChoice = data.messages.at(-1)?.choices?.find((choice) => choice.action === "promote_draft_to_body")
+      if (repair) {
+        expect(contexts[3]).toMatch(/本次整稿未替换已暂存的正文.*chunkIndex=1.*至少 134 字/u)
+        expect(contexts[4]).toMatch(/3001 字，超过上限 3000 字.*重交 chunkIndex=1/u)
+        expect(contexts[5]).toContain('"status":"draft_written"')
+        if (data.appendedDraft === undefined) throw new Error("Expected one saved draft")
+        expect((await revisions.listDraftVersions(data.appendedDraft.revisionTaskId)).versions).toMatchObject([{
+          versionId: data.appendedDraft.draftVersionId, body: `${shortDraft}\n\n${completion}`,
+        }])
+        expect(publishChoice?.publishDraftVersionId).toBe(data.appendedDraft.draftVersionId)
+      } else {
+        expect(data.messages.at(-1)?.content).toContain("本轮没有生成可保存的完整草稿")
+        expect(data.appendedDraft).toBeUndefined()
+        expect(publishChoice).toBeUndefined()
+        expect(await revisions.listUnpublished(harness.projectId)).toHaveLength(0)
+      }
+    } finally {
+      await harness.container.close()
+      rmSync(harness.root, { recursive: true, force: true })
+    }
+  })
+
   it("keeps the accepted version and its publish choice when a later edit fails the length check", async () => {
     const body = "林烬听见广播。末班车缓缓驶过站台。"
     const replies = [

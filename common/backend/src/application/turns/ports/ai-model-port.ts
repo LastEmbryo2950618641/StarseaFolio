@@ -109,12 +109,14 @@ export type DraftStyleReviewInput = Readonly<{
   synopsis: string
   outline: string
   draft: string
+  wordCount?: Readonly<{ current: number; minimum?: number; maximum?: number }>
   signal?: AbortSignal
 }>
 
 export type DraftStyleReviewResult = Readonly<{
   verdict: "pass" | "revise"
   issues: readonly string[]
+  ops?: readonly Readonly<{ oldText: string; newText: string }>[]
   usage: PhaseModelUsage
 }>
 

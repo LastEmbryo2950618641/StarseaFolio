@@ -60,6 +60,9 @@ export function parseComposeToolRequest(text: string): {
   }
   const name = parsed.name
   const action = parsed.action
+  if (name === "request_read") {
+    throw new ComposeProtocolError("request_read 只能使用原生函数调用，不能写在 <tool-request> 文本块里。")
+  }
   if (typeof name !== "string" || !TOOL_NAMES.has(name)) throw new ComposeProtocolError("工具请求缺少有效工具名。")
   if (action !== "describe" && action !== "invoke") throw new ComposeProtocolError("工具请求的 action 必须为 describe 或 invoke。")
   const rawArguments = parsed.arguments

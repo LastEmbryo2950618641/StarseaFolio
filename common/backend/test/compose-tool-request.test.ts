@@ -61,6 +61,13 @@ describe("compose tool request protocol", () => {
       .toThrow(/arguments/u)
   })
 
+  it("points a text-wrapped read to its native channel without treating invented tags as tools", () => {
+    expect(() => parseComposeToolRequest('<tool-request>\nname: request_read\naction: invoke\narguments: {"reads":[]}\n</tool-request>'))
+      .toThrow(/request_read.*原生函数调用/u)
+    const text = '<request_read>普通文本</request_read>'
+    expect(parseComposeToolRequest(text)).toEqual({ text })
+  })
+
   it("accepts rename_chapter, update_work_metadata, write_* and edit_draft", () => {
     expect(parseComposeToolRequest([
       "<tool-request>",

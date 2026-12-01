@@ -94,8 +94,32 @@ export type ChapterRevisionServiceDependencies = Readonly<{
   }>): Promise<void>
 }>
 
+type AppendDraftVersionInput = Readonly<{
+  revisionTaskId: string
+  source: RevisionDraftVersionSource
+  heading: string
+  body: string
+  parentVersionId?: string
+  messageId?: string
+  expectedBase?: Pick<RevisionDraftVersion, "versionId" | "heading" | "bodyDigest">
+  beforeSave?: () => Promise<void>
+}>
+
 export class ChapterRevisionService {
   private static readonly publications = new Map<string, Promise<ChapterRevision>>()
+  private static readonly draftWrites = new Map<string, Promise<unknown>>()
+
+  private async serializeDraftWrite<T>(revisionTaskId: string, write: () => Promise<T>): Promise<T> {
+    const key = `${this.dependencies.internalProjectStore.projectDatabaseRef}:${revisionTaskId}`
+    const previous = ChapterRevisionService.draftWrites.get(key)
+    const pending = (previous?.catch(() => undefined) ?? Promise.resolve()).then(write)
+    ChapterRevisionService.draftWrites.set(key, pending)
+    try {
+      return await pending
+    } finally {
+      if (ChapterRevisionService.draftWrites.get(key) === pending) ChapterRevisionService.draftWrites.delete(key)
+    }
+  }
 
   public constructor(private readonly dependencies: ChapterRevisionServiceDependencies) {}
 
@@ -382,21 +406,27 @@ export class ChapterRevisionService {
     return version
   }
 
-  public async appendDraftVersion(input: Readonly<{
-    revisionTaskId: string
-    source: RevisionDraftVersionSource
-    heading: string
-    body: string
-    parentVersionId?: string
-    messageId?: string
-  }>): Promise<RevisionDraftVersion> {
+  public async appendDraftVersion(input: AppendDraftVersionInput): Promise<RevisionDraftVersion> {
+    return this.serializeDraftWrite(input.revisionTaskId, () => this.appendDraftVersionLocked(input))
+  }
+
+  private async appendDraftVersionLocked(input: AppendDraftVersionInput): Promise<RevisionDraftVersion> {
     if (input.source === "baseline") {
       throw new RevisionInvalidStateError("Baseline draft versions are created when the revision starts")
     }
     const revision = await this.requireRevision(input.revisionTaskId)
     assertEditable(revision)
     const listed = await this.ensureBaselineDraft(input.revisionTaskId)
-    const parentVersionId = input.parentVersionId ?? listed.at(-1)?.versionId
+    if (input.expectedBase !== undefined) {
+      const latest = listed.at(-1)
+      if (latest?.versionId !== input.expectedBase.versionId || latest.heading !== input.expectedBase.heading
+        || latest.bodyDigest !== input.expectedBase.bodyDigest
+        || revision.contentDigest !== digest(assembleChapterDocument(latest.heading, latest.body))) {
+        throw new RevisionConflictError("审核期间草稿已变更，请以最新版本为准")
+      }
+      await input.beforeSave?.()
+    }
+    const parentVersionId = input.expectedBase?.versionId ?? input.parentVersionId ?? listed.at(-1)?.versionId
     if (input.parentVersionId !== undefined) {
       const parent = listed.find((item) => item.versionId === input.parentVersionId)
       if (parent === undefined) throw new RevisionInvalidStateError("Parent draft version is not in this revision")
@@ -412,7 +442,7 @@ export class ChapterRevisionService {
       body: input.body,
       createdAtMs: this.dependencies.now(),
     })
-    await this.update(input.revisionTaskId, stored.heading, stored.body)
+    await this.updateLocked(input.revisionTaskId, stored.heading, stored.body)
     if (revision.chapterSequence !== undefined) {
       await this.dependencies.chapterSynopsis.recordDraftVersionState({
         projectId: revision.projectId,
@@ -497,12 +527,16 @@ export class ChapterRevisionService {
   }
 
   public async updateDraftVersion(revisionTaskId: string, versionId: string, heading: string, body: string): Promise<ChapterRevision> {
+    return this.serializeDraftWrite(revisionTaskId, () => this.updateDraftVersionLocked(revisionTaskId, versionId, heading, body))
+  }
+
+  private async updateDraftVersionLocked(revisionTaskId: string, versionId: string, heading: string, body: string): Promise<ChapterRevision> {
     const versions = await this.dependencies.draftVersions.list(revisionTaskId)
     const selected = versions.find((version) => version.versionId === versionId)
     if (selected === undefined || !selected.isLatest || selected.source === "baseline") {
       throw new RevisionConflictError("Only the current working draft can be edited; refresh the chapter first")
     }
-    const revision = await this.update(revisionTaskId, heading, body)
+    const revision = await this.updateLocked(revisionTaskId, heading, body)
     await this.dependencies.draftVersions.update(versionId, revision.heading, body)
     if (revision.chapterSequence !== undefined) {
       await this.dependencies.chapterSynopsis.recordDraftVersionState({
@@ -517,6 +551,10 @@ export class ChapterRevisionService {
   }
 
   public async update(revisionTaskId: string, heading: string, body: string): Promise<ChapterRevision> {
+    return this.serializeDraftWrite(revisionTaskId, () => this.updateLocked(revisionTaskId, heading, body))
+  }
+
+  private async updateLocked(revisionTaskId: string, heading: string, body: string): Promise<ChapterRevision> {
     const current = await this.requireRevision(revisionTaskId)
     assertEditable(current)
     const graphTask = current.graphSyncTaskId === undefined ? undefined : await this.dependencies.taskScopes.findTask(current.graphSyncTaskId)
@@ -557,17 +595,26 @@ export class ChapterRevisionService {
   public async review(input: Readonly<{
     revisionTaskId: string
     draftVersionId?: string
+    requireLatestDraft?: boolean
     workspaceRootRef?: string
     maxModelCalls?: number
     deadlineMs?: number
   }>, model: AIModelPort): Promise<ChapterRevision> {
+    return this.serializeDraftWrite(input.revisionTaskId, () => this.reviewLocked(input, model))
+  }
+
+  private async reviewLocked(input: Parameters<ChapterRevisionService["review"]>[0], model: AIModelPort): Promise<ChapterRevision> {
     let revision = await this.requireRevision(input.revisionTaskId)
     if (input.draftVersionId !== undefined) {
       const draft = await this.readDraftVersion(input.draftVersionId)
       if (draft.revisionTaskId !== revision.revisionTaskId) throw new RevisionConflictError("Draft version belongs to a different revision")
       const content = assembleChapterDocument(draft.heading, draft.body)
-      if (digest(content) !== revision.contentDigest) {
-        await this.update(revision.revisionTaskId, draft.heading, draft.body)
+      const matchesWorkingDraft = digest(content) === revision.contentDigest
+      if (input.requireLatestDraft === true && (!draft.isLatest || !matchesWorkingDraft)) {
+        throw new RevisionConflictError("这份草稿已变更，请核对当前版本后重新确认")
+      }
+      if (!matchesWorkingDraft) {
+        await this.updateLocked(revision.revisionTaskId, draft.heading, draft.body)
         revision = await this.requireRevision(revision.revisionTaskId)
       }
     }
@@ -678,6 +725,7 @@ export class ChapterRevisionService {
   public async submit(input: Readonly<{
     revisionTaskId: string
     draftVersionId?: string
+    requireLatestDraft?: boolean
     workspaceRootRef: string
     mode: "direct" | "reviewed"
     forced: boolean
@@ -688,13 +736,21 @@ export class ChapterRevisionService {
     /** Keep a failed graph-sync checkpoint and rerun only its unfinished phase. */
     resumeInterruptedGraphSync?: boolean
   }>): Promise<ChapterRevision> {
+    return this.serializeDraftWrite(input.revisionTaskId, () => this.submitLocked(input))
+  }
+
+  private async submitLocked(input: Parameters<ChapterRevisionService["submit"]>[0]): Promise<ChapterRevision> {
     let revision = await this.requireRevision(input.revisionTaskId)
     if (input.draftVersionId !== undefined) {
       const draft = await this.readDraftVersion(input.draftVersionId)
       if (draft.revisionTaskId !== revision.revisionTaskId) throw new RevisionConflictError("Draft version belongs to a different revision")
       const content = assembleChapterDocument(draft.heading, draft.body)
-      if (digest(content) !== revision.contentDigest) {
-        await this.update(revision.revisionTaskId, draft.heading, draft.body)
+      const matchesWorkingDraft = digest(content) === revision.contentDigest
+      if (input.requireLatestDraft === true && (!draft.isLatest || !matchesWorkingDraft)) {
+        throw new RevisionConflictError("这份草稿已变更，请核对当前版本后重新确认")
+      }
+      if (!matchesWorkingDraft) {
+        await this.updateLocked(revision.revisionTaskId, draft.heading, draft.body)
         revision = await this.requireRevision(revision.revisionTaskId)
       }
     }
@@ -715,7 +771,7 @@ export class ChapterRevisionService {
     // Older callers may still send direct + forced. Normalize that request into
     // an automatic review so it cannot bypass the review and graph stages.
     if (review === undefined && input.mode === "direct" && input.forced && input.model !== undefined) {
-      review = (await this.review({
+      review = (await this.reviewLocked({
         revisionTaskId: revision.revisionTaskId,
         workspaceRootRef: input.workspaceRootRef,
       }, input.model)).review

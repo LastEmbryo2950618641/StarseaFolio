@@ -192,6 +192,39 @@ describe("workflow drafts and publication", () => {
     }
   }, 30000)
 
+  it.each(["in-place", "new-version"] as const)("requires reconfirmation when a draft changes between publish review and submission (%s)", async (mode) => {
+    const harness = await openChapterHarness("Draft changes after publish review")
+    try {
+      await prepareChapterPlanning(harness)
+      const runtime = harness.container.getCurrentRuntime()!
+      const revisions = runtime.createChapterRevisionService()
+      const draft = await revisions.startForChapterSequence({
+        projectId: harness.projectId, workspaceRootRef: harness.workspaceRootRef, chapterSequence: 1,
+        heading: "第一章 雨夜旧站台", body: "初稿。", source: "workflow",
+      })
+      const version = { revisionTaskId: draft.revisionTaskId, draftVersionId: draft.versionId,
+        requireLatestDraft: true, workspaceRootRef: harness.workspaceRootRef } as const
+      const model = new FakeAiModelAdapter(randomUUID)
+      const reviewed = await revisions.review(version, model)
+      expect(reviewed.review?.reviewId).toBeDefined()
+
+      const body = "主角把信塞进旧账本。"
+      if (mode === "in-place") await revisions.updateDraftVersion(draft.revisionTaskId, draft.versionId, draft.heading, body)
+      else await revisions.appendDraftVersion({ revisionTaskId: draft.revisionTaskId, source: "agent",
+        expectedBase: draft, heading: draft.heading, body })
+
+      await expect(runtime.submitChapterRevision({ ...version, mode: "reviewed", forced: false,
+        model, reviewId: reviewed.review!.reviewId })).rejects.toThrow(mode === "new-version" ? /草稿已变更/u : /审核/u)
+      await runtime.waitForActiveRevisionJobs({ timeoutMs: 5_000 })
+      const current = await revisions.readRevision(draft.revisionTaskId)
+      expect(current).toMatchObject({ proposedBody: body, status: "editing", graphSyncStatus: "not_started" })
+      expect(await revisions.list(harness.projectId)).toEqual([])
+    } finally {
+      await harness.container.close()
+      await rm(harness.root, { recursive: true, force: true })
+    }
+  }, 30000)
+
   it("persists manual edits to the selected current draft and refuses stale version writes", async () => {
     const harness = await openChapterHarness()
     const call = async <T>(method: BackendMethod, payload = {}): Promise<T> => {
