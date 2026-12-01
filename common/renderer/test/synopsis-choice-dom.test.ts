@@ -81,6 +81,60 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
   const edit = (label: string) => latest().getByRole("button", { name: `编辑选项：${label}`, exact: true })
   const sent = () => page.evaluate(() => window.choiceFixture.sent)
 
+  it("keeps the long-draft caret visible when typing and when the composer width changes", async () => {
+    await page.addInitScript(() => localStorage.setItem("worldseed.creationDeskFooterCollapse", "minimal"))
+    await page.goto(`${url}?desk`)
+    const input = draft()
+    const text = Array.from({ length: 24 }, (_, index) => `第 ${index + 1} 行：她收起回执，走到书案前。`.repeat(3)).join("\n")
+    const inputMetrics = () => input.evaluate((el: HTMLTextAreaElement) => ({
+      height: el.clientHeight,
+      bottomGap: el.scrollHeight - el.clientHeight - el.scrollTop,
+      selectionEnd: el.selectionEnd,
+    }))
+    await input.fill(text)
+    await input.press("Control+End")
+    await expect.poll(async () => (await inputMetrics()).bottomGap).toBeLessThanOrEqual(1)
+    await page.keyboard.insertText("末行追加文字")
+    await expect.poll(async () => (await inputMetrics()).bottomGap).toBeLessThanOrEqual(1)
+    const cdp = await page.context().newCDPSession(page)
+    try {
+      await cdp.send("Input.imeSetComposition", { text: "zhongwen", selectionStart: 8, selectionEnd: 8 })
+      await expect.poll(() => input.inputValue()).toBe(`${text}末行追加文字zhongwen`)
+      await expect.poll(async () => (await inputMetrics()).bottomGap).toBeLessThanOrEqual(1)
+      await cdp.send("Input.insertText", { text: "中文" })
+    } finally {
+      await cdp.detach()
+    }
+    expect(await input.inputValue()).toBe(`${text}末行追加文字中文`)
+    expect((await inputMetrics()).selectionEnd).toBe((text + "末行追加文字中文").length)
+    await page.setViewportSize({ width: 660, height: 620 })
+    await expect.poll(async () => (await inputMetrics()).bottomGap).toBeLessThanOrEqual(1)
+    const longHeight = (await inputMetrics()).height
+    await input.fill("短消息")
+    await expect.poll(async () => (await inputMetrics()).height).toBeLessThan(longHeight)
+  })
+
+  it.each([["minimal desk", "?desk"], ["compact rail", ""]])("floats the %s send button to the left of the scrollbar", async (_layout, query) => {
+    await page.addInitScript(() => localStorage.setItem("worldseed.creationDeskFooterCollapse", "minimal"))
+    await page.goto(`${url}${query}`)
+    const input = draft()
+    await input.fill("输入区域测试\n".repeat(20))
+    await expect.poll(() => input.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeGreaterThan(0)
+    const editor = await input.boundingBox()
+    const shell = await page.locator(".creation-desk-composer").boundingBox()
+    const send = await page.getByTestId("creation-desk-send").boundingBox()
+    expect(editor).not.toBeNull()
+    expect(shell).not.toBeNull()
+    expect(send).not.toBeNull()
+    if (editor === null || shell === null || send === null) throw new Error("Composer bounds are missing")
+    expect(shell.x + shell.width - (editor.x + editor.width)).toBeLessThanOrEqual(2)
+    expect(editor.x + editor.width - (send.x + send.width)).toBeGreaterThanOrEqual(8)
+    expect(editor.y + editor.height - (send.y + send.height)).toBeLessThanOrEqual(8)
+    expect(send.y + send.height).toBeLessThan(editor.y + editor.height)
+    await page.getByTestId("creation-desk-send").click()
+    expect(await sent()).toMatchObject([{ message: "输入区域测试\n".repeat(20).trim() }])
+  })
+
   it("switches the discussion to the first chapter in the selected volume and updates the stage row", async () => {
     await page.goto(`${url}?desk`)
     const volume = page.getByRole("combobox", { name: "当前讨论焦点卷" })

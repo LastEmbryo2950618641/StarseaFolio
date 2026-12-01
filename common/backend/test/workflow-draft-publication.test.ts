@@ -8,7 +8,7 @@ import { PROTOCOL_VERSION, type BackendMethod, type RevisionDraftVersion, type C
 import type { AIModelPort } from "../src/application/turns/ports/ai-model-port.js"
 import { FakeAiModelAdapter } from "../src/infrastructure/models/fake-ai-model-adapter.js"
 import { serializeVolumePlanningState } from "../src/application/chapters/volume-planning-gate.js"
-import { confirmedVolumeStorylineFixture, openChapterHarness as openBaseChapterHarness, prepareChapterPlanning, waitForTask, waitForRevisionGraphSync } from "./helpers/chapter-coordination-harness.js"
+import { confirmedVolumeStorylineFixture, openChapterHarness as openBaseChapterHarness, prepareChapterPlanning, seedCommittedChapter, waitForTask, waitForRevisionGraphSync } from "./helpers/chapter-coordination-harness.js"
 
 async function openChapterHarness(...args: Parameters<typeof openBaseChapterHarness>) {
   const harness = await openBaseChapterHarness(...args)
@@ -186,6 +186,91 @@ describe("workflow drafts and publication", () => {
       })
       expect(submitted.status).toBe("graph_sync_pending")
       await waitForRevisionGraphSync(harness.facade, harness.projectId, harness.workspaceRootRef, draft.revisionTaskId)
+    } finally {
+      await harness.container.close()
+      await rm(harness.root, { recursive: true, force: true })
+    }
+  }, 30000)
+
+  it("saves a focused working draft before its chapter materials and predecessor are ready", async () => {
+    const harness = await openChapterHarness("Independent working draft")
+    const { projectId, workspaceRootRef, workspace } = harness
+    try {
+      const runtime = harness.container.getCurrentRuntime()!
+      const revisions = runtime.createChapterRevisionService()
+      const heading = "第二章 迟来的信"
+      const synopsisPath = `章节正文/第一卷 待命名/${heading} [剧情梗概].md`
+      const outlinePath = `章节正文/第一卷 待命名/${heading} [剧情细纲].md`
+      const input = { projectId, workspaceRootRef, chapterSequence: 2, heading, body: "主角拆开了迟来的信。", source: "agent" } as const
+      await expect(revisions.startForChapterSequence({ ...input, workingDraftOnly: true })).rejects.toThrow("第 2 章不存在")
+      await workspace.saveSynopsisMarkdown(workspaceRootRef, synopsisPath, `# ${heading} 剧情梗概\n`)
+      await expect(revisions.startForChapterSequence(input)).rejects.toThrow("剧情梗概")
+
+      const first = await revisions.startForChapterSequence({ ...input, workingDraftOnly: true })
+      const second = await revisions.startForChapterSequence({ ...input, workingDraftOnly: true, body: "信里只有一行地址。" })
+      expect(second.revisionTaskId).toBe(first.revisionTaskId)
+      const draft = await revisions.readRevision(second.revisionTaskId)
+      expect(draft).toMatchObject({ chapterSequence: 2, proposedBody: "信里只有一行地址。", status: "editing" })
+      const version = { revisionTaskId: second.revisionTaskId, draftVersionId: second.versionId,
+        requireLatestDraft: true, workspaceRootRef } as const
+      const model = new FakeAiModelAdapter(randomUUID)
+      await expect(runtime.executePublishDraftPipeline({ ...version, projectId, chapterSequence: 2, model })).rejects.toThrow("剧情梗概")
+
+      await workspace.saveSynopsisMarkdown(workspaceRootRef, synopsisPath, `# ${heading} 剧情梗概\n\n主角拆信，发现写信人来自邻城。\n`)
+      await workspace.saveSynopsisMarkdown(workspaceRootRef, outlinePath, `# ${heading} 剧情细纲\n\n- 主角读出地址，决定连夜出城。\n`)
+      await expect(revisions.startForChapterSequence(input)).rejects.toThrow("Publish the preceding chapter")
+      const reviewed = await revisions.review(version, model)
+      await expect(revisions.submit({ ...version, mode: "reviewed", forced: false, reviewId: reviewed.review!.reviewId }))
+        .rejects.toThrow("前一章尚未经过图修订发布为正文")
+      await expect(runtime.executePublishDraftPipeline({ ...version, projectId, chapterSequence: 2, model }))
+        .rejects.toThrow("前一章尚未经过图修订发布为正文")
+      expect(await revisions.readRevision(second.revisionTaskId)).toMatchObject({ decision: "pending", graphSyncStatus: "not_started" })
+      expect(await revisions.list(projectId)).toEqual([])
+      expect(existsSync(join(workspaceRootRef, draft.publishPath!))).toBe(false)
+    } finally {
+      await harness.container.close()
+      await rm(harness.root, { recursive: true, force: true })
+    }
+  }, 30000)
+
+  it("rechecks chapter materials and the preceding publication before committing synchronized content", async () => {
+    const harness = await openChapterHarness("Publication gate recheck")
+    const { projectId, workspaceRootRef, workspace } = harness
+    try {
+      const runtime = harness.container.getCurrentRuntime()!
+      const revisions = runtime.createChapterRevisionService()
+      const predecessor = await seedCommittedChapter(harness)
+      const precedingPath = (await revisions.read(projectId, predecessor.chapterId)).publishPath
+      const precedingMarkdown = await workspace.readMarkdown(workspaceRootRef, precedingPath)
+      const heading = "第二章 迟来的信"
+      const synopsisPath = `章节正文/第一卷 待命名/${heading} [剧情梗概].md`
+      const outlinePath = `章节正文/第一卷 待命名/${heading} [剧情细纲].md`
+      const outlineMarkdown = `# ${heading} 剧情细纲\n\n- 主角读出地址，决定连夜出城。\n`
+      await workspace.saveSynopsisMarkdown(workspaceRootRef, synopsisPath, `# ${heading} 剧情梗概\n\n主角拆信，发现写信人来自邻城。\n`)
+      await workspace.saveSynopsisMarkdown(workspaceRootRef, outlinePath, outlineMarkdown)
+      const draft = await revisions.startForChapterSequence({
+        projectId, workspaceRootRef, chapterSequence: 2, heading, body: "主角拆开了迟来的信。", source: "agent", workingDraftOnly: true,
+      })
+      const version = { revisionTaskId: draft.revisionTaskId, draftVersionId: draft.versionId,
+        requireLatestDraft: true, workspaceRootRef } as const
+      const reviewed = await revisions.review(version, new FakeAiModelAdapter(randomUUID))
+      const prepared = await revisions.submit({ ...version, mode: "reviewed", forced: false, reviewId: reviewed.review!.reviewId })
+      expect(prepared.status).toBe("graph_sync_pending")
+      const graphSyncTaskId = prepared.graphSyncTaskId!
+      await runtime.taskScopes.create({ projectId, taskId: graphSyncTaskId, turnId: randomUUID(), scopeId: randomUUID(),
+        kind: "revision", status: "completed", reason: "test_graph_sync_completed", configSnapshot: {}, promptSnapshot: {}, createdAtMs: Date.now() })
+
+      await workspace.removeSynopsisMarkdown(workspaceRootRef, outlinePath)
+      await expect(revisions.completeGraphSync(graphSyncTaskId)).rejects.toThrow("剧情细纲")
+      await workspace.saveSynopsisMarkdown(workspaceRootRef, outlinePath, outlineMarkdown)
+      await workspace.archivePublishedChapter(workspaceRootRef, precedingPath)
+      await expect(revisions.completeGraphSync(graphSyncTaskId)).rejects.toThrow("前一章尚未经过图修订发布为正文")
+      expect(await revisions.list(projectId)).toHaveLength(1)
+      expect(existsSync(join(workspaceRootRef, prepared.publishPath!))).toBe(false)
+
+      await workspace.publishChapter(workspaceRootRef, precedingPath, precedingMarkdown)
+      expect(await revisions.completeGraphSync(graphSyncTaskId)).toMatchObject({ status: "completed" })
+      expect((await revisions.list(projectId)).map((chapter) => chapter.sequence)).toEqual([1, 2])
     } finally {
       await harness.container.close()
       await rm(harness.root, { recursive: true, force: true })

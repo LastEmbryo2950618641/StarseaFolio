@@ -856,40 +856,46 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
   const [contextUsageOpen, setContextUsageOpen] = useState(false)
   const loadedCatalogSigRef = useRef("")
   const appliedDraftRestoreRef = useRef<Props["draftRestore"]>(undefined)
+  const isMinimal = props.footerCollapse === "minimal"
+  const hideChrome = props.compact === true || isMinimal
 
   useLayoutEffect(() => {
     const input = props.inputRef.current
     if (input === null) return
+    const nativeSizing = CSS.supports("field-sizing", "content")
     let frame = 0
-    const fitContent = (): void => {
-      // Reset before measuring so deleting text also shrinks the input.
-      // CSS caps tall drafts while the footer remains anchored below the thread.
-      input.style.overflowY = "hidden"
-      input.style.height = "0px"
-      if (input.value.length > 0) input.style.height = `${String(input.scrollHeight)}px`
-      input.style.overflowY = input.value.length > 0 && input.scrollHeight > input.clientHeight ? "auto" : "hidden"
-    }
-    // Coalesce rapid keystrokes onto one layout pass so typing stays ahead of measure.
     const scheduleFit = (): void => {
       if (frame !== 0) return
       frame = window.requestAnimationFrame(() => {
         frame = 0
-        fitContent()
+        if (!nativeSizing) {
+          // Older WebViews need a measurement pass to shrink as well as grow.
+          const scrollTop = input.scrollTop
+          input.style.height = "0px"
+          if (input.value.length > 0) input.style.height = `${String(input.scrollHeight)}px`
+          input.scrollTop = scrollTop
+        }
+        // The browser scrolls to the caret, which can still be in the floating button's area.
+        // At the end of an active edit, scroll through the reserved bottom padding too.
+        if (hideChrome && document.activeElement === input && input.selectionStart === input.value.length) {
+          input.scrollTop = input.scrollHeight - input.clientHeight
+        }
+        width = input.offsetWidth
+        height = input.offsetHeight
       })
     }
+    let width = input.offsetWidth
+    let height = input.offsetHeight
     scheduleFit()
-    let width = input.clientWidth
     const observer = new ResizeObserver(() => {
-      if (input.clientWidth === width) return
-      width = input.clientWidth
-      scheduleFit()
+      if (input.offsetWidth !== width || input.offsetHeight !== height) scheduleFit()
     })
     observer.observe(input)
     return () => {
       if (frame !== 0) window.cancelAnimationFrame(frame)
       observer.disconnect()
     }
-  }, [draft, props.compact, props.footerCollapse, props.inputRef])
+  }, [draft, hideChrome, props.inputRef])
 
   useEffect(() => {
     if (bookIdeaPrompts.length < 2) return
@@ -989,10 +995,6 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
     if (current.length > 0 && !catalogModels.includes(current)) return [current, ...catalogModels]
     return catalogModels
   })()
-
-  const footerCollapse = props.footerCollapse ?? "full"
-  const isMinimal = footerCollapse === "minimal"
-  const hideChrome = props.compact === true || isMinimal
 
   const modelControls = <div className="creation-desk-model-quick" data-testid="creation-desk-model-quick">
         <label><span>模型</span>

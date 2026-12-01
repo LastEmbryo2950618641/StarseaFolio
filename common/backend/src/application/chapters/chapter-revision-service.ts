@@ -44,7 +44,7 @@ export type ChapterRevisionServiceDependencies = Readonly<{
   commit: ScopeCommitRepository
   revisions: ChapterRevisionRepository
   draftVersions: SqliteRevisionDraftVersionRepository
-  chapterSynopsis: Pick<ChapterSynopsisService, "getWorkflowGate" | "restageChapter" | "recordDraftVersionState">
+  chapterSynopsis: Pick<ChapterSynopsisService, "findPlanningHeading" | "getWorkflowGate" | "restageChapter" | "recordDraftVersionState">
   chapterIndex: {
     list(projectId: ProjectId): Promise<readonly ChapterIndexRecord[]>
     find(projectId: ProjectId, chapterId: string): Promise<ChapterIndexRecord | undefined>
@@ -160,13 +160,17 @@ export class ChapterRevisionService {
     volumeFolderName?: string
     source: "agent" | "manual" | "workflow"
     messageId?: string
+    /** 仅允许保存到已有焦点章；不改变正式发布的前置条件。 */
+    workingDraftOnly?: boolean
   }>): Promise<RevisionDraftVersion> {
     if (!Number.isSafeInteger(input.chapterSequence) || input.chapterSequence < 1) {
       throw new RevisionInvalidStateError("Chapter sequence must be a positive integer")
     }
-    await this.assertChapterWorkflowGate(input.projectId, input.workspaceRootRef, input.chapterSequence)
-    if (input.chapterSequence > await this.dependencies.chapterIndex.nextSequence(input.projectId)) {
-      throw new RevisionInvalidStateError("Publish the preceding chapter before drafting the next chapter")
+    if (input.workingDraftOnly !== true) {
+      await this.assertChapterWorkflowGate(input.projectId, input.workspaceRootRef, input.chapterSequence)
+      if (input.chapterSequence > await this.dependencies.chapterIndex.nextSequence(input.projectId)) {
+        throw new RevisionInvalidStateError("Publish the preceding chapter before drafting the next chapter")
+      }
     }
     const index = (await this.dependencies.chapterIndex.list(input.projectId)).find((chapter) => chapter.sequence === input.chapterSequence)
     let revision: ChapterRevision | undefined
@@ -174,12 +178,15 @@ export class ChapterRevisionService {
       revision = await this.start({
         ...input, chapterId: index.chapterId, baseSourceId: index.currentSourceId,
         inputMode: input.source === "manual" ? "direct" : "agent",
-      })
+      }, { workingDraftOnly: input.workingDraftOnly === true })
     } else {
       revision = (await this.dependencies.revisions.listUnpublished(input.projectId))
         .find((draft) => draft.chapterSequence === input.chapterSequence)
     }
     if (revision === undefined) {
+      if (input.workingDraftOnly === true && await this.dependencies.chapterSynopsis.findPlanningHeading(input) === undefined) {
+        throw new RevisionInvalidStateError(`第 ${String(input.chapterSequence)} 章不存在，不能保存工作草稿`)
+      }
       const revisionTaskId = this.dependencies.createId()
       const scopeId = this.dependencies.createId()
       const proposedSourceId = await this.dependencies.idAllocator.next(input.projectId, "source")
@@ -306,10 +313,10 @@ export class ChapterRevisionService {
     heading: string
     body: string
     inputMode?: "direct" | "agent"
-  }>): Promise<ChapterRevision> {
+  }>, options?: Readonly<{ workingDraftOnly?: boolean }>): Promise<ChapterRevision> {
     const current = await this.requireCurrentChapter(input.projectId, input.chapterId)
     const chapterSequence = (await this.dependencies.chapterIndex.find(input.projectId, input.chapterId))?.sequence
-    if (chapterSequence !== undefined) {
+    if (chapterSequence !== undefined && options?.workingDraftOnly !== true) {
       await this.assertChapterWorkflowGate(input.projectId, input.workspaceRootRef, chapterSequence)
     }
     const inflight = await this.dependencies.revisions.findActiveForChapter(input.projectId, input.chapterId)
@@ -755,9 +762,7 @@ export class ChapterRevisionService {
       }
     }
     if (isFinalized(revision)) return toPublicRevision(revision)
-    if (revision.chapterSequence !== undefined) {
-      await this.assertChapterWorkflowGate(revision.projectId, input.workspaceRootRef, revision.chapterSequence)
-    }
+    await this.assertPublicationWorkflowGate(revision, input.workspaceRootRef)
     const canResume = revision.decision === "submit"
       && (
         isContentCommitState(revision.status)
@@ -917,11 +922,6 @@ export class ChapterRevisionService {
     if (revision === undefined) return undefined
     if (revision.status === "completed") return toPublicRevision(revision)
     if (revision.decision !== "submit" || revision.status === "retired") return undefined
-    if (revision.chapterSequence !== undefined) {
-      const root = workspaceRootRef ?? this.dependencies.workspaceRootRef
-      if (root === undefined) throw new RevisionInvalidStateError("Workspace is required to validate the chapter workflow")
-      await this.assertChapterWorkflowGate(revision.projectId, root, revision.chapterSequence)
-    }
     const graphTask = await this.dependencies.taskScopes.findTask(graphSyncTaskId)
     if (graphTask?.status !== "completed") throw new RevisionInvalidStateError("Graph synchronization has not completed")
     const contentTask = await this.dependencies.taskScopes.findTask(revision.revisionTaskId)
@@ -1040,6 +1040,7 @@ export class ChapterRevisionService {
   private async finishPublication(revisionTaskId: string, workspaceRootRef: string): Promise<ChapterRevision> {
     const revision = await this.requireRevision(revisionTaskId)
     if (revision.status === "completed") return toPublicRevision(revision)
+    await this.assertPublicationWorkflowGate(revision, workspaceRootRef)
     await this.assertPublicationBase(revision)
     await this.ensureFinalization(revision)
     await this.dependencies.revisions.updateState({
@@ -1102,6 +1103,21 @@ export class ChapterRevisionService {
     const chapter = await this.dependencies.documents.findCurrentChapter(projectId, chapterId)
     if (chapter === undefined) throw new ChapterNotFoundError(chapterId)
     return chapter
+  }
+
+  private async assertPublicationWorkflowGate(revision: StoredChapterRevision, workspaceRootRef: string): Promise<void> {
+    const { projectId, chapterId } = revision
+    const sequence = revision.chapterSequence ?? (await this.dependencies.chapterIndex.find(projectId, chapterId))?.sequence
+    if (sequence === undefined) throw new RevisionInvalidStateError("章节序号缺失，无法校验发布顺序")
+    await this.assertChapterWorkflowGate(projectId, workspaceRootRef, sequence)
+    if (sequence <= 1) return
+    const preceding = (await this.dependencies.chapterIndex.list(projectId)).find((entry) => entry.sequence === sequence - 1)
+    const official = preceding === undefined ? undefined : await this.dependencies.documents.findCurrentChapter(projectId, preceding.chapterId)
+    const publishedMarkdown = official === undefined ? ""
+      : await this.dependencies.workspace.readMarkdown(workspaceRootRef, official.publishPath).catch(() => "")
+    if (publishedMarkdown.trim().length === 0) {
+      throw new RevisionInvalidStateError("前一章尚未经过图修订发布为正文，不能发布本章")
+    }
   }
 
   private async assertChapterWorkflowGate(

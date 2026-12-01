@@ -35,10 +35,10 @@ function setup() {
       ...(input.title === undefined ? {} : { workDisplayName: input.title }),
       ...(input.description === undefined ? {} : { workDescription: input.description }),
     })),
-    writeSynopsis: vi.fn(async (input) => ({
-      markdown: input.markdown,
-      charCount: input.markdown.replace(/\s+/gu, "").length,
-    })),
+    writeSynopsis: vi.fn(async (input) => {
+      const markdown = input.markdown ?? "# 梗概\n\n新句"
+      return { markdown, charCount: markdown.replace(/\s+/gu, "").length }
+    }),
     writeOutline: vi.fn(async (input) => (
       input.mode === "patch"
         ? { mode: "patch" as const, ops: input.ops ?? [], ...(input.baseDigest === undefined ? {} : { baseDigest: input.baseDigest }) }
@@ -183,11 +183,12 @@ describe("synopsis workflow progressive disclosure", () => {
     expect(await execute({
       name: "write_synopsis",
       action: "invoke",
-      arguments: JSON.stringify({ markdown: "# 梗概\n\n内容" }),
-    })).toMatchObject({ status: "synopsis_written", result: { markdown: "# 梗概\n\n内容" } })
+      arguments: JSON.stringify({ markdown: "# 梗概\r\n\r\n内容\r\n" }),
+    })).toMatchObject({ status: "synopsis_written", result: { markdown: "# 梗概\n\n内容\n" } })
     expect(callbacks.writeSynopsis).toHaveBeenCalledWith({
       ...context,
-      markdown: "# 梗概\n\n内容",
+      mode: "full",
+      markdown: "# 梗概\n\n内容\n",
     })
 
     await describeTool("write_outline")
@@ -225,6 +226,40 @@ describe("synopsis workflow progressive disclosure", () => {
       status: "draft_written",
       result: { body: "第二块正文", chunk: { done: true } },
     })
+  })
+
+  it.each([{}, { baseDigest: "current-digest" }])("forwards exact synopsis patch arguments after describe: %o", async (optional) => {
+    const { execute, callbacks, describeTool } = setup()
+    const args = { mode: "patch", ops: [{ oldText: " 旧句\n", newText: "" }], ...optional }
+    const request = { name: "write_synopsis", action: "invoke", arguments: JSON.stringify(args) } as const
+    expect(await execute(request)).toMatchObject({ code: "describe_required" })
+    expect(await describeTool("write_synopsis")).toMatchObject({
+      parameters: {
+        mode: expect.stringContaining("patch"),
+        markdown: expect.stringContaining("full"),
+        ops: expect.stringContaining("oldText"),
+        baseDigest: expect.stringContaining("digest"),
+      },
+      writingGuide: expect.stringContaining("局部修订已有梗概"),
+    })
+    expect(await execute(request)).toMatchObject({ status: "synopsis_written", result: { markdown: "# 梗概\n\n新句" } })
+    expect(callbacks.writeSynopsis).toHaveBeenCalledExactlyOnceWith({ ...context, ...args })
+  })
+
+  it.each([
+    { mode: "other", markdown: "梗概" },
+    { mode: "patch", ops: [] },
+    { mode: "patch", ops: [{ oldText: "", newText: "新句" }] },
+    { mode: "patch", ops: [{ oldText: "旧句" }] },
+    { mode: "patch", ops: [{ oldText: "旧句", newText: "新句" }], baseDigest: " " },
+    { mode: "patch", ops: [{ oldText: "旧句", newText: "新句" }], chapterSequence: 8 },
+  ])("rejects invalid synopsis writes before calling the callback: %o", async (args) => {
+    const { execute, callbacks, describeTool } = setup()
+    await describeTool("write_synopsis")
+    expect(await execute({
+      name: "write_synopsis", action: "invoke", arguments: JSON.stringify(args),
+    })).toMatchObject({ status: "error", code: "tool_failed" })
+    expect(callbacks.writeSynopsis).not.toHaveBeenCalled()
   })
 
   it("describes and invokes edit_draft", async () => {

@@ -154,7 +154,38 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(result.scope).toEqual({ outline: "patch" })
   })
 
-  it.each([null, '{"synopsis":', '{"draft":"invalid"}'])("retries invalid write-scope output %s", async (content) => {
+  it("preserves chapter readiness in classification and accepts the review-only route", async () => {
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>()
+      .mockResolvedValueOnce({ content: '{"reviewCompose":true}' })
+      .mockResolvedValueOnce({ content: '{}' })
+    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+      { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
+    const context = {
+      message: "这三份材料已经够了，直接做最终检查。",
+      recentMessages: [],
+      chapterSequence: 2,
+      focusKind: "plot_synopsis",
+      businessStage: "new-chapter" as const,
+      synopsisReady: true,
+      outlineReady: true,
+      draftReady: true,
+      proceedMode: "precise",
+      chapterAutomation: false,
+      requireComposeConfirmation: true as const,
+    }
+
+    const result = await adapter.classifyDiscussTurn(context)
+    expect(result.scope).toEqual({ reviewCompose: true })
+    expect(complete.mock.calls[0]?.[0].messages[1]?.content).toContain('`businessStage="new-chapter"`')
+    expect(JSON.parse(complete.mock.calls[0]?.[0].messages[2]?.content ?? "{}")).toMatchObject({
+      businessStage: "new-chapter", synopsisReady: true, outlineReady: true, draftReady: true,
+    })
+
+    await adapter.classifyDiscussTurn({ ...context, draftReady: false })
+    expect(JSON.parse(complete.mock.calls[1]?.[0].messages[2]?.content ?? "{}")).toMatchObject({ draftReady: false })
+  })
+
+  it.each([null, '{"synopsis":', '{"draft":"invalid"}', '{"reviewCompose":false}'])("retries invalid write-scope output %s", async (content) => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>()
       .mockResolvedValueOnce({ content, usage: { prompt_tokens: 10, completion_tokens: 2 } })
       .mockResolvedValueOnce({ content: '{"synopsis":"rewrite","outline":"rewrite","draft":"write"}', usage: { prompt_tokens: 12, completion_tokens: 8 } })

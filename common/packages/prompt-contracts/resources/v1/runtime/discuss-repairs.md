@@ -6,11 +6,11 @@
 
 ## synopsis-missing
 
-当前剧情梗概缺失或仍是占位内容：本轮只写 synopsisBody，不得输出 outlineBody/bodyEdits 或正文。给出符合用户当前诉求的后续选项；不能要求用户使用固定口令确认梗概。
+当前剧情梗概缺失或仍是占位内容。根据本轮授权决定是否补齐梗概。已有细纲或草稿可作为依据。遵守正式推演入口的前置门禁。
 
 ## outline-missing
 
-当前剧情梗概已存在：须按 synopsis-to-outline-guide，合并「用户本次要求 + 梗概」写细纲，禁止只对着梗概扩写。梗概确认按钮只是便捷选项，不是门禁。用户明确要求提取、补全或继续写细纲时，本轮应输出合格 outlineBody（引导见 synopsis-to-outline-guide §3：必填章定位/分场/信息边界/风险待决；不适用节写「本节：无」；须含相对梗概的增量，禁止同构扩写；用户合同∪梗概事件须被分场覆盖），尊重用户这轮具体要求，不要要求固定确认说法或重复询问。细纲尚未写入前不要输出正文草稿。
+当前细纲缺失或仍是占位内容。获准补写时按 synopsis-to-outline-guide 结合本章要求和现有材料，形成可执行的场景增量。正式推演入口仍检查前置材料。
 
 ## title-alignment-auto
 
@@ -122,13 +122,11 @@ toolRequest 必须单独使用 outcome=continue，不能与 request_read 同回�
 
 ## synopsis-required
 
-【剧情梗概必交】用户要求写入当前焦点第{{chapterSequence}}章剧情梗概，但当前文件仍是空占位。本轮必须在 synopsisBody 提交完整、非空的梗概 Markdown；assistantMessage、暂存区、细纲或正文都不能代替。不得声称已写入，也不得推进细纲或草稿。
-请直接返回结构化 synopsisBody，不要再 request_read 或继续规划后续章节。
+【剧情梗概检查】当前焦点第{{chapterSequence}}章的梗概为空或占位。只有本轮写入范围明确授权梗概时才提交完整非空 Markdown；不能用其他材料代替。根据本轮授权处理需要的产物，不声称未实际发生的写入。
 
 ## outline-required
 
-【剧情细纲必交】用户已要求为当前焦点第{{chapterSequence}}章写入细纲，但文件仍为空。必须在 outlineBody 提交完整、非空的细纲 Markdown；assistantMessage、暂存区或正文草稿都不能代替。不得声称已写入，也不得推进正文草稿。
-请直接返回结构化 outlineBody，不要再 request_read 或继续规划后续章节。
+【剧情细纲检查】当前焦点第{{chapterSequence}}章的细纲为空或占位。只有本轮写入范围明确授权细纲时才提交完整非空 Markdown；不能用其他材料代替。根据本轮授权处理需要的产物，不声称未实际发生的写入。
 
 ## draft-required
 

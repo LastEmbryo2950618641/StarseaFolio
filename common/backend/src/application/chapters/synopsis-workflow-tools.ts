@@ -151,7 +151,12 @@ export type SynopsisEditDraftResult = SynopsisWorkflowToolResult & Readonly<{
   appliedCount: number
   notices: readonly string[]
 }>
-export type SynopsisWriteSynopsisInput = SynopsisToolContext & Readonly<{ markdown: string }>
+export type SynopsisWriteSynopsisInput = SynopsisToolContext & Readonly<{
+  mode?: "full" | "patch"
+  markdown?: string
+  ops?: readonly SynopsisEditDraftOp[]
+  baseDigest?: string
+}>
 export type SynopsisWriteSynopsisResult = Readonly<{ markdown: string; charCount: number }>
 export type SynopsisWriteOutlineInput = SynopsisToolContext & Readonly<{
   mode?: "full" | "patch"
@@ -270,7 +275,10 @@ const descriptions = {
   },
   write_synopsis: {
     parameters: {
+      mode: renderRuntimePrompt("discuss-tools", "write-synopsis-parameter-mode"),
       markdown: renderRuntimePrompt("discuss-tools", "write-synopsis-parameter-markdown"),
+      ops: renderRuntimePrompt("discuss-tools", "write-synopsis-parameter-ops"),
+      baseDigest: renderRuntimePrompt("discuss-tools", "write-synopsis-parameter-base-digest"),
     },
     writingGuide: renderRuntimePrompt("discuss-tools", "write-synopsis-guide"),
   },
@@ -549,12 +557,20 @@ function requiredTargetStage(args: Record<string, unknown>): "synopsis" | "outli
   return value
 }
 
-function requiredOutlineWriteMode(args: Record<string, unknown>): "full" | "patch" {
-  const value = args.mode
-  if (value !== "full" && value !== "patch") {
+function planningWriteArguments(raw: string | undefined): Omit<SynopsisWriteOutlineInput, keyof SynopsisToolContext> {
+  const args = parseArguments(raw, ["mode", "markdown", "ops", "baseDigest"])
+  const mode = args.mode === undefined ? "full" : args.mode
+  if (mode !== "full" && mode !== "patch") {
     throw new Error('mode 必须为 "full" 或 "patch"')
   }
-  return value
+  if (mode === "patch") {
+    return {
+      mode,
+      ops: requiredDraftEditOps(args.ops),
+      ...(args.baseDigest === undefined ? {} : { baseDigest: requiredText(args, "baseDigest") }),
+    }
+  }
+  return { mode, markdown: requiredMarkdownBody(args, "markdown") }
 }
 
 function requiredBoolean(args: Record<string, unknown>, key: string): boolean {
@@ -698,34 +714,14 @@ export async function executeSynopsisTool(input: Readonly<{
       return { ...envelope, status: "work_metadata_updated", result }
     }
     if (request.name === "write_synopsis") {
-      const args = parseArguments(request.arguments, ["markdown"])
       if (callbacks.writeSynopsis === undefined) throw new Error("写入梗概工具不可用")
-      const result = await callbacks.writeSynopsis({
-        ...context,
-        markdown: requiredMarkdownBody(args, "markdown"),
-      })
+      const result = await callbacks.writeSynopsis({ ...context, ...planningWriteArguments(request.arguments) })
       context.signal?.throwIfAborted()
       return { ...envelope, status: "synopsis_written", result }
     }
     if (request.name === "write_outline") {
-      const args = parseArguments(request.arguments, ["mode", "markdown", "ops", "baseDigest"])
       if (callbacks.writeOutline === undefined) throw new Error("写入细纲工具不可用")
-      const mode = args.mode === undefined ? "full" : requiredOutlineWriteMode(args)
-      if (mode === "patch") {
-        const result = await callbacks.writeOutline({
-          ...context,
-          mode: "patch",
-          ops: requiredDraftEditOps(args.ops),
-          ...(args.baseDigest === undefined ? {} : { baseDigest: requiredText(args, "baseDigest") }),
-        })
-        context.signal?.throwIfAborted()
-        return { ...envelope, status: "outline_written", result }
-      }
-      const result = await callbacks.writeOutline({
-        ...context,
-        mode: "full",
-        markdown: requiredMarkdownBody(args, "markdown"),
-      })
+      const result = await callbacks.writeOutline({ ...context, ...planningWriteArguments(request.arguments) })
       context.signal?.throwIfAborted()
       return { ...envelope, status: "outline_written", result }
     }

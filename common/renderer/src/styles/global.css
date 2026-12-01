@@ -6782,33 +6782,6 @@ a.project-rail-download {
   margin: 0 -24px 2px;
   height: 12px;
 }
-.creation-desk-composer.is-minimal {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  width: min(760px, 100%);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--bg-input);
-  overflow: visible;
-}
-.creation-desk-composer.is-minimal textarea {
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 36px;
-  max-height: min(200px, 40dvh);
-  padding: 8px 12px;
-  line-height: 20px;
-  resize: none;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  overflow-x: hidden;
-}
-.creation-desk-composer.is-minimal .creation-desk-composer-actions {
-  flex: 0 0 auto;
-  padding: 4px 8px 4px 0;
-  justify-content: flex-end;
-}
 .creation-desk-control-stack {
   width: min(760px, 100%);
   margin: 0 auto 8px;
@@ -7374,9 +7347,11 @@ a.project-rail-download {
   min-width: 0;
   min-height: 72px;
   max-height: min(200px, 40dvh);
+  field-sizing: content;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   overflow-x: hidden;
+  overflow-y: auto;
   resize: none;
   border: 0;
   padding: 14px 16px 8px;
@@ -7399,13 +7374,39 @@ a.project-rail-download {
   width: 100%;
   margin: 0;
 }
+.creation-desk-composer:is(.is-minimal, .is-compact) {
+  --composer-action-height: 32px;
+  --composer-action-bottom: 4px;
+  --composer-scrollbar-width: 8px;
+  --composer-bottom-space: calc(var(--composer-action-height) + var(--composer-action-bottom) + 4px);
+  position: relative;
+}
+.creation-desk-composer:is(.is-minimal, .is-compact) textarea {
+  padding: 8px 12px var(--composer-bottom-space);
+  min-height: calc(8px + 20px + var(--composer-bottom-space));
+  line-height: 20px;
+  border-radius: inherit;
+  scrollbar-gutter: stable;
+}
 .creation-desk-composer.is-compact textarea {
-  min-height: 56px;
-  padding: 10px 12px 6px;
   font-size: 12px;
 }
-.creation-desk-composer.is-compact .creation-desk-composer-actions {
-  padding: 0 8px 8px;
+.creation-desk-composer:is(.is-minimal, .is-compact) textarea::-webkit-scrollbar {
+  width: var(--composer-scrollbar-width);
+}
+.creation-desk-composer:is(.is-minimal, .is-compact) textarea::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: var(--text-faint) padding-box;
+}
+.creation-desk-composer:is(.is-minimal, .is-compact) .creation-desk-composer-actions {
+  position: absolute;
+  inset-inline-end: calc(var(--composer-scrollbar-width) + 4px);
+  bottom: var(--composer-action-bottom);
+  padding: 0;
+}
+.creation-desk-composer:is(.is-minimal, .is-compact) .creation-desk-composer-actions > button {
+  height: var(--composer-action-height);
 }
 .creation-desk-model-quick {
   display: flex;

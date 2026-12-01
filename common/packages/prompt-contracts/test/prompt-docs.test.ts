@@ -48,6 +48,9 @@ describe("canonical compose stage", () => {
     expect(discussion).toContain("write_synopsis")
     expect(discussion).toContain("write_outline")
     expect(discussion).toContain("write_draft")
+    expect(discussion).toContain("复用符合要求的材料")
+    expect(discussion).toContain("只读终审")
+    expect(discussion).not.toContain("write_synopsis → write_outline → write_draft")
     expect(discussion).not.toContain("输出 JSON：顶层含")
 
     const legacyDraft = readResource("resources/v1/prompt-docs/stages/03-draft.md")
@@ -65,8 +68,15 @@ describe("canonical compose stage", () => {
       for (const id of skills) {
         expect(stagePromptDocForPrompt(id)?.resourcePath).toBe(composePath)
         const section = extractPromptDocSection(document, `skill:${id}`)
-        if (["plot-synopsis", "user-to-synopsis", "synopsis-to-outline"].includes(id)) {
-          expect(section).toMatch(/完整构思[^\n]*同一讨论循环/u)
+        if (id === "plot-synopsis") {
+          expect(section).toContain("完整构思可复用已有草稿")
+        } else if (id === "user-to-synopsis") {
+          expect(section).toContain("完整构思复用有效细纲与草稿")
+        } else if (id === "synopsis-to-outline") {
+          expect(section).toContain("作者有成稿或明确分场时")
+        } else if (id === "starsea-writing") {
+          expect(section).toContain("按本章需求处理梗概、细纲和草稿")
+          expect(section).toContain("独立终审完成后，由用户确认对应草稿")
         } else {
           expect(section).toBe(extractPromptDocSection(legacy, `skill:${id}`))
         }

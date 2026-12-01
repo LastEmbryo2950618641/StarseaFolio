@@ -31,6 +31,16 @@ describe("discuss provider tools", () => {
       expect(properties.arguments).toBeUndefined()
       expect(properties.action).toBeDefined()
     }
+    const synopsis = DISCUSS_PROVIDER_TOOLS.find((item) => item.function.name === "write_synopsis")!
+    expect(synopsis.function.parameters).toMatchObject({
+      required: ["action"],
+      properties: {
+        mode: { enum: ["full", "patch"] },
+        markdown: { type: "string" },
+        ops: { type: "array", items: { required: ["oldText", "newText"] } },
+        baseDigest: { type: "string" },
+      },
+    })
     const draft = DISCUSS_PROVIDER_TOOLS.find((item) => item.function.name === "write_draft")!
     const draftProps = (draft.function.parameters as { properties: Record<string, unknown> }).properties
     expect(draftProps.body).toBeDefined()
@@ -49,6 +59,14 @@ describe("parseDiscussNativeToolCall", () => {
     }))).toEqual({
       action: "invoke",
       arguments: JSON.stringify({ body: "正文段落", heading: "开端" }),
+    })
+  })
+
+  it("accepts flat write_synopsis patch fields", () => {
+    const args = { mode: "patch", ops: [{ oldText: "旧段落", newText: "新段落" }], baseDigest: "synopsis-digest" }
+    expect(parseDiscussNativeToolCall("write_synopsis", JSON.stringify({ action: "invoke", ...args }))).toEqual({
+      action: "invoke",
+      arguments: JSON.stringify(args),
     })
   })
 

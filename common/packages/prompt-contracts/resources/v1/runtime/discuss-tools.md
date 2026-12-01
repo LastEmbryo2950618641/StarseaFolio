@@ -22,15 +22,15 @@
 
 ## write-synopsis-guide
 
-【write_synopsis】写入**当前焦点章**完整梗概 Markdown。markdown 为整份梗概正文（可含标题行）。完整构思时须在同一讨论循环内按序：先 write_synopsis，再 write_outline，再 write_draft；一次只 invoke 一个工具。invoke 前在思考通道做构思自检与去 AI 味回读。未获 writeScope 授权时不要调用。不要再用 `<compose-synopsis>` 标签交付。
+【write_synopsis】写入**当前焦点章**梗概。首次写入或整份重写用 mode=full（默认），提供完整 markdown（可含标题行）。局部修订已有梗概用 mode=patch，先读取当前梗概，再提供 1–20 对 oldText/newText；oldText 须在当前梗概中逐字唯一命中，删除时 newText 为空，可选 baseDigest 防止版本冲突。根据本轮授权、已有材料和拟写内容选择何时更新梗概；已有可用梗概可直接复用。一次只 invoke 一个工具。invoke 前在思考通道做构思自检与去 AI 味回读。未获 writeScope 授权时不要调用。不要再用 `<compose-synopsis>` 标签交付。
 
 ## write-outline-guide
 
-【write_outline】写入**当前焦点章**细纲。mode 默认 full：提供完整 markdown。mode=patch：提供 ops（1–20 对 oldText/newText，oldText 须在当前细纲唯一命中；删除时 newText 为空），可选 baseDigest。完整构思时须先成功 write_synopsis（若本轮授权梗概），再本工具，再 write_draft。局部细纲修订只用 mode=patch，不要再用 `<compose-outline-patch>`。未获授权不要调用。
+【write_outline】写入**当前焦点章**细纲。mode 默认 full：提供完整 markdown。mode=patch：提供 ops（1–20 对 oldText/newText，oldText 须在当前细纲唯一命中；删除时 newText 为空），可选 baseDigest。根据本轮授权、已有材料和场景设计决定是否写入细纲。局部修订先读取现有细纲，再用 mode=patch。不要再用 `<compose-outline-patch>`。未获授权不要调用。
 
 ## write-draft-guide
 
-【write_draft】追加**当前焦点章**完整草稿版本。body 为小说正文；可选 heading（不含「第N章」前缀）。完整构思时须在 write_synopsis → write_outline 之后调用。宿主会追加草稿版本，不覆盖历史。整章新写／重写走本工具或 chapter_workflow；已有草稿的局部改用 edit_draft。若目标正文超过 1200 字或曾因工具 JSON 截断失败，优先用 `mode=chunk`，每块约 800–1200 字，`chunkIndex` 从 0 递增，累计达到本轮字数范围后再设 `done=true`；heading 仅第一块可带。若提交的整稿不足下限，宿主可把它作为第 0 块暂存。收到暂存回执后，按回执指定序号续写，body 只写新增正文，不重交前文；只有 `draft_written` 表示完整稿已保存。原生调用时把 `action`/`body`/`mode`/`chunkIndex`/`done` 放在顶层字段，不要再套一层 `arguments` JSON 字符串。直接遵循宿主提供的 `outline-to-draft` 正文草稿指南，不用 `load_skill` 请求该指南。不要再用 `<compose-draft>` 标签交付。
+【write_draft】追加**当前焦点章**完整草稿版本。body 为小说正文；可选 heading（不含「第N章」前缀）。根据本轮授权和所需材料决定何时写草稿。已有可用规划可直接复用；缺少必要材料时先读取或按授权补齐。宿主会追加草稿版本，不覆盖历史。整章新写／重写走本工具或 chapter_workflow；已有草稿的局部改用 edit_draft。若目标正文超过 1200 字或曾因工具 JSON 截断失败，优先用 `mode=chunk`，每块约 800–1200 字，`chunkIndex` 从 0 递增，累计达到本轮字数范围后再设 `done=true`；heading 仅第一块可带。若提交的整稿不足下限，宿主可把它作为第 0 块暂存。收到暂存回执后，按回执指定序号续写，body 只写新增正文，不重交前文；只有 `draft_written` 表示完整稿已保存。原生调用时把 `action`/`body`/`mode`/`chunkIndex`/`done` 放在顶层字段，不要再套一层 `arguments` JSON 字符串。直接遵循宿主提供的 `outline-to-draft` 正文草稿指南，不用 `load_skill` 请求该指南。不要再用 `<compose-draft>` 标签交付。
 
 ## edit-draft-guide
 
@@ -102,11 +102,11 @@
 
 ## write-synopsis-definition
 
-写入当前焦点章完整梗概 Markdown，供宿主校验后落盘。
+写入当前焦点章完整梗概 Markdown，或用 mode=patch 局部修订，供宿主校验后落盘。
 
 ## write-synopsis-scenario
 
-本轮获准写/改梗概时；完整构思须先调用本工具，再 write_outline、write_draft。
+本轮获准新写、整份重写或局部修订梗概，且现有梗概不足以满足本轮任务时。
 
 ## write-outline-definition
 
@@ -114,7 +114,7 @@
 
 ## write-outline-scenario
 
-本轮获准写/改细纲或局部修订细纲时；完整构思在 write_synopsis 之后调用。
+本轮获准写或改细纲，且需要补充或调整场景安排时。
 
 ## write-draft-definition
 
@@ -122,7 +122,7 @@
 
 ## write-draft-scenario
 
-本轮获准写整章草稿时；完整构思在 write_outline 之后调用。已有草稿局部改用 edit_draft。
+本轮获准新写或重写整章草稿，且所需的章节材料已准备好时。已有草稿局部修订用 edit_draft。
 
 ## edit-draft-definition
 
@@ -252,9 +252,21 @@ string (optional；作品显示名/书名)
 
 string (optional；作品简介，最多 300 字)
 
+## write-synopsis-parameter-mode
+
+"full" | "patch" (optional；默认 full)
+
 ## write-synopsis-parameter-markdown
 
-string (required；完整梗概 Markdown)
+string (mode=full 时必填；完整梗概 Markdown)
+
+## write-synopsis-parameter-ops
+
+Array<{oldText:string,newText:string}> (mode=patch 时必填；1–20 条；oldText 须在当前梗概唯一命中)
+
+## write-synopsis-parameter-base-digest
+
+string (optional；mode=patch 时与当前梗概 digest 对齐防冲突)
 
 ## write-outline-parameter-mode
 

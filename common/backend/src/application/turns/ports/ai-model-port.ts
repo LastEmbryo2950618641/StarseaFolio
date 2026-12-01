@@ -88,8 +88,10 @@ export type DiscussTurnClassificationInput = Readonly<{
   recentMessages: readonly Readonly<{ role: string; content: string }>[]
   chapterSequence: number
   focusKind: string
+  businessStage?: "new-chapter" | "discussion"
   synopsisReady: boolean
   outlineReady: boolean
+  draftReady?: boolean
   proceedMode: string
   chapterAutomation: boolean
   /** The host must ask for confirmation before a full composition. */

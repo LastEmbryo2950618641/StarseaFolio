@@ -36,6 +36,13 @@ function composeText(input: Readonly<{ synopsis?: string; outline?: string; draf
 
 const composeAll = composeText({ synopsis: composeSynopsis, outline: composeOutline, draft: composeDraft })
 
+function toolRequest(name: string, args?: object): string {
+  return [
+    "<tool-request>", `name: ${name}`, `action: ${args === undefined ? "describe" : "invoke"}`,
+    ...(args === undefined ? [] : [`arguments: ${JSON.stringify(args)}`]), "</tool-request>",
+  ].join("\n")
+}
+
 type DiscussCall = Readonly<{
   chapterSequence: number
   prompt: string
@@ -49,7 +56,7 @@ type PhaseCall = Readonly<{ phase: string; prompt: string }>
  * publish/review pipelines keep working. `reply` returns the tagged plain-text response.
  */
 function createPreciseModel(input: Readonly<{
-  classifier?: (message: string) => DiscussTurnWriteScope
+  classifier?: (message: string, context: DiscussTurnClassificationInput) => DiscussTurnWriteScope
   classifyCalls?: string[]
   discussCalls?: DiscussCall[]
   phaseCalls?: PhaseCall[]
@@ -64,7 +71,7 @@ function createPreciseModel(input: Readonly<{
       classifyDiscussTurn(args: DiscussTurnClassificationInput) {
         input.classifyCalls?.push(args.message)
         return Promise.resolve({
-          scope: input.classifier!(args.message),
+          scope: input.classifier!(args.message, args),
           usage: { inputTokens: 5, outputTokens: 5, latencyMs: 0, modelCalls: 1 },
         })
       },
@@ -223,6 +230,8 @@ describe("precise chapter progression", () => {
       // 点「开始构思」也是用户消息：作者原文照常连同消息前后进入上下文。
       expect(discussCalls[1]?.authorMessage).toBe("开始构思")
       expect(discussCalls[1]?.prompt).toMatch(/完整构思|write_synopsis/u)
+      expect(discussCalls[1]?.prompt).toContain("创作台构思的回复协议")
+      expect(discussCalls[1]?.context).not.toContain("创作台构思的回复协议")
       expect(discussCalls[1]?.context).toContain("开始构思前的本章要求")
       expect(discussCalls[1]?.context).toContain(requirements)
 
@@ -440,11 +449,24 @@ describe("precise chapter progression", () => {
     }
   })
 
-  it("closes the writing loop at the first saved draft and reviews that exact version", async () => {
+  it("writes materials out of order, revises an earlier artifact, and reviews the final draft", async () => {
     let composeReplies = 0
+    const revisedOutline = composeOutline.replace("车票背面有字", "车票内夹着纸条")
     const reviewedDrafts: string[] = []
     const model = createPreciseModel({
-      reply: () => ++composeReplies === 1 ? composeAll : composeText({ draft: revisedDraft }),
+      reply: () => {
+        const replies = [
+          toolRequest("write_outline"),
+          toolRequest("write_outline", { markdown: composeOutline }),
+          toolRequest("write_synopsis"),
+          toolRequest("write_synopsis", { markdown: composeSynopsis }),
+          toolRequest("write_draft"),
+          toolRequest("write_draft", { body: composeDraft }),
+          toolRequest("write_outline", { mode: "patch", ops: [{ oldText: "车票背面有字", newText: "车票内夹着纸条" }] }),
+          "三份材料已核对，更新了细纲上的线索。",
+        ]
+        return replies[composeReplies++] ?? "已完成。"
+      },
       reviewDraftStyle: async ({ draft }) => {
         reviewedDrafts.push(draft)
         return { verdict: "pass", issues: [], usage: { inputTokens: 7, outputTokens: 2, latencyMs: 0 } }
@@ -455,11 +477,13 @@ describe("precise chapter progression", () => {
       await prepareChapterPlanning(harness)
       await clearChapterPlanningMaterials(harness)
       const sent = await send(harness, {
-        message: "开始构思", proceedMode: "precise", preciseAction: "start_compose", maxModelCalls: 7,
+        message: "开始构思", proceedMode: "precise", preciseAction: "start_compose",
       })
       const saved = sent.appendedDraft!
       expect(saved).toBeDefined()
-      expect(composeReplies).toBe(1)
+      expect(composeReplies).toBe(8)
+      const outlinePath = sent.session.synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toBe(revisedOutline)
       const versions = await harness.container.getCurrentRuntime()!.createChapterRevisionService().listDraftVersions(saved.revisionTaskId)
       expect(versions.versions.filter((version) => version.source !== "baseline")).toMatchObject([
         { versionId: saved.draftVersionId, body: composeDraft },
@@ -468,7 +492,7 @@ describe("precise chapter progression", () => {
       const assistant = sent.messages.at(-1)
       expect(assistant?.error).toBeUndefined()
       expect(assistant?.toolRuns?.filter((run) => run.action === "invoke").map((run) => run.name)).toEqual([
-        "write_synopsis", "write_outline", "write_draft", "load_skill", "review_draft_style",
+        "write_outline", "write_synopsis", "write_draft", "write_outline", "load_skill", "review_draft_style",
       ])
       expect(assistant?.toolRuns?.at(-1)).toMatchObject({
         status: "completed", arguments: expect.stringContaining(saved.draftVersionId),
@@ -480,16 +504,78 @@ describe("precise chapter progression", () => {
     }
   })
 
+  it.each([false, true])("reviews the same saved draft without rewriting any materials (read only=%s)", async (readOnly) => {
+    let seed = true
+    let reviewed = 0
+    const discussCalls: DiscussCall[] = []
+    const model = createPreciseModel({
+      classifier: (_message, context) => {
+        expect(context).toMatchObject({
+          businessStage: "new-chapter", synopsisReady: true, outlineReady: true, draftReady: true,
+        })
+        return { reviewCompose: true }
+      },
+      discussCalls,
+      reply: () => seed ? `已将讨论焦点移到第1章，并进入新章要求阶段。\n\n${composeAll}` : "本章梗概、细纲和草稿已对照。",
+      reviewDraftStyle: async ({ draft }) => {
+        reviewed += 1
+        expect(draft).toContain(composeDraft)
+        return !seed && readOnly
+          ? { verdict: "revise", issues: ["最后上车的动作可以更具体。"],
+            ops: [{ oldText: "最后上了车。", newText: "他侧身挤进车厢。" }],
+            usage: { inputTokens: 3, outputTokens: 2, latencyMs: 0 } }
+          : { verdict: "pass", issues: [], usage: { inputTokens: 3, outputTokens: 2, latencyMs: 0 } }
+      },
+    })
+    const harness = await openChapterHarness("Reuse saved chapter materials", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const first = await send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      const saved = first.appendedDraft!
+      expect(saved).toBeDefined()
+      seed = false
+      const sent = await send(harness, readOnly
+        ? { message: "三份材料已经够了，直接做最终检查。", proceedMode: "precise" }
+        : { message: "核对已有材料", proceedMode: "precise", preciseAction: "start_compose" })
+      expect(reviewed).toBe(2)
+      expect(sent.session.draftVersionId).toBe(saved.draftVersionId)
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, sent.session.synopsisPath)).toBe(composeSynopsis)
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, sent.session.synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md"))).toBe(composeOutline)
+      const draft = await invoke<RevisionDraftVersion>(harness, "chapter.revision.draftVersion.read", { versionId: saved.draftVersionId })
+      expect(draft.body).toBe(composeDraft)
+      const runs = sent.messages.at(-1)?.toolRuns?.map((run) => run.name)
+      expect(runs).toContain("review_draft_style")
+      expect(runs?.filter((name) => ["write_synopsis", "write_outline", "write_draft", "edit_draft", "publish_draft"].includes(name))).toEqual([])
+      expect(await invoke<unknown[]>(harness, "chapter.list", {})).toEqual([])
+      if (readOnly) {
+        expect(sent.proceedProgress).toBeUndefined()
+        expect(sent.appendedDraft).toBeUndefined()
+        expect(`${discussCalls.at(-1)?.prompt}\n${discussCalls.at(-1)?.context}`).toContain("目标章的独立终审")
+        const assistant = sent.messages.at(-1)
+        expect(assistant?.content).toContain("最后上车的动作可以更具体")
+        expect(assistant?.toolRuns?.slice(-2)).toMatchObject([
+          { name: "load_skill", status: "completed", arguments: JSON.stringify({ skillId: "draft-style-review" }) },
+          { name: "review_draft_style", status: "completed", arguments: expect.stringContaining(saved.draftVersionId) },
+        ])
+        expect(assistant?.choices?.some((choice) => choice.action === "promote_draft_to_body")).toBeFalsy()
+      }
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
   it("reports saved planning when the draft fails validation before the turn stops", async () => {
     const model = createPreciseModel({ reply: () => composeAll })
     const harness = await openChapterHarness("Partial compose receipts", { model })
     try {
       await prepareChapterPlanning(harness)
       const synopsisPath = await clearChapterPlanningMaterials(harness)
-      await expectSendRejects(harness, {
+      const sent = await send(harness, {
         message: "开始构思", proceedMode: "precise", preciseAction: "start_compose", maxModelCalls: 7,
         presentation: { minimumWordCount: 2_000, maximumWordCount: 3_000 },
-      }, /缺少本轮合格草稿。.*本轮已保存梗概、细纲/u)
+      })
+      expect(sent.appendedDraft).toBeUndefined()
+      expect(sent.messages.at(-1)?.choices?.some((choice) => choice.action === "promote_draft_to_body")).toBeFalsy()
       expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath)).toBe(composeSynopsis)
       expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")))
         .toBe(composeOutline)
@@ -534,22 +620,18 @@ describe("precise chapter progression", () => {
     }
   })
 
-  it("rejects an incomplete start_compose response without writing anything", async () => {
+  it("keeps useful planning when composition ends without a draft", async () => {
     const model = createPreciseModel({
       reply: () => composeText({ synopsis: composeSynopsis, outline: composeOutline }),
     })
     const harness = await openChapterHarness("Precise incomplete compose", { model })
     try {
       await prepareChapterPlanning(harness)
-      const listed = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.list", {})
-      const synopsisBefore = await harness.container.workspace.readMarkdown(harness.workspaceRootRef, listed.session.synopsisPath)
-      await expectSendRejects(
-        harness,
-        { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" },
-        /梗概|细纲|草稿|构思/u,
-      )
-      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, listed.session.synopsisPath))
-        .toBe(synopsisBefore)
+      const synopsisPath = await clearChapterPlanningMaterials(harness)
+      const sent = await send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath)).toBe(composeSynopsis)
+      expect(sent.appendedDraft).toBeUndefined()
+      expect(sent.messages.at(-1)?.choices?.some((choice) => choice.action === "promote_draft_to_body")).toBeFalsy()
       const reloaded = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.list", {})
       expect(reloaded.session.draftVersionId).toBeUndefined()
     } finally {
@@ -560,7 +642,7 @@ describe("precise chapter progression", () => {
   it("keeps ordinary precise text inside the stage: AI may offer compose, but does not start missing materials or publish", async () => {
     const classifyCalls: string[] = []
     const model = createPreciseModel({
-      classifier: (message) => message.includes("先写梗概") ? { startCompose: true } : {},
+      classifier: (message) => message.includes("完整构思") ? { startCompose: true } : {},
       classifyCalls,
       reply: () => "我们先讨论这一章想写什么，暂不落盘。",
     })
@@ -568,16 +650,17 @@ describe("precise chapter progression", () => {
     try {
       await prepareChapterPlanning(harness)
       const synopsisPath = await clearChapterPlanningMaterials(harness)
-      const sent = await send(harness, { message: "先写梗概", proceedMode: "precise" })
+      const composeRequest = "请为这一章做完整构思，写出梗概、细纲和草稿。"
+      const sent = await send(harness, { message: composeRequest, proceedMode: "precise" })
       expect(sent.appendedDraft).toBeUndefined()
       expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath)).toBe(EMPTY_SYNOPSIS)
       const assistant = sent.messages.filter((message) => message.role === "assistant").at(-1)
-      expect(classifyCalls).toEqual(["先写梗概"])
+      expect(classifyCalls).toEqual([composeRequest])
       expect(assistant?.choices?.map((choice) => choice.action)).toEqual(["start_compose", "discuss_only"])
       expect(assistant?.choices?.every((choice) => choice.chapterSequence === 1)).toBe(true)
 
       await send(harness, { message: "发布正文", proceedMode: "precise" })
-      expect(classifyCalls).toEqual(["先写梗概", "发布正文"])
+      expect(classifyCalls).toEqual([composeRequest, "发布正文"])
       const chapters = await invoke<unknown[]>(harness, "chapter.list", {})
       expect(chapters).toEqual([])
     } finally {
@@ -585,17 +668,31 @@ describe("precise chapter progression", () => {
     }
   })
 
-  it.each([false, true])("revises an existing draft in place even when routing also requests synopsis (extra=%s)", async (extra) => {
+  it.each([false, true])("applies only single or small linked material edits (linked=%s)", async (linked) => {
     const classifyCalls: string[] = []
     const discussCalls: DiscussCall[] = []
-    let replies = 0
+    let editing = false
+    let editStep = 0
+    const synopsisAnchor = "追上失踪者留下的线索"
+    const outlineAnchor = "林烬发现车票背面有字"
     const model = createPreciseModel({
-      classifier: () => extra ? { synopsis: "rewrite", draft: "write" } : { draft: "write" },
+      classifier: () => linked ? { synopsis: "rewrite", outline: "patch", draft: "write" } : { draft: "write" },
       classifyCalls,
       discussCalls,
       reply: () => {
-        replies += 1
-        return replies === 1 ? composeAll : composeText({ draft: revisedDraft })
+        if (!editing) return editStep++ === 0 ? composeAll : "已核对初稿。"
+        const replies = [
+          ...(linked ? [
+            toolRequest("write_synopsis"),
+            toolRequest("write_synopsis", { mode: "patch", ops: [{ oldText: synopsisAnchor, newText: "记下失踪者留下的线索" }] }),
+            toolRequest("write_outline"),
+            toolRequest("write_outline", { mode: "patch", ops: [{ oldText: outlineAnchor, newText: "林烬抄下车票背面的字" }] }),
+          ] : []),
+          toolRequest("edit_draft"),
+          toolRequest("edit_draft", { ops: [{ oldText: composeDraft, newText: revisedDraft }] }),
+          "已更新指定内容。",
+        ]
+        return replies[editStep++] ?? "已更新指定内容。"
       },
     })
     const harness = await openChapterHarness("Precise in-stage draft revision", { model })
@@ -608,31 +705,43 @@ describe("precise chapter progression", () => {
       const outlineBefore = await harness.container.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)
       const synopsisBefore = await harness.container.workspace.readMarkdown(harness.workspaceRootRef, first.session.synopsisPath)
 
-      const revised = await send(harness, { message: "把草稿结尾改冷一点", proceedMode: "precise" })
-      expect(classifyCalls).toEqual(["把草稿结尾改冷一点"])
-      expect(revised.appendedDraft?.draftVersionId).toBeTruthy()
-      expect(revised.appendedDraft?.draftVersionId).not.toBe(firstVersion)
-      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toBe(outlineBefore)
-      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, first.session.synopsisPath)).toBe(synopsisBefore)
-      // The revision used a draft-only compose scope, not a full re-composition.
-      expect(discussCalls.at(-1)?.prompt).toMatch(/仅获准修订当前章草稿|仅可交付|edit_draft/u)
+      editing = true
+      editStep = 0
+      const message = linked ? "梗概只改成记下线索，细纲只改抄车票的字，草稿结尾改成他走进雨里。" : "把草稿结尾改冷一点"
+      const revised = await send(harness, { message, proceedMode: "precise" })
+      expect(classifyCalls).toEqual([message])
+      const revisedVersionId = revised.appendedDraft?.draftVersionId
+      expect(revisedVersionId).toBeTruthy()
+      expect(revisedVersionId).not.toBe(firstVersion)
+      const currentDraft = await invoke<RevisionDraftVersion>(harness, "chapter.revision.draftVersion.read", { versionId: revisedVersionId })
+      expect(currentDraft).toMatchObject({ body: revisedDraft, parentVersionId: firstVersion, isLatest: true })
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toBe(
+        linked ? outlineBefore?.replace(outlineAnchor, "林烬抄下车票背面的字") : outlineBefore,
+      )
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, first.session.synopsisPath)).toBe(
+        linked ? synopsisBefore?.replace(synopsisAnchor, "记下失踪者留下的线索") : synopsisBefore,
+      )
+      const runs = revised.messages.at(-1)?.toolRuns?.filter((run) => run.action === "invoke").map((run) => run.name)
+      expect(runs).toEqual(linked ? ["write_synopsis", "write_outline", "edit_draft"] : ["edit_draft"])
+      expect(revised.messages.at(-1)?.choices?.some((choice) => choice.action === "start_compose")).toBeFalsy()
     } finally {
       await closeHarness(harness)
     }
   })
 
-  it.each(["outline", "both"] as const)("recovers missing planning from an old draft through complete composition (%s)", async (missing) => {
+  it.each(["outline", "both"] as const)("allows draft edits with missing planning while keeping the publish gate (%s)", async (missing) => {
     const classifyCalls: string[] = []
-    let draft = composeDraft
-    let deliverCompose = true
-    const discussCalls: DiscussCall[] = []
+    let editing = false
+    let step = 0
     const model = createPreciseModel({
       classifyCalls,
-      discussCalls,
       classifier: () => ({ draft: "write" }),
-      reply: () => deliverCompose
-        ? composeText({ synopsis: composeSynopsis, outline: composeOutline, draft })
-        : "我们先核对本章的构思要求。",
+      reply: () => {
+        if (!editing) return step++ === 0 ? composeAll : "已核对本章。"
+        if (step++ === 0) return toolRequest("edit_draft")
+        if (step === 2) return toolRequest("edit_draft", { ops: [{ oldText: composeDraft, newText: revisedDraft }] })
+        return "已修订草稿结尾。"
+      },
     })
     const harness = await openChapterHarness("Precise legacy planning recovery", { model })
     try {
@@ -645,23 +754,24 @@ describe("precise chapter progression", () => {
       if (missing === "both") {
         await harness.container.workspace.saveSynopsisMarkdown(harness.workspaceRootRef, first.session.synopsisPath, EMPTY_SYNOPSIS)
       }
-      const callsBeforeRecovery = discussCalls.length
-      deliverCompose = false
-      const recovery = await send(harness, { message: "只改草稿结尾", proceedMode: "precise" })
-      expect(discussCalls).toHaveLength(callsBeforeRecovery)
-      expect(recovery.appendedDraft).toBeUndefined()
-      expect(recovery.messages.filter((message) => message.role === "assistant").at(-1)?.choices?.map((choice) => choice.action))
-        .toEqual(["start_compose", "discuss_only"])
-      expect(classifyCalls).toEqual([])
-      await expectSendRejects(harness, { message: "发布正文", proceedMode: "precise", preciseAction: "publish", publishDraftVersionId: oldVersion }, /构思材料缺失/u)
-      draft = revisedDraft
-      deliverCompose = true
-      const recovered = await send(harness, { message: "复原本章", proceedMode: "precise", preciseAction: "start_compose" })
-      expect(recovered.appendedDraft?.draftVersionId, recovered.messages.at(-1)?.content).toBeTruthy()
-      expect(recovered.appendedDraft?.draftVersionId).not.toBe(oldVersion)
-      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toContain("林烬发现车票背面有字")
-      expect(recovered.messages.filter((message) => message.role === "assistant").at(-1)?.choices?.[0]?.publishDraftVersionId)
-        .toBe(recovered.appendedDraft?.draftVersionId)
+      editing = true
+      step = 0
+      const edited = await send(harness, { message: "只改草稿结尾", proceedMode: "precise" })
+      const editedVersion = edited.appendedDraft?.draftVersionId
+      expect(editedVersion).toBeTruthy()
+      expect(editedVersion).not.toBe(oldVersion)
+      const editedDraft = await invoke<RevisionDraftVersion>(harness, "chapter.revision.draftVersion.read", { versionId: editedVersion })
+      expect(editedDraft).toMatchObject({ body: revisedDraft, parentVersionId: oldVersion, isLatest: true })
+      expect(classifyCalls).toEqual(["只改草稿结尾"])
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toBe(EMPTY_OUTLINE)
+      if (missing === "both") {
+        expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, first.session.synopsisPath)).toBe(EMPTY_SYNOPSIS)
+      }
+      await expectSendRejects(harness, {
+        message: "发布正文", proceedMode: "precise", preciseAction: "publish", publishDraftVersionId: editedVersion,
+      }, /构思材料缺失/u)
+      expect(await invoke<unknown[]>(harness, "chapter.list", {})).toEqual([])
+      expect(edited.messages.at(-1)?.choices?.some((choice) => choice.action === "promote_draft_to_body")).toBeFalsy()
     } finally {
       await closeHarness(harness)
     }
@@ -947,9 +1057,79 @@ describe("precise chapter progression", () => {
     }
   })
 
-  it("appends next-step transition hints after each successful write receipt", async () => {
+  it("preserves successful writes when the compose budget ends", async () => {
+    const discussCalls: DiscussCall[] = []
+    const model = createPreciseModel({
+      discussCalls,
+      reply: () => discussCalls.length === 1 ? toolRequest("write_synopsis")
+        : toolRequest("write_synopsis", { markdown: composeSynopsis }),
+    })
+    const harness = await openChapterHarness("Preserve writes at compose budget", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const synopsisPath = await clearChapterPlanningMaterials(harness)
+      const sent = await send(harness, {
+        message: "开始构思", proceedMode: "precise", preciseAction: "start_compose", maxModelCalls: 2,
+        noProgressGuardEnabled: false,
+      })
+      expect(discussCalls).toHaveLength(2)
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath)).toBe(composeSynopsis)
+      expect(sent.messages.at(-1)?.content).toContain("预算已耗尽")
+      expect(sent.appendedDraft).toBeUndefined()
+      expect(sent.messages.at(-1)?.choices?.some((choice) => choice.action === "promote_draft_to_body")).toBeFalsy()
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it("limits repeated todo calls even when the model changes the list each time", async () => {
+    const discussCalls: DiscussCall[] = []
+    const model = createPreciseModel({
+      discussCalls,
+      reply: () => `<tool-request>\nname: todo_write\naction: invoke\narguments: ${JSON.stringify({
+        todos: [{ id: `todo-${discussCalls.length}`, content: `新清单 ${discussCalls.length}`, status: "in_progress" }],
+      })}\n</tool-request>`,
+    })
+    const harness = await openChapterHarness("Limit complete compose todos", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const sent = await send(harness, {
+        message: "开始构思", proceedMode: "precise", preciseAction: "start_compose", noProgressGuardEnabled: false,
+      })
+      expect(discussCalls).toHaveLength(5)
+      expect(discussCalls[4]?.context).toContain("本轮待办工具已达到 3 次，调用未执行")
+      const todos = sent.messages.at(-1)?.toolRuns?.filter((run) => run.name === "todo_write") ?? []
+      expect(todos.filter((run) => run.status === "completed").length).toBeLessThanOrEqual(3)
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it("caps complete compose without an explicit caller budget or a grace call", async () => {
+    const discussCalls: DiscussCall[] = []
+    const model = createPreciseModel({
+      discussCalls,
+      reply: () => "<tool-request>\nname: write_synopsis\naction: describe\n</tool-request>",
+    })
+    const harness = await openChapterHarness("Default compose call budget", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const sent = await send(harness, {
+        message: "开始构思", proceedMode: "precise", preciseAction: "start_compose", maxModelCalls: undefined,
+        noProgressGuardEnabled: false,
+      })
+      expect(discussCalls).toHaveLength(24)
+      expect(sent.messages.at(-1)?.content).toContain("预算已耗尽")
+      expect(sent.appendedDraft).toBeUndefined()
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it.each([false, true])("advances after successful write receipts (resubmitted synopsis=%s)", async (resubmitSynopsis) => {
     const discussCalls: DiscussCall[] = []
     let step = 0
+    let resubmitted = false
     const shortDraft = `${composeDraft}\n\n${"雨".repeat(1_866 - composeDraft.length)}`
     const continuation = "灯".repeat(150)
     const toolBlock = (name: string, action: "describe" | "invoke", args?: object): string => [
@@ -969,8 +1149,13 @@ describe("precise chapter progression", () => {
           usage: { inputTokens: 7, outputTokens: 2, latencyMs: 0 },
         }
       },
-      reply: ({ prompt }) => {
+      reply: ({ prompt, context }) => {
         if (!prompt.includes("完整构思")) return "先讨论方向，本轮不写入。"
+        if (resubmitSynopsis && step === 2 && !resubmitted) {
+          resubmitted = true
+          return toolBlock("write_synopsis", "invoke", { markdown: `${composeSynopsis}\n\n林烬在车门合上前上车。` })
+        }
+        if (resubmitted && step === 2) expect(context).toContain("synopsis_written")
         step += 1
         if (step === 1) return ["先看写入协议。", toolBlock("write_synopsis", "describe")].join("\n")
         if (step === 2) return ["写入梗概。", toolBlock("write_synopsis", "invoke", { markdown: composeSynopsis })].join("\n")
@@ -1000,21 +1185,21 @@ describe("precise chapter progression", () => {
       const synopsisHint = discussCalls.findIndex((call) => call.context.includes("系统衔接：本轮梗概已收到"))
       expect(synopsisHint).toBeGreaterThan(0)
       expect(contextOf(synopsisHint)).toContain("synopsis_written")
-      expect(contextOf(synopsisHint)).toContain("调用 write_outline")
-      expect(contextOf(synopsisHint)).toContain("本轮不要再调用 write_synopsis")
-      expect(contextOf(synopsisHint - 1)).not.toContain("系统衔接：本轮")
       expect(contextOf(synopsisHint - 1)).not.toContain("synopsis_written")
-      const outlineHint = discussCalls.findIndex((call) => call.context.includes("系统衔接：本轮细纲已收到"))
+      const outlineHint = discussCalls.findIndex((call) => call.context.includes("outline_written"))
       expect(outlineHint).toBeGreaterThan(synopsisHint)
-      expect(contextOf(outlineHint)).toContain("outline_written")
-      expect(contextOf(outlineHint)).toContain("调用 write_draft")
-      expect(contextOf(outlineHint)).toContain("本轮不要再调用 write_outline")
-      expect(discussCalls).toHaveLength(7)
-      expect(contextOf(6)).toMatch(/draft_chunk_accepted.*chunkIndex=1.*至少 134 字/u)
-      expect(contextOf(6)).not.toContain('"status":"draft_written"')
+      expect(discussCalls).toHaveLength(resubmitSynopsis ? 9 : 8)
+      const chunkContext = contextOf(discussCalls.length - 2)
+      expect(chunkContext).toMatch(/draft_chunk_accepted.*chunkIndex=1.*至少 134 字/u)
+      expect(chunkContext).not.toContain('"status":"draft_written"')
+      expect(contextOf(discussCalls.length - 1)).toContain('"status":"draft_written"')
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath)).toBe(
+        resubmitSynopsis ? `${composeSynopsis}\n\n林烬在车门合上前上车。` : composeSynopsis,
+      )
       const assistant = sent.messages.at(-1)
       expect(assistant?.toolRuns?.filter((run) => run.action === "invoke").map((run) => [run.name, run.status])).toEqual([
-        ["write_synopsis", "completed"], ["write_outline", "completed"],
+        ["write_synopsis", "completed"], ...(resubmitSynopsis ? [["write_synopsis", "completed"]] : []),
+        ["write_outline", "completed"],
         ["write_draft", "completed"], ["write_draft", "completed"],
         ["load_skill", "completed"], ["review_draft_style", "completed"], ["edit_draft", "completed"],
       ])

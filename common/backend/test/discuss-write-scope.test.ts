@@ -160,12 +160,15 @@ describe("discussion authorizes and verifies current-turn writes", () => {
         ])
         expect(options?.phasePrompt?.text).toContain("【prompt:user-to-synopsis】")
         expect(options?.phasePrompt?.text).toContain("通读并抽正典清单")
-        expect(options?.phasePrompt?.text).toContain("【prompt:synopsis-to-outline】")
-        expect(options?.phasePrompt?.text).toMatch(/完整构思|write_synopsis|交齐梗概/u)
+        expect(options?.phasePrompt?.text).not.toContain("【prompt:synopsis-to-outline】")
+        expect(options?.phasePrompt?.text).toMatch(/write_synopsis|改梗概/u)
         rewriteCalls += 1
+        if (rewriteCalls === 2) {
+          expect(context.some(({ content }) => content.includes("tool_unavailable") && content.includes("write_outline"))).toBe(true)
+        }
         return Promise.resolve(modelReply(request, rewriteCalls === 1
-          ? { assistantMessage: tagged("outline", outline) }
-          : { assistantMessage: [tagged("synopsis", synopsis), tagged("outline", outline), tagged("draft", "林烬捏紧车票，冲向即将关闭的车门。")].join("\n") }))
+          ? { choices: undefined, toolRequest: { name: "write_outline", action: "describe" } }
+          : { assistantMessage: tagged("synopsis", synopsis) }))
       },
     } satisfies AIModelPort
     const harness = await openChapterHarness("Sticky synopsis scope", { model: textFixtureModel(model) })
@@ -194,10 +197,10 @@ describe("discussion authorizes and verifies current-turn writes", () => {
         expect(stored).toEqual([legacy, expect.stringContaining("【prompt-pack:synopsis_discuss】")])
       } finally { upgraded.close() }
       expect(await harness.workspace.readMarkdown(harness.workspaceRootRef, path)).toContain("带着车票上了末班车")
-      expect(await harness.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toContain("熟悉的身影")
-      const composed = result.data as SynopsisConversationSendResult
-      expect(composed.appendedDraft).toBeDefined()
-      expect(composed.messages.at(-1)?.content).toMatch(/草稿已经写好|已完成构思|末班车/u)
+      expect(await harness.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).not.toContain("熟悉的身影")
+      const changed = result.data as SynopsisConversationSendResult
+      expect(changed.appendedDraft).toBeUndefined()
+      expect(changed.autoContinue).toBeUndefined()
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })
@@ -244,7 +247,7 @@ describe("discussion authorizes and verifies current-turn writes", () => {
     }
   })
 
-  it("rejects an incomplete composition without clearing the existing draft", async () => {
+  it("saves an authorized synopsis-only rewrite and preserves the existing outline and draft", async () => {
     const model = {
       classifyDiscussTurn() {
         return Promise.resolve({
@@ -280,13 +283,11 @@ describe("discussion authorizes and verifies current-turn writes", () => {
       const outlinePath = path.replace("[剧情梗概].md", "[剧情细纲].md")
       const previousOutline = await harness.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)
       const result = await send(harness, "重写梗概，这次让林烬赶上末班车。")
-      const failureText = result.ok
-        ? [
-            (result.data as SynopsisConversationSendResult).content,
-            (result.data as SynopsisConversationSendResult).messages.at(-1)?.content,
-          ].filter((part): part is string => typeof part === "string").join("\n")
-        : result.error.message
-      expect(failureText).toMatch(/write_outline|write_draft|未通过校验|不会写入|缺少本轮指定|交齐/u)
+      if (!result.ok) throw new Error(result.error.message)
+      const changed = result.data as SynopsisConversationSendResult
+      expect(changed.session.draftVersionId).toBe(oldDraft.versionId)
+      expect(changed.autoContinue).toBeUndefined()
+      expect(await harness.workspace.readMarkdown(harness.workspaceRootRef, path)).toContain("带着车票上了末班车")
       expect(await harness.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toBe(previousOutline)
       expect((await revisions.listDraftVersions(oldDraft.revisionTaskId)).versions.map((draft) => draft.versionId))
         .toEqual([oldDraft.versionId])

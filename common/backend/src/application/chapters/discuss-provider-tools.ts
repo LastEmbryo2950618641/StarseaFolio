@@ -33,7 +33,7 @@ const TOOL_SUMMARIES: Readonly<Record<DiscussProviderToolName, string>> = {
   character_update: "人物字段读取或更新",
   rename_chapter: "重命名当前焦点章标题（梗概/细纲/正文同步）",
   update_work_metadata: "更新作品显示名或作品简介",
-  write_synopsis: "写入当前焦点章完整梗概 Markdown",
+  write_synopsis: "写入当前焦点章完整梗概，或 mode=patch 局部修订",
   write_outline: "写入当前焦点章完整细纲，或 mode=patch 局部修订",
   write_draft: "追加当前焦点章完整草稿版本；超长可用 mode=chunk 分块",
   edit_draft: "在已有草稿上做局部 search/replace 修订",
@@ -66,40 +66,32 @@ const LEGACY_WRAPPED_SCHEMA = {
   additionalProperties: false,
 } as const
 
-const WRITE_SYNOPSIS_SCHEMA = {
-  type: "object",
-  properties: {
-    action: { type: "string", enum: ["describe", "invoke"] },
-    markdown: { type: "string", description: "完整梗概 Markdown" },
-  },
-  required: ["action"],
-  additionalProperties: false,
-} as const
-
-const WRITE_OUTLINE_SCHEMA = {
-  type: "object",
-  properties: {
-    action: { type: "string", enum: ["describe", "invoke"] },
-    mode: { type: "string", enum: ["full", "patch"], description: "full=整份细纲；patch=局部 ops" },
-    markdown: { type: "string", description: "完整细纲 Markdown（mode=full）" },
-    ops: {
-      type: "array",
-      description: "mode=patch 时 1–20 对 oldText/newText",
-      items: {
-        type: "object",
-        properties: {
-          oldText: { type: "string" },
-          newText: { type: "string" },
+function planningWriteSchema(label: "梗概" | "细纲") {
+  return {
+    type: "object",
+    properties: {
+      action: { type: "string", enum: ["describe", "invoke"] },
+      mode: { type: "string", enum: ["full", "patch"], description: `full=整份${label}（默认）；patch=局部 ops` },
+      markdown: { type: "string", description: `完整${label} Markdown（mode=full）` },
+      ops: {
+        type: "array",
+        description: "mode=patch 时 1–20 对 oldText/newText",
+        items: {
+          type: "object",
+          properties: {
+            oldText: { type: "string" },
+            newText: { type: "string" },
+          },
+          required: ["oldText", "newText"],
+          additionalProperties: false,
         },
-        required: ["oldText", "newText"],
-        additionalProperties: false,
       },
+      baseDigest: { type: "string", description: `可选；与当前${label} digest 对齐` },
     },
-    baseDigest: { type: "string", description: "可选；与当前细纲 digest 对齐" },
-  },
-  required: ["action"],
-  additionalProperties: false,
-} as const
+    required: ["action"],
+    additionalProperties: false,
+  } as const
+}
 
 const WRITE_DRAFT_SCHEMA = {
   type: "object",
@@ -192,8 +184,9 @@ function schemaForTool(name: DiscussProviderToolName): Record<string, unknown> {
       additionalProperties: false,
     }
   }
-  if (name === "write_synopsis") return { ...WRITE_SYNOPSIS_SCHEMA }
-  if (name === "write_outline") return { ...WRITE_OUTLINE_SCHEMA }
+  if (name === "write_synopsis" || name === "write_outline") {
+    return planningWriteSchema(name === "write_synopsis" ? "梗概" : "细纲")
+  }
   if (name === "write_draft") return { ...WRITE_DRAFT_SCHEMA }
   if (name === "edit_draft") return { ...EDIT_DRAFT_SCHEMA }
   return { ...LEGACY_WRAPPED_SCHEMA }

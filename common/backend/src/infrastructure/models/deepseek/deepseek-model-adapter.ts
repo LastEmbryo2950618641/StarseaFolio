@@ -414,6 +414,21 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       })
       const response = await this.completeWithRetry(client, completionInput)
       const usage = readUsage(response.usage)
+      if (request.phase === "synopsis_discuss" && response.usage != null) {
+        runtimeLog("info", "deepseek-model", "completion.usage", {
+          model: this.config.model,
+          taskId: request.taskId,
+          turnId: request.turnId,
+          envelopeId: request.envelopeId,
+          repairAttempt: repairAttempt + 1,
+          responseId: response.responseId,
+          inputTokens: usage.inputTokens,
+          cacheHitInputTokens: usage.cacheHitInputTokens,
+          cacheMissInputTokens: usage.cacheMissInputTokens,
+          outputTokens: usage.outputTokens,
+          reasoningTokens: usage.reasoningTokens,
+        })
+      }
       runtimeLog("debug", "deepseek-model", "completion.received", {
         taskId: request.taskId,
         phase: request.phase,
