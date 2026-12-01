@@ -63,6 +63,7 @@ import {
   recordContextRead,
   normalizeChapterHeading,
   formatChapterSequenceLabel,
+  countDraftBodyCharacters,
   DEFAULT_PROSE_STYLE_RULE_PATH,
   formatDescriptionRuleEvidence,
   formatWorkDescriptionRuleEvidence,
@@ -2248,6 +2249,21 @@ export class TurnOrchestrator {
         artifacts[phase] = result.artifact
         windowUsage = addPhaseUsage(windowUsage, result.usage)
         totalUsage = addPhaseUsage(totalUsage, result.usage)
+        if (phase === "draft" && input.outputMode === "draft") {
+          const draft = internalDraftArtifactSchema.parse(result.artifact)
+          try {
+            assertWorkflowDraftLength(input, normalizeWorkflowDraftBody(draft.contentMarkdown))
+          } catch (error) {
+            await this.dependencies.persistence.finishPhaseRun({
+              phaseRunId: result.phaseRunId,
+              status: "failed",
+              result: { error: error instanceof Error ? error.message : String(error) },
+              usage: result.usage,
+              finishedAtMs: this.dependencies.now(),
+            })
+            throw error
+          }
+        }
         if (phase === "graph_capacity_rewrite") {
           if (state.adaptiveGraphGovernance !== "compact" || state.compactCapacityRewritten === true) {
             artifacts.graph_structure_plan = applyGraphCapacityRewrite(
@@ -2470,6 +2486,8 @@ export class TurnOrchestrator {
     })
     const title = normalizeChapterHeading(planning?.titleLabel ?? naming.heading)
       .replace(/^第(?:\d+|[零一二三四五六七八九十百千万]+)章\s*/u, "")
+    const body = normalizeWorkflowDraftBody(draft.contentMarkdown)
+    assertWorkflowDraftLength(input, body)
     const result: DraftExecutionResult = {
       kind: "draft",
       taskId: state.taskId,
@@ -2477,7 +2495,7 @@ export class TurnOrchestrator {
       scopeId: state.scopeId,
       contextId: state.contextId,
       heading: `${formatChapterSequenceLabel(input.chapterSequence)} ${title}`.trim(),
-      body: draft.contentMarkdown,
+      body,
       chapterSequence: input.chapterSequence,
       volumeFolderName: planning?.volumeFolderName ?? naming.volumeFolderName,
       modelCalls: totalUsage.modelCalls,
@@ -5774,6 +5792,19 @@ function restoreContextToPhaseEntry(
   const { ruleSnapshotId: ignoredRuleSnapshotId, ...withoutRuleSnapshot } = restored
   void ignoredRuleSnapshotId
   return withoutRuleSnapshot
+}
+
+function normalizeWorkflowDraftBody(markdown: string): string {
+  return markdown.replaceAll("\r\n", "\n").trim().replace(/^#[\t ]+[^\n]+(?:\n|$)/u, "").trim()
+}
+
+function assertWorkflowDraftLength(input: TurnOrchestratorInput, body: string): void {
+  if (input.presentation === undefined) return
+  const { minimumWordCount, maximumWordCount } = input.presentation
+  const count = countDraftBodyCharacters(body)
+  if (count < minimumWordCount || count > maximumWordCount) {
+    throw new Error(`第${String(input.chapterSequence)}章正文为 ${String(count)} 字，要求 ${String(minimumWordCount)}–${String(maximumWordCount)} 字（不含标题和空白）`)
+  }
 }
 
 function throwIfExecutionCancelled(signal: AbortSignal | undefined): void {

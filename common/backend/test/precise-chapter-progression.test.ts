@@ -787,10 +787,10 @@ describe("precise chapter progression", () => {
       expect(contextOf(outlineHint)).toContain("outline_written")
       expect(contextOf(outlineHint)).toContain("调用 write_draft")
       expect(contextOf(outlineHint)).toContain("本轮不要再调用 write_outline")
-      const draftHint = discussCalls.findIndex((call) => call.context.includes("系统衔接：本轮草稿已收到"))
+      const draftHint = discussCalls.findIndex((call) => call.context.includes("系统衔接：本轮草稿已交付"))
       expect(draftHint).toBeGreaterThan(outlineHint)
       expect(contextOf(draftHint)).toContain("draft_written")
-      expect(contextOf(draftHint)).toContain("不要再调用任何 write_* 工具")
+      expect(contextOf(draftHint)).toContain("不要重复提交已交齐的草稿")
     } finally {
       await closeHarness(harness)
     }

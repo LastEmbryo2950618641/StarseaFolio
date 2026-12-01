@@ -92,6 +92,42 @@ describe("TurnOrchestrator draft output", () => {
     await fixture.assertNoPublication()
   })
 
+  it("rejects an out-of-range draft before delivery and retries the draft phase", async () => {
+    const fixture = await createFixture()
+    const fake = fixture.dependencies.model
+    const input = { ...fixture.input, presentation: { minimumWordCount: 12, maximumWordCount: 16 } }
+    const appendDraft = vi.fn<NonNullable<TurnOrchestratorDependencies["appendDraft"]>>()
+      .mockResolvedValue({ revisionTaskId: "revision", draftVersionId: "version" })
+    const body = "雨".repeat(12)
+    let draftAttempts = 0
+    const model: AIModelPort = {
+      info: fake.info,
+      async execute(request, options) {
+        const execution = await fake.execute(request, options)
+        if (request.phase !== "draft") return execution
+        const prose = draftAttempts++ === 0 ? "雨".repeat(11) : body
+        return {
+          ...execution,
+          result: { ...execution.result, artifact: {
+            ...(execution.result.artifact as Record<string, unknown>),
+            contentMarkdown: `# 第七章 约定的站台标题\r\n\r\n${prose}`,
+          } },
+        }
+      },
+    }
+    const orchestrator = fixture.orchestrator({ model, appendDraft })
+    await expect(orchestrator.execute(input)).rejects.toThrow("第7章正文为 11 字，要求 12–16 字")
+    expect(appendDraft).not.toHaveBeenCalled()
+    expect(await fixture.dependencies.taskScopes.findTask(input.taskId)).toMatchObject({
+      status: "awaiting_user_decision", lastPhase: "draft",
+    })
+    expect(await orchestrator.resume(input, "retry_phase")).toMatchObject({ kind: "draft", body })
+    expect(draftAttempts).toBe(2)
+    expect(appendDraft).toHaveBeenCalledOnce()
+    expect(appendDraft.mock.calls[0]?.[0].result.body).toBe(body)
+    await fixture.assertNoPublication()
+  })
+
   it("retains durable draft artifacts when no append callback is installed", async () => {
     const fixture = await createFixture()
     const result = await fixture.orchestrator().execute(fixture.input)

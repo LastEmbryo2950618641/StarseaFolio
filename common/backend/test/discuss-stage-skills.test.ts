@@ -392,7 +392,8 @@ describe("discuss stage prompt injection", () => {
     model.execute = async (request, options) => {
       if (request.phase === "synopsis_discuss") {
         expect(options?.outputMode).toBe("text")
-        expect(options?.phasePrompt?.text).toContain("本轮执行完整构思：在同一讨论循环内按序各 invoke 一次 write_synopsis → write_outline → write_draft")
+        expect(options?.phasePrompt?.text).toContain("本轮执行完整构思：在同一讨论循环内按序交付 write_synopsis → write_outline → write_draft")
+        expect(options?.phasePrompt?.text).toContain("分块草稿按回执指定的序号续写，直到收到 draft_written")
         expect(options?.phasePrompt?.text).not.toContain("输出 JSON：顶层含")
         expect(options?.onSchemaRepair).toBeUndefined()
         for (const chunk of [full.slice(0, 20), full.slice(20)]) options?.onPartial?.({ contentDelta: chunk })
@@ -415,7 +416,7 @@ describe("discuss stage prompt injection", () => {
         const result = await send(harness, "重写梗概和细纲，然后接着写草稿。")
         if (legacyTags) {
           expect(result.appendedDraft).toBeUndefined()
-          expect(result.messages.at(-1)?.content).toContain("本轮写入未通过校验，文件未保存")
+          expect(result.messages.at(-1)?.content).toContain("本轮未交齐通过校验的写入结果")
           expect(readPlanning()).toEqual(before)
         } else {
           expect(result.appendedDraft).toMatchObject({ draftVersionId: expect.any(String) })

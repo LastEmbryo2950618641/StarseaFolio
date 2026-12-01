@@ -32,6 +32,14 @@ async function send(harness: ChapterHarness, message: string, extra = {}) {
 }
 
 type Execute = AIModelPort["execute"]
+function draftTool(name: "write_draft" | "edit_draft", args?: Record<string, unknown>) {
+  return {
+    choices: undefined,
+    toolRequest: args === undefined ? { name, action: "describe" }
+      : { name, action: "invoke", arguments: JSON.stringify(args) },
+  }
+}
+
 function modelReply(request: Parameters<Execute>[0], fields: Record<string, unknown>) {
   synopsisConversationStreamHub.setTodos(request.projectId, [
     { id: "write", content: "核对用户本轮要求", status: "completed" },
@@ -339,6 +347,157 @@ describe("discussion authorizes and verifies current-turn writes", () => {
     }
   })
 
+  it("does not save an out-of-range legacy proposal when discussion retrieval is exhausted", async () => {
+    const fake = new FakeAiModelAdapter(randomUUID)
+    const chapterDraftProposal = { base: "body", heading: "# 雨夜旧站台", body: "# 雨夜旧站台\n\n雨灯" }
+    const requestedReads = [{
+      requestId: randomUUID(), reason: "核对站台资料", expectedEvidence: "站台说明",
+      query: { exactKeys: ["参考文件/站台.md"], semanticTexts: [], anchorIds: [], directions: ["both"],
+        maxCandidates: 2, maxDepth: 1, sourceKinds: ["reference"] },
+    }]
+    const model: AIModelPort = {
+      info: fake.info,
+      async execute(request, options) {
+        if (request.phase !== "synopsis_discuss") return fake.execute(request, options)
+        const reply = modelReply(request, { chapterDraftProposal, planningWriteIntent: { draft: "write" } })
+        return { ...reply, result: { ...reply.result, outcome: "request_read", requestedReads } }
+      },
+    }
+    const harness = await openChapterHarness("Legacy draft at retrieval limit", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const runtime = harness.container.getCurrentRuntime()!
+      const settings = await runtime.readSettings()
+      await runtime.saveSettings({ ...settings, execution: { ...settings.execution, maxRetrievalRounds: 1 } })
+      const result = await send(harness, "按细纲写正文草稿。", {
+        batchProceed: true, presentation: { minimumWordCount: 8, maximumWordCount: 20 },
+      })
+      if (!result.ok) throw new Error(result.error.message)
+      const data = result.data as SynopsisConversationSendResult
+      expect(data.messages.at(-1)?.content).toContain("本轮读取预算已用完，未保存本次草稿提案。第1章正文为 2 字")
+      expect(data.appendedDraft).toBeUndefined()
+      expect(await runtime.createChapterRevisionService().listUnpublished(harness.projectId)).toHaveLength(0)
+    } finally {
+      await harness.container.close()
+      rmSync(harness.root, { recursive: true, force: true })
+    }
+  })
+
+  it.each([true, false])("checks the short terminal chunk before saving (repair=%s)", async (repair) => {
+    const first = "雨".repeat(1_300)
+    const shortFinal = "灯".repeat(556)
+    const completion = "风".repeat(144)
+    const replies = [
+      draftTool("write_draft"),
+      draftTool("write_draft", { mode: "chunk", heading: "雨夜旧站台", body: `# 雨夜旧站台\n\n${first}\n\n`, chunkIndex: 0 }),
+      draftTool("write_draft", { mode: "chunk", body: shortFinal, chunkIndex: 1, done: true }),
+      ...(repair ? [
+        draftTool("write_draft", { mode: "chunk", body: "错序", chunkIndex: 0, done: true }),
+        draftTool("write_draft", { mode: "chunk", body: "长".repeat(1_145), chunkIndex: 2, done: true }),
+        draftTool("write_draft", { mode: "chunk", body: completion, chunkIndex: 2, done: true }),
+      ] : []),
+    ]
+    const contexts: string[] = []
+    let call = 0
+    const model: AIModelPort = {
+      async classifyDiscussTurn() {
+        return { scope: { draft: "write" }, usage: { inputTokens: 20, outputTokens: 10, latencyMs: 0 } }
+      },
+      async execute(request, options) {
+        contexts.push((options?.contextMessages ?? []).map(({ content }) => content).join("\n"))
+        return modelReply(request, replies[call++] ?? {})
+      },
+    }
+    const harness = await openChapterHarness("Chunk draft delivery", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const result = await send(harness, "按本章细纲分块写草稿。", {
+        presentation: { minimumWordCount: 2_000, maximumWordCount: 3_000 },
+      })
+      if (!result.ok) throw new Error(result.error.message)
+      const data = result.data as SynopsisConversationSendResult
+      const response = data.messages.at(-1)
+      const revisions = harness.container.getCurrentRuntime()!.createChapterRevisionService()
+      expect(contexts[3]).toContain('"status":"error"')
+      expect(contexts[3]).toMatch(/1856 字，要求 2000–3000 字.*chunkIndex=2.*至少 144 字/u)
+      expect(contexts[3]).not.toContain('"status":"draft_written"')
+      expect(contexts[3]).not.toContain("系统衔接：本轮草稿已交付")
+      if (repair) {
+        expect(contexts[4]).toContain("序号应为 2，收到 0")
+        expect(contexts[5]).toContain("3001 字，超过上限 3000 字")
+        expect(contexts[5]).toContain("重交 chunkIndex=2")
+        expect(contexts[6]).toContain('"status":"draft_written"')
+        expect(contexts[6]).toContain("系统衔接：本轮草稿已交付")
+        expect(data.appendedDraft).toBeDefined()
+        const saved = data.appendedDraft!
+        expect((await revisions.listDraftVersions(saved.revisionTaskId)).versions).toMatchObject([{
+          versionId: saved.draftVersionId, body: `${first}\n\n${shortFinal}${completion}`,
+        }])
+        expect(response?.choices?.find((choice) => choice.action === "promote_draft_to_body")?.publishDraftVersionId)
+          .toBe(saved.draftVersionId)
+      } else {
+        expect(contexts[4]).toContain('"gate":"draft_tool_incomplete"')
+        expect(response?.content).toContain("本轮没有生成可保存的完整草稿")
+        expect(response?.content).toContain("1856 字，要求 2000–3000 字")
+        expect(data.appendedDraft).toBeUndefined()
+        expect(response?.choices?.some((choice) => choice.action === "promote_draft_to_body")).toBe(false)
+        expect(await revisions.listUnpublished(harness.projectId)).toHaveLength(0)
+      }
+    } finally {
+      await harness.container.close()
+      rmSync(harness.root, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps the accepted version and its publish choice when a later edit fails the length check", async () => {
+    const body = "林烬听见广播。末班车缓缓驶过站台。"
+    const replies = [
+      draftTool("write_draft"),
+      draftTool("write_draft", { heading: "雨夜旧站台", body }),
+      draftTool("write_draft", { heading: "雨夜旧站台", body }),
+      draftTool("edit_draft"),
+      draftTool("edit_draft", { ops: [{ oldText: "末班车缓缓驶过站台。", newText: "" }] }),
+    ]
+    const contexts: string[] = []
+    const fake = new FakeAiModelAdapter(randomUUID)
+    let call = 0
+    const model: AIModelPort = {
+      info: fake.info,
+      async classifyDiscussTurn() {
+        return { scope: { draft: "write" }, usage: { inputTokens: 20, outputTokens: 10, latencyMs: 0 } }
+      },
+      async execute(request, options) {
+        if (request.phase !== "synopsis_discuss") return fake.execute(request, options)
+        contexts.push((options?.contextMessages ?? []).map(({ content }) => content).join("\n"))
+        return modelReply(request, replies[call++] ?? {})
+      },
+    }
+    const harness = await openChapterHarness("Invalid edit preserves a valid draft", { model })
+    try {
+      await seedCommittedChapter(harness)
+      await prepareChapterPlanning(harness)
+      const result = await send(harness, "重写本章草稿。", {
+        presentation: { minimumWordCount: 12, maximumWordCount: 25 },
+      })
+      if (!result.ok) throw new Error(result.error.message)
+      const data = result.data as SynopsisConversationSendResult
+      const revisions = harness.container.getCurrentRuntime()!.createChapterRevisionService()
+      expect(contexts[5]).toContain("正文为 7 字，要求 12–25 字")
+      expect(contexts[5]).not.toContain('"status":"draft_edited"')
+      const saved = data.appendedDraft!
+      expect(saved).toBeDefined()
+      const versions = await revisions.listDraftVersions(saved.revisionTaskId)
+      expect(versions.versions.filter((version) => version.source !== "baseline")).toMatchObject([{ versionId: saved.draftVersionId, body }])
+      const response = data.messages.at(-1)
+      expect(response?.content).toContain("最近一次草稿工具未保存新版本")
+      expect(response?.choices?.find((choice) => choice.action === "promote_draft_to_body")?.publishDraftVersionId)
+        .toBe(saved.draftVersionId)
+    } finally {
+      await harness.container.close()
+      rmSync(harness.root, { recursive: true, force: true })
+    }
+  })
+
   it("keeps quoted publication wording in discussion and retries a short draft before saving", async () => {
     let draftCalls = 0
     let discussOnly = false
@@ -365,6 +524,10 @@ describe("discussion authorizes and verifies current-turn writes", () => {
       const data = result.data as SynopsisConversationSendResult
       expect(data.appendedDraft?.draftVersionId).toBeTruthy()
       expect(draftCalls).toBe(2)
+      const versions = await harness.container.getCurrentRuntime()!.createChapterRevisionService()
+        .listDraftVersions(data.appendedDraft!.revisionTaskId)
+      expect(versions.versions.filter((version) => version.source !== "baseline").map((version) => version.versionId))
+        .toEqual([data.appendedDraft!.draftVersionId])
       expect(data.messages.at(-1)?.choices?.[0]?.publishDraftVersionId).toBe(data.appendedDraft?.draftVersionId)
       discussOnly = true
       const denied = await send(harness, "先不要点「草稿可以，发布正文」，我还在检查句子。")

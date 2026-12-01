@@ -67,6 +67,7 @@ import {
   extractSynopsisTitleFromDocument,
   extractVolumeFolderNameFromPath,
   formatChapterSequenceLabel,
+  countDraftBodyCharacters,
   digest,
   assembleChapterDocument,
   normalizeChapterHeading,
@@ -258,6 +259,19 @@ import {
 export class SynopsisInvalidStateError extends Error {}
 
 class VolumeRolloverConflictError extends SynopsisInvalidStateError {}
+
+class DiscussDraftLengthError extends SynopsisInvalidStateError {
+  constructor(chapterSequence: number, readonly count: number, readonly minimum: number, readonly maximum: number) {
+    super(`第${String(chapterSequence)}章正文为 ${String(count)} 字，要求 ${String(minimum)}–${String(maximum)} 字（不含标题和空白）`)
+  }
+}
+
+type DiscussDraftChunkBuffer = Readonly<{
+  chunks: readonly string[]
+  heading?: string
+  nextIndex: number
+  receivedChars: number
+}>
 
 type ChapterDraftProposal = Readonly<{
   base: "body" | "draft"
@@ -3943,13 +3957,17 @@ export class SynopsisConversationService {
     let latestBudgetAdvisory: SynopsisConversationBudgetAdvisory | undefined
     let latestToolDraft: SynopsisWorkflowToolResult | undefined
     let latestToolDraftUnchanged = false
+    let draftToolFailure: string | undefined
+    let draftToolWrapUpRetried = false
     let chapterRenamedViaTool = false
-    /** In-turn write_draft mode=chunk buffer; finalized into one draft version when done=true. */
-    let draftChunkBuffer: Readonly<{
-      chunks: readonly string[]
-      heading?: string
-      nextIndex: number
-    }> | undefined
+    // Only a finalized, validated write appends a version. The buffer is local to this turn.
+    let draftChunkBuffer: DiscussDraftChunkBuffer | undefined
+    const unfinishedDraftToolNote = (): string | undefined => {
+      const failure = draftToolFailure === undefined ? undefined : `最近一次草稿工具未保存新版本：${draftToolFailure}`
+      const chunk = draftChunkBuffer === undefined ? undefined
+        : `仍有草稿分块未交齐（已接收约 ${String(draftChunkBuffer.receivedChars)} 字），仅保留在本轮。`
+      return [failure, chunk].filter((part) => part !== undefined).join("\n") || undefined
+    }
     const noteDiscussBlock = async (
       gate: string,
       message: string,
@@ -3987,7 +4005,13 @@ export class SynopsisConversationService {
       if (discarded.length === 0) return
       await noteDiscussBlock("held_writes_released", reason, { discarded })
     }
-    const stopDiscussLoop = async (content: string) => {
+    const stopDiscussLoop = async (reason: string) => {
+      const content = [
+        reason,
+        unfinishedDraftToolNote(),
+        latestToolDraft === undefined || latestToolDraftUnchanged ? undefined
+          : `本轮已保存草稿版本 ${latestToolDraft.draftLabel}，可在草稿版本列表查看。`,
+      ].filter((part) => part !== undefined).join("\n\n")
       await noteDiscussBlock("discuss_stopped", content)
       runtimeLog("warn", "synopsis-conversation", "discuss.safety_stop", {
         projectId: input.projectId, sessionId: input.sessionId, attempt,
@@ -4001,7 +4025,7 @@ export class SynopsisConversationService {
         availableNovelMajorCategoryRulePaths,
         availableNovelSubcategoryRulePaths,
         ...(accumulatedReasoning.length === 0 ? {} : { reasoningContent: accumulatedReasoning }),
-        ...(latestToolDraft === undefined ? {} : { appendedDraft: {
+        ...(latestToolDraft === undefined || latestToolDraftUnchanged ? {} : { appendedDraft: {
           revisionTaskId: latestToolDraft.revisionTaskId,
           chapterId: latestToolDraft.chapterId,
           draftVersionId: latestToolDraft.draftVersionId,
@@ -4192,8 +4216,9 @@ export class SynopsisConversationService {
                       setBuffer: (next) => { draftChunkBuffer = next },
                     })
                   }
+                  const written = await this.executeWriteDraftTool(request)
                   draftChunkBuffer = undefined
-                  return this.executeWriteDraftTool(request)
+                  return written
                 },
               }),
            ...(allowChapterWorkflowTools && chapterWorkflowEnabled && executeWorkflowTool !== undefined
@@ -4652,7 +4677,7 @@ export class SynopsisConversationService {
                     textToolFormat,
                   ].join("\n")
                 : [sections.length === 3
-                    ? "本轮执行完整构思：在同一讨论循环内按序各 invoke 一次 write_synopsis → write_outline → write_draft（一次只调用一个工具）。每个写入工具成功后，宿主会追加「系统衔接」提示指明下一步：收到提示后立即执行该下一步，不要重复调用已成功的写入工具——同一写入工具本轮只 invoke 一次。即使当前文件缺少梗概或细纲，也直接用本轮已写入的前置产物完成后两段。宿主校验工具结果后落盘。生成期间不要声称已保存或已发布。用户已点「开始构思」，本轮禁止再提新的确认问题、禁止改用选项征询，也不要仅输出讨论或计划；缺失的人物、场景细节按已有材料自行合理推定，并把推定写进梗概与细纲。禁止跳过前段直接 write_draft。"
+                    ? "本轮执行完整构思：在同一讨论循环内按序交付 write_synopsis → write_outline → write_draft（一次只调用一个工具）。按宿主回执和「系统衔接」提示推进；不要重复提交已交齐的产物。分块草稿按回执指定的序号续写，直到收到 draft_written；工具失败时按回执纠正。即使当前文件缺少梗概或细纲，也直接用本轮已写入的前置产物完成后两段。宿主校验工具结果后落盘。生成期间不要声称已保存或已发布。用户已点「开始构思」，本轮禁止再提新的确认问题、禁止改用选项征询，也不要仅输出讨论或计划；缺失的人物、场景细节按已有材料自行合理推定，并把推定写进梗概与细纲。禁止跳过前段直接 write_draft。"
                     : "本轮仅可交付下列获准产物（通过对应 write_* 工具）。",
                     "需要资料时先调用原生读取工具。资料齐全后，按下列顺序分别 invoke 写入工具。工具请求回合不要夹带其它写入。",
                     textToolFormat,
@@ -5223,6 +5248,8 @@ export class SynopsisConversationService {
             || toolResult.status === "draft_edited"
             || toolResult.status === "draft_written") {
             const draftPayload = toolResult.result as SynopsisWriteDraftResult & Partial<SynopsisWorkflowToolResult>
+            const sameVersionAlreadySaved: boolean = latestToolDraft !== undefined && !latestToolDraftUnchanged
+              && latestToolDraft.draftVersionId === draftPayload.draftVersionId
             if (typeof draftPayload.revisionTaskId === "string"
               && typeof draftPayload.chapterId === "string"
               && typeof draftPayload.draftVersionId === "string"
@@ -5249,7 +5276,7 @@ export class SynopsisConversationService {
               const notices = Array.isArray(draftNotices)
                 ? draftNotices.filter((notice): notice is string => typeof notice === "string")
                 : []
-              latestToolDraftUnchanged = notices.some((notice) => notice.includes("草稿未变"))
+              latestToolDraftUnchanged = !sameVersionAlreadySaved && notices.some((notice) => notice.includes("草稿未变"))
               if (pendingWrites !== undefined) {
                 pendingWrites = retainDiscussWrites({
                   assistantMessage: ".",
@@ -5303,6 +5330,16 @@ export class SynopsisConversationService {
             }
           }
           const toolErrorMessage = typeof toolResult.message === "string" ? toolResult.message : ""
+          if (toolRequest.action === "invoke"
+            && (toolRequest.name === "write_draft" || toolRequest.name === "edit_draft" || toolRequest.name === "chapter_workflow")) {
+            if (toolFailed) {
+              draftToolFailure = toolErrorMessage || "草稿工具执行失败。"
+            } else if (toolResult.status === "draft_written" || toolResult.status === "draft_edited"
+              || (toolResult.status === "draft_created" && latestToolDraft?.chapterSequence === input.chapterSequence)) {
+              draftToolFailure = undefined
+              draftChunkBuffer = undefined
+            }
+          }
           if (toolFailed && isPrecedingChapterPublishGateError(new Error(toolErrorMessage))) {
             const nextSequence = await this.dependencies.chapters.nextChapterSequence(input.projectId)
             this.applyChapterSequenceTodoGate(
@@ -5472,6 +5509,21 @@ export class SynopsisConversationService {
         const switchingAtUserRequest = (input.writeScope === undefined || input.writeScope.focus === true)
           && isCurrentUserFocusChange(artifact.data.focusChange, input.userMessage)
           && artifact.data.focusChange?.chapterSequence !== input.chapterSequence
+        const hasFocusDraftProposal = artifact.data.chapterDraftProposal !== undefined
+          || artifact.data.chapterDraftProposals?.some((proposal) => proposal.chapterSequence === input.chapterSequence) === true
+        if (!switchingAtUserRequest && latestToolDraft === undefined && !hasFocusDraftProposal
+          && (draftToolFailure !== undefined || draftChunkBuffer !== undefined)) {
+          if (draftToolWrapUpRetried || remainingCalls <= 0 || budgetGraceUsed) {
+            return await stopDiscussLoop("本轮没有生成可保存的完整草稿，已暂停自动推进。")
+          }
+          draftToolWrapUpRetried = true
+          const next = draftChunkBuffer === undefined
+            ? "按最近的草稿工具错误纠正参数或正文，并重新提交。"
+            : `请继续调用 write_draft，mode=chunk、chunkIndex=${String(draftChunkBuffer.nextIndex)}；完整正文达到字数要求后再设 done=true。也可用 mode=full 替换当前暂存。`
+          await noteDiscussBlock("draft_tool_incomplete", `${unfinishedDraftToolNote()}\n${next}`, { held: true })
+          attempt += 1
+          continue
+        }
         const scopeIssues = input.writeScope === undefined || switchingAtUserRequest || input.volumePlanning?.ready === false
           ? []
           : assessDiscussWriteScope(
@@ -5497,7 +5549,7 @@ export class SynopsisConversationService {
         if (scopeIssues.length > 0) {
           const message = scopeIssues.join("；")
           if (writeScopeRetries >= 1 || remainingCalls <= 0 || budgetGraceUsed) {
-            return await stopDiscussLoop(`本轮写入未通过校验，文件未保存。${message}`)
+            return await stopDiscussLoop(`本轮未交齐通过校验的写入结果。${message}`)
           }
           pendingWrites = undefined
           await noteDiscussBlock("planning_write_scope", renderRuntimePrompt("discuss-repairs", "write-scope", { issues: message }), { source: artifact.data })
@@ -5524,33 +5576,12 @@ export class SynopsisConversationService {
           attempt += 1
           continue
         }
-        const presentation = input.presentation
-        const draftLengthCandidates = [
-          ...(artifact.data.chapterDraftProposal === undefined ? [] : [{
-            ...artifact.data.chapterDraftProposal, chapterSequence: input.chapterSequence,
-          }]),
-          ...(artifact.data.chapterDraftProposals ?? []),
-          ...(latestToolDraft === undefined ? [] : [{
-            heading: latestToolDraft.heading,
-            body: latestToolDraft.body,
-            chapterSequence: latestToolDraft.chapterSequence ?? input.chapterSequence,
-          }]),
-        ]
-        const draftLengthIssues = presentation === undefined ? [] : draftLengthCandidates.flatMap((proposal) => {
-          const count = countDiscussDraftCharacters(proposal.heading, proposal.body)
-          const { minimumWordCount, maximumWordCount } = presentation
-          return count < minimumWordCount || count > maximumWordCount
-            ? [`第${String(proposal.chapterSequence)}章正文为 ${String(count)} 字，要求 ${String(minimumWordCount)}–${String(maximumWordCount)} 字`]
-            : []
-        })
+        const draftLengthIssues = discussDraftProposalLengthIssues(artifact.data, input.chapterSequence, input.presentation)
         if (draftLengthIssues.length > 0) {
           const message = draftLengthIssues.join("；")
           if (draftLengthRetries >= 1 || remainingCalls <= 0 || budgetGraceUsed) {
-            return await stopDiscussLoop(`草稿未保存。${message}。`)
+            return await stopDiscussLoop(`未保存本次草稿提案。${message}。`)
           }
-          // Short write_draft already appended a version; clear so the retry can rewrite.
-          latestToolDraft = undefined
-          latestToolDraftUnchanged = false
           pendingWrites = retainDiscussWrites({ ...artifact.data, chapterDraftProposal: undefined, chapterDraftProposals: undefined })
           await noteDiscussBlock("draft_word_count", renderRuntimePrompt("discuss-repairs", "draft-word-count", { issues: message }), { held: true })
           draftLengthRetries += 1
@@ -5853,7 +5884,8 @@ export class SynopsisConversationService {
 
         const finalAssistantMessage = missingSynopsisNotice !== undefined
           ? missingSynopsisNotice
-          : [originalWorkFallbackNotice, artifact.data.assistantMessage, deferredDraftNotice, missingDraftNotice]
+          : [originalWorkFallbackNotice, artifact.data.assistantMessage, deferredDraftNotice, missingDraftNotice,
+              hasFocusDraftProposal ? undefined : unfinishedDraftToolNote()]
               .filter((part): part is string => part !== undefined)
               .join("\n\n")
         synopsisConversationStreamHub.setContent(input.projectId, finalAssistantMessage, this.dependencies.now())
@@ -5966,6 +5998,10 @@ export class SynopsisConversationService {
         const artifact = synopsisDiscussArtifactSchema.safeParse(parsedResult.artifact)
         if (artifact.success) {
           artifact.data = prepareUserFocusTransition(artifact.data, input.chapterSequence, input.userMessage)
+          const draftLengthIssues = discussDraftProposalLengthIssues(artifact.data, input.chapterSequence, input.presentation)
+          if (draftLengthIssues.length > 0) {
+            return await stopDiscussLoop(`本轮读取预算已用完，未保存本次草稿提案。${draftLengthIssues.join("；")}。`)
+          }
           const switchingAtUserRequest = isCurrentUserFocusChange(artifact.data.focusChange, input.userMessage)
             && artifact.data.focusChange?.chapterSequence !== input.chapterSequence
           const nextDraftSequence = await this.dependencies.chapters.nextChapterSequence(input.projectId)
@@ -6921,16 +6957,8 @@ export class SynopsisConversationService {
       chunkIndex?: number
       done?: boolean
     }
-    buffer: Readonly<{
-      chunks: readonly string[]
-      heading?: string
-      nextIndex: number
-    }> | undefined
-    setBuffer: (next: Readonly<{
-      chunks: readonly string[]
-      heading?: string
-      nextIndex: number
-    }> | undefined) => void
+    buffer: DiscussDraftChunkBuffer | undefined
+    setBuffer: (next: DiscussDraftChunkBuffer | undefined) => void
   }>): Promise<SynopsisWriteDraftResult> {
     const body = input.request.body
     if (body.trim().length === 0) {
@@ -6949,48 +6977,50 @@ export class SynopsisConversationService {
     if (chunkIndex > 0 && input.request.heading !== undefined && input.request.heading.trim().length > 0) {
       throw new SynopsisInvalidStateError("heading 仅允许在 chunkIndex=0 时提供。")
     }
-    const heading = chunkIndex === 0
-      ? (input.request.heading?.trim() || input.buffer?.heading)
-      : input.buffer?.heading
+    const heading = chunkIndex === 0 ? input.request.heading : input.buffer?.heading
     const chunks = [...(input.buffer?.chunks ?? []), body]
-    const receivedChars = chunks.join("").replace(/\s+/gu, "").length
-    const done = input.request.done === true
-    if (!done) {
-      input.setBuffer({
-        chunks,
-        nextIndex: chunkIndex + 1,
-        ...(heading === undefined || heading.length === 0 ? {} : { heading }),
-      })
+    const combined = chunks.join("")
+    const draftHeading = normalizeDiscussDraftHeading(heading ?? "", "正文")
+    const receivedChars = countDraftBodyCharacters(stripHeadingFromDraftBody(draftHeading, combined))
+    const nextIndex = chunkIndex + 1
+    const nextBuffer = { chunks, nextIndex, receivedChars, ...(heading === undefined ? {} : { heading }) }
+    const maximum = input.request.presentation?.maximumWordCount
+    if (maximum !== undefined && receivedChars > maximum) {
+      throw new SynopsisInvalidStateError(
+        `草稿拼接后为 ${String(receivedChars)} 字，超过上限 ${String(maximum)} 字。本块未接收，之前已接收的分块仍保留在本轮。请缩短后重交 chunkIndex=${String(chunkIndex)}，或用 mode=full 提交一份合格的完整正文。`,
+      )
+    }
+    if (input.request.done !== true) {
+      input.setBuffer(nextBuffer)
       return {
         notices: [
-          `已接收草稿分块 ${String(chunkIndex)}（累计 ${String(receivedChars)} 字）。请继续 chunkIndex=${String(chunkIndex + 1)}；最后一块设 done=true。`,
+          `已接收草稿分块 ${String(chunkIndex)}（累计 ${String(receivedChars)} 字，本轮暂存）。请继续 chunkIndex=${String(nextIndex)}；最后一块设 done=true。`,
         ],
-        chunk: {
-          index: chunkIndex,
-          nextIndex: chunkIndex + 1,
-          receivedChars,
-          done: false,
-        },
+        chunk: { index: chunkIndex, nextIndex, receivedChars, done: false },
       }
     }
-    input.setBuffer(undefined)
     const written = await this.executeWriteDraftTool({
       ...input.request,
-      body: chunks.join(""),
-      ...(heading === undefined || heading.length === 0 ? {} : { heading }),
+      body: combined,
+      ...(heading === undefined ? {} : { heading }),
+    }).catch((error: unknown) => {
+      if (error instanceof DiscussDraftLengthError && error.count < error.minimum) {
+        input.setBuffer({ ...nextBuffer, receivedChars: error.count })
+        throw new SynopsisInvalidStateError(
+          `${error.message}。本块已接收但未保存草稿版本。请调用 write_draft，mode=chunk、chunkIndex=${String(nextIndex)}，补写至少 ${String(error.minimum - error.count)} 字、至多 ${String(error.maximum - error.count)} 字；补齐后的最后一块设 done=true。不要重复之前的分块，也不要调用 edit_draft 修改这份暂存稿。`,
+        )
+      }
+      throw error
     })
+    input.setBuffer(undefined)
     return {
       ...written,
       chunk: {
         index: chunkIndex,
-        nextIndex: chunkIndex + 1,
-        receivedChars,
+        nextIndex,
+        receivedChars: written.body === undefined ? receivedChars : countDraftBodyCharacters(written.body),
         done: true,
       },
-      notices: [
-        ...written.notices,
-        `分块 ${String(chunkIndex)} 为最后一块；已拼接 ${String(chunks.length)} 块（${String(receivedChars)} 字）并追加草稿版本。`,
-      ],
     }
   }
 
@@ -7006,10 +7036,11 @@ export class SynopsisConversationService {
       chapterSequence: input.chapterSequence,
       proposal: {
         base: "body",
-        heading: input.heading?.trim() || "正文",
+        heading: normalizeDiscussDraftHeading(input.heading ?? "", "正文"),
         body: input.body,
       },
       messageId: this.dependencies.createId(),
+      validateBody: (body) => assertDiscussDraftLength(input.chapterSequence, body, input.presentation),
     })
     if (applied.deferredSequence !== undefined) {
       throw new SynopsisInvalidStateError(applied.notice ?? "草稿因章节顺序门禁延后。")
@@ -7076,11 +7107,14 @@ export class SynopsisConversationService {
     const heading = input.heading?.trim()
       ? normalizeChapterHeading(input.heading.trim().replace(/^第[零一二三四五六七八九十百千\d]+章\s*/u, "").trim() || input.heading.trim())
       : latest.heading
+    const body = stripHeadingFromDraftBody(heading, applied.content)
+    if (body.length === 0) throw new SynopsisInvalidStateError("修订后的正文为空，未写入草稿。")
+    assertDiscussDraftLength(input.chapterSequence, body, input.presentation)
     const stored = await revisions.appendDraftVersion({
       revisionTaskId: workspace.revisionTaskId,
       source: "agent",
       heading,
-      body: applied.content,
+      body,
       parentVersionId: latest.versionId,
     })
     return {
@@ -7854,6 +7888,7 @@ export class SynopsisConversationService {
     proposal?: ChapterDraftProposal
     volumeFolderName?: string
     messageId: string
+    validateBody?: (body: string) => void
   }>): Promise<Readonly<{
     appended?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
     unchanged?: true
@@ -7884,10 +7919,11 @@ export class SynopsisConversationService {
           deferredSequence: input.chapterSequence,
         }
       }
-      const shortHeading = normalizeDiscussDraftHeading(input.proposal.heading, "待命名")
-        .replace(/^第(?:\d+|[零一二三四五六七八九十百千万]+)章\s*/u, "")
+      const proposedHeading = normalizeDiscussDraftHeading(input.proposal.heading, "待命名")
+      const shortHeading = proposedHeading.replace(/^第(?:\d+|[零一二三四五六七八九十百千万]+)章\s*/u, "")
       const heading = `${formatChapterSequenceLabel(input.chapterSequence)} ${shortHeading}`
-      const body = stripHeadingFromDraftBody(input.proposal.heading, input.proposal.body)
+      const body = stripHeadingFromDraftBody(proposedHeading, input.proposal.body)
+      input.validateBody?.(body)
       if (body.trim().length === 0) return { notice: "正文为空，未写入草稿。", blocked: true }
       try {
         const stored = await revisions.startForChapterSequence({
@@ -7947,6 +7983,7 @@ export class SynopsisConversationService {
     const current = await revisions.read(input.projectId, indexed.chapterId)
     const heading = normalizeDiscussDraftHeading(input.proposal.heading, current.heading)
     const body = stripHeadingFromDraftBody(heading, input.proposal.body)
+    input.validateBody?.(body)
     if (body.trim().length === 0) {
       return { notice: "修订正文为空，未写入草稿。", blocked: true }
     }
@@ -9022,7 +9059,35 @@ function stripHeadingFromDraftBody(heading: string, body: string): string {
 }
 
 function countDiscussDraftCharacters(heading: string, body: string): number {
-  return stripHeadingFromDraftBody(heading, body).replace(/\s+/gu, "").length
+  return countDraftBodyCharacters(stripHeadingFromDraftBody(normalizeDiscussDraftHeading(heading, "待命名"), body))
+}
+
+function discussDraftProposalLengthIssues(
+  artifact: Pick<SynopsisDiscussArtifact, "chapterDraftProposal" | "chapterDraftProposals">,
+  chapterSequence: number,
+  presentation: SynopsisToolContext["presentation"],
+): string[] {
+  if (presentation === undefined) return []
+  const candidates = [
+    ...(artifact.chapterDraftProposal === undefined ? [] : [{ ...artifact.chapterDraftProposal, chapterSequence }]),
+    ...(artifact.chapterDraftProposals ?? []),
+  ]
+  const { minimumWordCount, maximumWordCount } = presentation
+  return candidates.flatMap((proposal) => {
+    const count = countDiscussDraftCharacters(proposal.heading, proposal.body)
+    return count < minimumWordCount || count > maximumWordCount
+      ? [new DiscussDraftLengthError(proposal.chapterSequence, count, minimumWordCount, maximumWordCount).message]
+      : []
+  })
+}
+
+function assertDiscussDraftLength(chapterSequence: number, body: string, presentation: SynopsisToolContext["presentation"]): void {
+  if (presentation === undefined) return
+  const count = countDraftBodyCharacters(body)
+  const { minimumWordCount, maximumWordCount } = presentation
+  if (count < minimumWordCount || count > maximumWordCount) {
+    throw new DiscussDraftLengthError(chapterSequence, count, minimumWordCount, maximumWordCount)
+  }
 }
 
 function isFocusOnlyScope(scope: DiscussTurnWriteScope | undefined): boolean {
@@ -9087,7 +9152,7 @@ function discussWriteTransitionHint(
       : "系统衔接：本轮细纲已收到并暂存。若本轮还需草稿，下一步调用 write_draft；写入已齐则输出简短收尾说明。本轮不要重复调用 write_outline。"
   }
   if (toolName === "write_draft" && status === "draft_written") {
-    return "系统衔接：本轮草稿已收到并暂存。本轮写入完成，请输出简短收尾说明；本轮不要再调用任何 write_* 工具。"
+    return "系统衔接：本轮草稿已交付，版本状态见上方回执。请输出简短收尾说明，不要重复提交已交齐的草稿。"
   }
   return undefined
 }

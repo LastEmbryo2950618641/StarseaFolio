@@ -23,6 +23,10 @@ export function readChapterBody(heading: string, content: string): string {
   return normalized.startsWith(`${prefix}\n`) ? normalized.slice(prefix.length).trimStart() : normalized
 }
 
+export function countDraftBodyCharacters(body: string): number {
+  return body.replace(/\s+/gu, "").length
+}
+
 export function formatChapterSequenceLabel(sequence: number): string {
   if (!Number.isInteger(sequence) || sequence <= 0) {
     throw new Error("Chapter sequence must be a positive integer")

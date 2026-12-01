@@ -290,7 +290,7 @@ integer (chunk 模式必填；从 0 递增)
 
 ## write-draft-parameter-done
 
-boolean (chunk 模式；最后一块为 true，否则继续下一块)
+boolean (chunk 模式；正文达到本轮字数范围时，最后一块设为 true。暂存和失败回执会提示下一块序号或需要重交的序号；只有 draft_written 表示已交付草稿版本)
 
 ## edit-draft-parameter-ops
 
