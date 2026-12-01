@@ -80,6 +80,10 @@ toolRequest 必须单独使用 outcome=continue，不能与 request_read 同回�
 
 {{toolName}} 执行失败，没有产生落盘结果。原因：{{reason}}
 
+## chapter-tool-unavailable
+
+{{toolName}} 不在本轮可用章节工具目录中，重试或改变参数都不会开放权限。不要改用其他未开放工具、写入标签或 Todo 绕过。用已开放的工具继续获准事项；如果本轮只讨论，请直接回答用户或说明下一步需要明确授权。不得声称材料已写入。
+
 ## tool-failed
 
 {{toolName}} 执行失败，没有落盘。原因：{{reason}}

@@ -27,6 +27,7 @@ function seedFixtureTodos(projectId: string): void {
  * delivered as sequential write_* tool requests (then a short final message).
  */
 export function textFixtureModel(model: AIModelPort): AIModelPort {
+  let pendingTurnId: string | undefined
   let pendingTools: WriteToolCall[] = []
   let pendingFinal: Readonly<{
     assistantMessage: string
@@ -37,6 +38,11 @@ export function textFixtureModel(model: AIModelPort): AIModelPort {
     ...model,
     execute: async (request, options) => {
       if (request.phase !== "synopsis_discuss") return model.execute(request, options)
+      if (pendingTurnId !== request.turnId) {
+        pendingTurnId = request.turnId
+        pendingTools = []
+        pendingFinal = undefined
+      }
 
       if (pendingTools.length > 0) {
         const next = pendingTools.shift()!

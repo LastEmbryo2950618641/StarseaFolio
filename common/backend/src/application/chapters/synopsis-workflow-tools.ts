@@ -398,6 +398,10 @@ function callbackForTool(
   return callbacks.downloadOriginalWork
 }
 
+export function isSynopsisToolAvailable(name: SynopsisToolName, callbacks: SynopsisWorkflowToolCallbacks): boolean {
+  return callbackForTool(name, callbacks) !== undefined
+}
+
 export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, archiveNotice?: string): string {
   return JSON.stringify({
     protocol,

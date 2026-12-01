@@ -326,6 +326,100 @@ describe("precise chapter progression", () => {
     }
   })
 
+  it("closes the writing loop at the first saved draft and reviews that exact version", async () => {
+    let composeReplies = 0
+    const reviewedDrafts: string[] = []
+    const model = createPreciseModel({
+      reply: () => ++composeReplies === 1 ? composeAll : composeText({ draft: revisedDraft }),
+      reviewDraftStyle: async ({ draft }) => {
+        reviewedDrafts.push(draft)
+        return { verdict: "pass", issues: [], usage: { inputTokens: 7, outputTokens: 2, latencyMs: 0 } }
+      },
+    })
+    const harness = await openChapterHarness("Close compose after write", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      await clearChapterPlanningMaterials(harness)
+      const sent = await send(harness, {
+        message: "开始构思", proceedMode: "precise", preciseAction: "start_compose", maxModelCalls: 7,
+      })
+      const saved = sent.appendedDraft!
+      expect(saved).toBeDefined()
+      expect(composeReplies).toBe(1)
+      const versions = await harness.container.getCurrentRuntime()!.createChapterRevisionService().listDraftVersions(saved.revisionTaskId)
+      expect(versions.versions.filter((version) => version.source !== "baseline")).toMatchObject([
+        { versionId: saved.draftVersionId, body: composeDraft },
+      ])
+      expect(reviewedDrafts).toEqual([expect.stringContaining(composeDraft)])
+      const assistant = sent.messages.at(-1)
+      expect(assistant?.error).toBeUndefined()
+      expect(assistant?.toolRuns?.filter((run) => run.action === "invoke").map((run) => run.name)).toEqual([
+        "write_synopsis", "write_outline", "write_draft", "review_draft_style",
+      ])
+      expect(assistant?.toolRuns?.at(-1)).toMatchObject({
+        status: "completed", arguments: expect.stringContaining(saved.draftVersionId),
+      })
+      expect(sent.session.draftVersionId).toBe(saved.draftVersionId)
+      expect(await invoke<unknown[]>(harness, "chapter.list", {})).toEqual([])
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it("reports saved planning when the draft fails validation before the turn stops", async () => {
+    const model = createPreciseModel({ reply: () => composeAll })
+    const harness = await openChapterHarness("Partial compose receipts", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const synopsisPath = await clearChapterPlanningMaterials(harness)
+      await expectSendRejects(harness, {
+        message: "开始构思", proceedMode: "precise", preciseAction: "start_compose", maxModelCalls: 7,
+        presentation: { minimumWordCount: 2_000, maximumWordCount: 3_000 },
+      }, /缺少本轮合格草稿。.*本轮已保存梗概、细纲/u)
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath)).toBe(composeSynopsis)
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")))
+        .toBe(composeOutline)
+      const listed = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.list", {})
+      expect(listed.session.draftVersionId).toBeUndefined()
+      expect(listed.messages.at(-1)?.toolRuns?.some((run) => run.name === "review_draft_style")).toBeFalsy()
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it.each([false, true])("feeds back unavailable chapter tools without indefinite retries (repeat=%s)", async (repeat) => {
+    const discussCalls: DiscussCall[] = []
+    const request = (name: string, action: string) => `<tool-request>\nname: ${name}\naction: ${action}\n${action === "invoke" ? "arguments: {}\n" : ""}</tool-request>`
+    const model = createPreciseModel({
+      classifier: () => ({}),
+      discussCalls,
+      reply: () => discussCalls.length === 1 ? request("write_draft", "invoke")
+        : repeat ? request("edit_draft", "describe") : "这一段可以先讨论人物为什么改变决定。",
+    })
+    const harness = await openChapterHarness("Discuss with empty write scope", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const sent = await send(harness, {
+        message: "聊聊这一段的方向", proceedMode: "precise", noProgressGuardEnabled: false,
+      })
+      expect(discussCalls).toHaveLength(2)
+      expect(discussCalls[0]?.prompt).toContain("本轮仅讨论，未授权写入或发布章节材料")
+      expect(discussCalls[0]?.prompt.split("## 创作台构思的回复协议")[0]).not.toContain("name: write_synopsis")
+      expect(discussCalls[0]?.context).not.toContain('"name":"write_draft","displayName"')
+      expect(discussCalls[1]?.context).toContain('"code":"tool_unavailable"')
+      expect(discussCalls[1]?.context).toContain("重试或改变参数都不会开放权限")
+      const assistant = sent.messages.at(-1)
+      expect(assistant?.content).toContain(repeat ? "已停止重试" : "可以先讨论人物")
+      expect(assistant?.toolRuns?.map((run) => [run.name, run.status])).toEqual([
+        ["write_draft", "failed"], ...(repeat ? [["edit_draft", "failed"]] : []),
+      ])
+      expect(sent.appendedDraft).toBeUndefined()
+      expect(sent.autoContinue).toBeUndefined()
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
   it("rejects an incomplete start_compose response without writing anything", async () => {
     const model = createPreciseModel({
       reply: () => composeText({ synopsis: composeSynopsis, outline: composeOutline }),
@@ -787,10 +881,19 @@ describe("precise chapter progression", () => {
       expect(contextOf(outlineHint)).toContain("outline_written")
       expect(contextOf(outlineHint)).toContain("调用 write_draft")
       expect(contextOf(outlineHint)).toContain("本轮不要再调用 write_outline")
-      const draftHint = discussCalls.findIndex((call) => call.context.includes("系统衔接：本轮草稿已交付"))
-      expect(draftHint).toBeGreaterThan(outlineHint)
-      expect(contextOf(draftHint)).toContain("draft_written")
-      expect(contextOf(draftHint)).toContain("不要重复提交已交齐的草稿")
+      expect(discussCalls).toHaveLength(6)
+      const db = new Database(join(harness.applicationDataRoot, "projects", harness.projectId, "project.sqlite"), { readonly: true })
+      try {
+        const context = db.prepare(`
+          select content_text from synopsis_discuss_context_messages
+          where session_id = ? order by sequence_no
+        `).all(sent.session.sessionId) as { content_text: string }[]
+        const saved = context.findIndex(({ content_text }) => content_text.includes('"status":"draft_written"'))
+        expect(saved).toBeGreaterThan(0)
+        expect(context[saved + 1]?.content_text).toContain("系统衔接：本轮草稿已交付")
+      } finally {
+        db.close()
+      }
     } finally {
       await closeHarness(harness)
     }
