@@ -11,6 +11,7 @@ import {
 } from "./creation-desk-goals.js"
 import { resolveDiscussFocusOpenPath, type DiscussFocusChapterOption } from "./synopsis-path.js"
 import { countChapterCharacters } from "./chapter-draft-versions-prototype.js"
+import { CachedMarkdown } from "./CachedMarkdown.js"
 import { useDeductionGoals } from "./use-deduction-goals.js"
 import {
   buildVolumeHookDensityReport,
@@ -511,14 +512,14 @@ export function ChapterBrowseDetailRail(props: ChapterBrowseDetailRailProps): Re
         ? <section className="chapter-browse-section" data-testid="chapter-browse-synopsis">
             <h4><BookOpenText size={13} aria-hidden="true" />剧情梗概</h4>
             {synopsisPreview.length > 0
-              ? <pre className="chapter-browse-markdown">{synopsisPreview}</pre>
+              ? <CachedMarkdown text={synopsisPreview} className="chapter-browse-markdown" />
               : <p className="chapter-browse-muted">本章尚无剧情梗概。</p>}
           </section>
         : activeTab === "outline"
           ? <section className="chapter-browse-section" data-testid="chapter-browse-outline">
               <h4><ScrollText size={13} aria-hidden="true" />剧情细纲</h4>
               {workflowGate?.outline.markdown.trim()
-                ? <pre className="chapter-browse-markdown">{stripLeadingHeadingKeepBody(workflowGate.outline.markdown)}</pre>
+                ? <CachedMarkdown text={stripLeadingHeadingKeepBody(workflowGate.outline.markdown)} className="chapter-browse-markdown" />
                 : <p className="chapter-browse-muted">本章尚无剧情细纲。</p>}
             </section>
           : activeTab === "draft"
@@ -746,7 +747,7 @@ export function ChapterDraftDetailPanel(props: Readonly<{
                   <p className="chapter-browse-muted">{isPublicationCandidate
                     ? "对讨论 Agent 说“可以”后，将对这个正文候选执行章节入库并覆盖正式正文。"
                     : "发布后草稿版本仍会保留。切换历史版本仅用于查看，不会更改当前正文。"}</p>
-                  <pre className="chapter-browse-markdown chapter-draft-detail-body">{candidate.body}</pre>
+                  <CachedMarkdown text={candidate.body} className="chapter-browse-markdown chapter-draft-detail-body" />
                 </>}
           </>}
   </section>

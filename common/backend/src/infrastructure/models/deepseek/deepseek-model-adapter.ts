@@ -396,7 +396,9 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         thinking: { type: thinkingEnabled ? "enabled" : "disabled" },
         ...(thinkingEnabled ? { reasoningEffort: this.config.reasoningEffort } : {}),
         ...(options?.onPartial === undefined ? {} : { onPartial: options.onPartial }),
-        ...(textOutput ? { tools: DISCUSS_PROVIDER_TOOLS } : {}),
+        ...(textOutput ? { tools: options?.discussToolNames === undefined
+          ? DISCUSS_PROVIDER_TOOLS.filter(({ function: tool }) => !["read_file", "write_file", "edit_file"].includes(tool.name))
+          : DISCUSS_PROVIDER_TOOLS.filter(({ function: tool }) => options.discussToolNames!.includes(tool.name)) } : {}),
       }
       runtimeLog("debug", "deepseek-model", "completion.requested", {
         taskId: request.taskId,

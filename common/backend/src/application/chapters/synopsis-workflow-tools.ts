@@ -199,7 +199,19 @@ export type SynopsisWriteDraftResult = Readonly<{
   summary?: string
   drafts?: SynopsisWorkflowToolResult["drafts"]
 }>
+type SynopsisChapterFile = Readonly<{
+  path: string
+  kind: "synopsis" | "outline" | "draft"
+  access: "read" | "edit" | "write"
+}>
+
 export type SynopsisWorkflowToolCallbacks = Readonly<{
+  chapterFiles?: readonly SynopsisChapterFile[]
+  readChapterFile?: (input: SynopsisToolContext & { kind: SynopsisChapterFile["kind"] }) => Promise<{
+    content: string
+    baseDigest?: string
+    exists: boolean
+  }>
   updateCharacter?: (input: SynopsisToolContext & { update: CharacterUpdate }) => Promise<{ relativePath: string; content: string }>
   renameChapter?: (input: SynopsisRenameChapterInput) => Promise<SynopsisRenameChapterResult>
   updateWorkMetadata?: (input: SynopsisUpdateWorkMetadataInput) => Promise<SynopsisUpdateWorkMetadataResult>
@@ -218,7 +230,10 @@ export type SynopsisWorkflowToolCallbacks = Readonly<{
   downloadOriginalWork?: (input: SynopsisReferenceDownloadInput) => Promise<SynopsisReferenceResult>
   readConversationArchive?: (input: SynopsisToolContext & ConversationArchiveQuery) => Promise<object | undefined>
 }>
+type SynopsisChapterFileToolName = "read_file" | "write_file" | "edit_file"
+
 export type SynopsisToolName =
+  | SynopsisChapterFileToolName
   | "character_update"
   | "rename_chapter"
   | "update_work_metadata"
@@ -250,7 +265,30 @@ export type SynopsisDraftReference = Readonly<{
 
 const protocol = "synopsis-tools-v1"
 export const DESCRIBE_REQUIRED_MESSAGE = renderRuntimePrompt("discuss-tools", "describe-required")
+const chapterFilePathParameter = "必填。逐字使用当前章工具目录中为该操作公开的 path。"
 const descriptions = {
+  read_file: {
+    parameters: { path: chapterFilePathParameter },
+    writingGuide: "读取当前章文件。result 包含 content、exists 和可用时的 baseDigest。可直接调用。",
+  },
+  write_file: {
+    parameters: {
+      path: chapterFilePathParameter,
+      content: "必填。完整的梗概、细纲或草稿 Markdown，草稿分块时只提交当次新增正文。",
+      mode: "默认 full。仅草稿支持 chunk 分块模式。",
+      chunkIndex: "仅 chunk 模式使用，从 0 开始依次递增。",
+      done: "仅 chunk 模式使用，最后一块设为 true。",
+    },
+    writingGuide: "完整替换允许写入的当前章文件。草稿写入沿用草稿校验并创建待确认版本。可直接调用。",
+  },
+  edit_file: {
+    parameters: {
+      path: chapterFilePathParameter,
+      ops: "必填。最多 20 条 {oldText,newText} 精确替换，按顺序应用，oldText 必须唯一匹配。",
+      baseDigest: "可选。使用 read_file 返回的 baseDigest，确保基于同一版本修改。",
+    },
+    writingGuide: "精确修改允许编辑的当前章文件。先读取最新内容并逐字复制待替换的原文。可直接调用。",
+  },
   character_update: {
     parameters: {
       relativePath: renderRuntimePrompt("discuss-tools", "character-update-parameter-relative-path"),
@@ -381,8 +419,22 @@ const descriptions = {
   },
 } as const
 
+function isChapterFileTool(name: SynopsisToolName): name is SynopsisChapterFileToolName {
+  return name === "read_file" || name === "write_file" || name === "edit_file"
+}
+
+function chapterFilesForTool(name: SynopsisChapterFileToolName, callbacks: SynopsisWorkflowToolCallbacks): readonly SynopsisChapterFile[] {
+  return (callbacks.chapterFiles ?? []).filter((file) => {
+    if (name === "read_file") return callbacks.readChapterFile !== undefined
+    if (name === "write_file" ? file.access !== "write" : file.access === "read") return false
+    if (file.kind === "synopsis") return callbacks.writeSynopsis !== undefined
+    if (file.kind === "outline") return callbacks.writeOutline !== undefined
+    return name === "write_file" ? callbacks.writeDraft !== undefined : callbacks.editDraft !== undefined
+  })
+}
+
 function callbackForTool(
-  name: SynopsisToolName,
+  name: Exclude<SynopsisToolName, SynopsisChapterFileToolName>,
   callbacks: SynopsisWorkflowToolCallbacks,
 ): ((input: never) => Promise<unknown>) | undefined {
   if (name === "character_update") return callbacks.updateCharacter
@@ -407,13 +459,30 @@ function callbackForTool(
 }
 
 export function isSynopsisToolAvailable(name: SynopsisToolName, callbacks: SynopsisWorkflowToolCallbacks): boolean {
-  return callbackForTool(name, callbacks) !== undefined
+  return isChapterFileTool(name)
+    ? chapterFilesForTool(name, callbacks).length > 0
+    : callbackForTool(name, callbacks) !== undefined
 }
 
+const chapterFileToolLabels = {
+  read_file: "读取章节文件",
+  write_file: "完整写入章节文件",
+  edit_file: "精确编辑章节文件",
+} as const
+
 export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, archiveNotice?: string): string {
+  const chapterFileTools = (["read_file", "write_file", "edit_file"] as const).flatMap((name) => {
+    const files = chapterFilesForTool(name, callbacks)
+    if (files.length === 0) return []
+    const { parameters, writingGuide } = descriptions[name]
+    return [{ name, displayName: chapterFileToolLabels[name], definition: writingGuide, parameters, files }]
+  })
+  const instruction = renderRuntimePrompt("discuss-tools", "catalog-instruction")
   return JSON.stringify({
     protocol,
-    instruction: renderRuntimePrompt("discuss-tools", "catalog-instruction"),
+    instruction: chapterFileTools.length === 0 ? instruction
+      : `${instruction}\n当前章文件工具 read_file、write_file、edit_file 按目录中各工具的 files 授权，可直接 invoke。`,
+    ...(callbacks.chapterFiles === undefined ? {} : { chapterFiles: callbacks.chapterFiles }),
     ...(callbacks.readConversationArchive !== undefined && archiveNotice !== undefined
       ? { notice: archiveNotice } : {}),
     tools: [
@@ -432,22 +501,23 @@ export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, ar
         definition: renderRuntimePrompt("discuss-tools", "update-work-metadata-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "update-work-metadata-scenario"),
       }]),
-      ...(callbacks.writeSynopsis === undefined ? [] : [{
+      ...chapterFileTools,
+      ...(callbacks.chapterFiles !== undefined || callbacks.writeSynopsis === undefined ? [] : [{
         name: "write_synopsis", displayName: "写入梗概",
         definition: renderRuntimePrompt("discuss-tools", "write-synopsis-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "write-synopsis-scenario"),
       }]),
-      ...(callbacks.writeOutline === undefined ? [] : [{
+      ...(callbacks.chapterFiles !== undefined || callbacks.writeOutline === undefined ? [] : [{
         name: "write_outline", displayName: "写入细纲",
         definition: renderRuntimePrompt("discuss-tools", "write-outline-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "write-outline-scenario"),
       }]),
-      ...(callbacks.writeDraft === undefined ? [] : [{
+      ...(callbacks.chapterFiles !== undefined || callbacks.writeDraft === undefined ? [] : [{
         name: "write_draft", displayName: "写入草稿",
         definition: renderRuntimePrompt("discuss-tools", "write-draft-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "write-draft-scenario"),
       }]),
-      ...(callbacks.editDraft === undefined ? [] : [{
+      ...(callbacks.chapterFiles !== undefined || callbacks.editDraft === undefined ? [] : [{
         name: "edit_draft", displayName: "草稿局部修订",
         definition: renderRuntimePrompt("discuss-tools", "edit-draft-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "edit-draft-scenario"),
@@ -648,6 +718,55 @@ function requiredTodos(raw: unknown): SynopsisConversationTodo[] {
   return todos
 }
 
+async function invokeChapterFileTool(
+  name: SynopsisChapterFileToolName,
+  file: SynopsisChapterFile,
+  args: Record<string, unknown>,
+  context: SynopsisToolContext,
+  callbacks: SynopsisWorkflowToolCallbacks,
+): Promise<Record<string, unknown>> {
+  if (name === "read_file") {
+    const result = await callbacks.readChapterFile!({ ...context, kind: file.kind })
+    return { status: "file_read", result }
+  }
+  if (name === "edit_file") {
+    const edits = {
+      ops: requiredDraftEditOps(args.ops),
+      ...(args.baseDigest === undefined ? {} : { baseDigest: requiredText(args, "baseDigest") }),
+    }
+    if (file.kind === "draft") {
+      const result = await callbacks.editDraft!({ ...context, ...edits })
+      return { status: "draft_edited", result }
+    }
+    const writePlanning = file.kind === "synopsis" ? callbacks.writeSynopsis! : callbacks.writeOutline!
+    const result = await writePlanning({ ...context, mode: "patch", ...edits })
+    return { status: file.kind === "synopsis" ? "synopsis_written" : "outline_written", result }
+  }
+
+  const mode = args.mode === undefined ? "full" : args.mode
+  if (mode !== "full" && mode !== "chunk") throw new Error('mode 必须为 "full" 或 "chunk"')
+  if (mode === "full" && (args.chunkIndex !== undefined || args.done !== undefined)) {
+    throw new Error("chunkIndex 和 done 仅在 chunk 模式下可用")
+  }
+  const content = requiredMarkdownBody(args, "content")
+  if (file.kind !== "draft") {
+    if (mode === "chunk") throw new Error("仅草稿支持 chunk 分块模式")
+    const writePlanning = file.kind === "synopsis" ? callbacks.writeSynopsis! : callbacks.writeOutline!
+    const result = await writePlanning({ ...context, mode, markdown: content })
+    return { status: file.kind === "synopsis" ? "synopsis_written" : "outline_written", result }
+  }
+  const chunkIndex = optionalNonNegativeInt(args.chunkIndex)
+  if (mode === "chunk" && chunkIndex === undefined) throw new Error("chunk 模式须提供 chunkIndex，从 0 起")
+  const result = await callbacks.writeDraft!({
+    ...context,
+    body: content,
+    mode,
+    ...(chunkIndex === undefined ? {} : { chunkIndex }),
+    ...(mode === "chunk" ? { done: args.done === undefined ? false : requiredBoolean(args, "done") } : {}),
+  })
+  return { status: result.chunk !== undefined && !result.chunk.done ? "draft_chunk_accepted" : "draft_written", result }
+}
+
 export async function executeSynopsisTool(input: Readonly<{
   request: SynopsisToolRequest
   context: SynopsisToolContext
@@ -659,10 +778,10 @@ export async function executeSynopsisTool(input: Readonly<{
 }>): Promise<Record<string, unknown>> {
   const { request, context, callbacks } = input
   const envelope = { protocol, name: request.name, action: request.action, chapterSequence: context.chapterSequence }
+  let path: string | undefined
   context.signal?.throwIfAborted()
   try {
-    const available = callbackForTool(request.name, callbacks)
-    if (available === undefined) {
+    if (!isSynopsisToolAvailable(request.name, callbacks)) {
       const message = request.name === "chapter_workflow"
         ? renderRuntimePrompt("discuss-tools", "chapter-workflow-unavailable")
         : "该工具当前不可用"
@@ -670,7 +789,20 @@ export async function executeSynopsisTool(input: Readonly<{
     }
     if (request.action === "describe") {
       return { ...envelope, status: "described", ...descriptions[request.name],
+        ...(isChapterFileTool(request.name) ? { files: chapterFilesForTool(request.name, callbacks) } : {}),
         ...(request.name === "publish_draft" ? { drafts: await input.listDrafts() } : {}) }
+    }
+    if (isChapterFileTool(request.name)) {
+      const args = parseArguments(request.arguments, Object.keys(descriptions[request.name].parameters))
+      if (typeof args.path !== "string" || args.path.trim().length === 0) throw new Error("path 必须为非空字符串")
+      path = args.path
+      const file = chapterFilesForTool(request.name, callbacks).find((item) => item.path === path)
+      if (file === undefined) {
+        return { ...envelope, path, status: "error", code: "file_not_allowed", message: "当前章工具目录未授权对此路径执行该操作" }
+      }
+      const outcome = await invokeChapterFileTool(request.name, file, args, context, callbacks)
+      context.signal?.throwIfAborted()
+      return { ...envelope, path, ...outcome }
     }
     // The prompt may ask for describe first. todo_write arguments are validated
     // directly; a missing describe must not block the invocation.
@@ -904,6 +1036,6 @@ export async function executeSynopsisTool(input: Readonly<{
       && /只能下载本次原作搜索返回|没有可核对的作品简介|书籍详情与搜索候选不匹配/iu.test(errorMessage)) {
       return { ...envelope, status: "reference_candidate_rejected", code: "candidate_not_verified", message: errorMessage }
     }
-    return { ...envelope, status: "error", code: "tool_failed", message: errorMessage }
+    return { ...envelope, ...(path === undefined ? {} : { path }), status: "error", code: "tool_failed", message: errorMessage }
   }
 }

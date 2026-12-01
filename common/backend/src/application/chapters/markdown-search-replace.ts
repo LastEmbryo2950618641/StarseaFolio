@@ -40,7 +40,7 @@ export function applySearchReplace(
     if (occurrences === 0) {
       return {
         ok: false,
-        reason: `找不到要替换的原文（第 ${index + 1} 条 oldText 未命中）`,
+        reason: `找不到要替换的原文（第 ${index + 1} 条 oldText 未命中）：${JSON.stringify(op.oldText)}`,
         failedOpIndex: index,
       }
     }

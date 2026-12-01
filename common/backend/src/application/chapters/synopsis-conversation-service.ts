@@ -208,6 +208,7 @@ import {
   type SynopsisWriteOutlineResult,
   type SynopsisWriteSynopsisResult,
 } from "./synopsis-workflow-tools.js"
+import { DISCUSS_PROVIDER_TOOL_NAMES } from "./discuss-provider-tools.js"
 import {
   executeSynopsisWebReads,
 } from "./synopsis-web-reads.js"
@@ -1330,6 +1331,7 @@ export class SynopsisConversationService {
         userMessage: input.message,
         heading: session.title,
         chapterSequence: session.chapterSequence,
+        planningPaths: { synopsis: session.synopsisPath, outline: outlinePathForRead },
         synopsisMarkdown,
         outlineMarkdown,
         ...(chapterBodyMarkdown === undefined ? {} : { chapterBodyMarkdown }),
@@ -3051,7 +3053,7 @@ export class SynopsisConversationService {
         instructions: skill.text,
         synopsis: input.synopsis,
         outline: input.outline,
-        draft: assembleChapterDocument(draft.heading, draft.body),
+        draft: draft.body,
         wordCount: {
           current: countDraftBodyCharacters(draft.body),
           ...(input.presentation === undefined ? {} : {
@@ -3572,6 +3574,7 @@ export class SynopsisConversationService {
     userMessage: string
     heading: string
     chapterSequence: number
+    planningPaths?: Readonly<{ synopsis: string; outline: string }>
     synopsisMarkdown: string
     outlineMarkdown: string
     chapterBodyMarkdown?: string
@@ -4345,7 +4348,13 @@ export class SynopsisConversationService {
                       flushedPlanning,
                     })
                   }
-                  const draftRequest = { ...request, ...(independentMaterials ? { workingDraftOnly: true as const } : {}) }
+                  const planningTitle = planningPaths === undefined ? undefined : parseSynopsisMarkdownPath(planningPaths.synopsis)?.title
+                  const heading = request.heading ?? (request.chunkIndex === undefined || request.chunkIndex === 0 ? planningTitle : undefined)
+                  const draftRequest = {
+                    ...request,
+                    ...(heading === undefined ? {} : { heading }),
+                    ...(independentMaterials ? { workingDraftOnly: true as const } : {}),
+                  }
                   if (request.mode === "chunk") {
                     return this.acceptWriteDraftChunk({
                       request: draftRequest,
@@ -4444,6 +4453,29 @@ export class SynopsisConversationService {
         ),
       }),
     }
+    let planningPaths = input.planningPaths
+    const draftPath = `工作草稿/第${String(input.chapterSequence)}章.md`
+    function withChapterFiles(callbacks: SynopsisWorkflowToolCallbacks): SynopsisWorkflowToolCallbacks {
+      if (!focusedMaterialTurn || planningPaths === undefined) return callbacks
+      return {
+        ...callbacks,
+        chapterFiles: [
+          { kind: "synopsis", path: planningPaths.synopsis, access: callbacks.writeSynopsis === undefined ? "read" : "write" },
+          { kind: "outline", path: planningPaths.outline, access: callbacks.writeOutline === undefined ? "read"
+            : input.writeScope?.outline === "patch" ? "edit" : "write" },
+          { kind: "draft", path: draftPath, access: callbacks.writeDraft !== undefined ? "write"
+            : callbacks.editDraft !== undefined ? "edit" : "read" },
+        ],
+        readChapterFile: async ({ kind }) => {
+          const content = kind === "synopsis" ? pendingWrites?.synopsisBody ?? input.synopsisMarkdown
+            : kind === "outline" ? pendingWrites?.outlineBody ?? input.outlineMarkdown
+              : await readDraftBody()
+          const exists = content.length > 0
+          return { content, exists, ...(exists ? { baseDigest: digest(content) } : {}) }
+        },
+      }
+    }
+    const readDraftBody = async () => (await this.readLatestEditableDraft(input.projectId, input.chapterSequence))?.body ?? ""
 
     if (originalWorkContext) {
       runtimeLog("info", "synopsis-conversation", "original_work_reference.capability", {
@@ -4568,7 +4600,9 @@ export class SynopsisConversationService {
         activeRepairHints.push(renderRuntimePrompt("discuss-repairs", "held-proposals"))
       }
       const { writeTodos: _writeTodos, ...withoutTodos } = toolCallbacks
-      const visibleToolCallbacks = independentMaterials && composeTodoCalls >= composeTodoCallLimit ? withoutTodos : toolCallbacks
+      const visibleToolCallbacks = withChapterFiles(
+        independentMaterials && composeTodoCalls >= composeTodoCallLimit ? withoutTodos : toolCallbacks,
+      )
       const contextWindowTokens = input.model.info?.contextWindowTokens ?? 64_000
       const triggerRatio = settings?.execution.contextCompactionThresholdRatio
         ?? defaultProjectSettings.execution.contextCompactionThresholdRatio
@@ -4746,6 +4780,11 @@ export class SynopsisConversationService {
           createMessageId: () => this.dependencies.createId(),
           options: {
             authorMessage,
+            ...(visibleToolCallbacks.chapterFiles === undefined ? {} : {
+              discussToolNames: DISCUSS_PROVIDER_TOOL_NAMES.filter((name) => name === "request_read"
+                || (!["write_synopsis", "write_outline", "write_draft", "edit_draft"].includes(name)
+                  && isSynopsisToolAvailable(name, visibleToolCallbacks))),
+            }),
             phasePrompt: (() => {
                const textToolFormat = [
                  "读取资料只使用接口提供的原生函数 request_read（直接传入 reads 数组参数对象 {\"reads\":[...]}，不加 action）；不在正文里输出 <tool-request> 或 <request_read> 来读取。已有资料足够则直接推进。",
@@ -4785,7 +4824,7 @@ export class SynopsisConversationService {
                   const text = `${guidance}\n\n卷级首次写入使用纯文本。按顺序输出 <compose-volume-synopsis>、<compose-volume-outline>、<compose-volume-meta>，每个开闭标签独占一行。前两块写完整 Markdown，最后一块依次填写 targetChapterCount: 正整数 和 targetWordCount: 正整数。写作设置 creationDeskSettings 用 <writing-settings> 独立块，每行一个键值（key: value），只允许以下键名，禁止自造或改写字段名：novelMajorCategoryRulePath、novelSubcategoryRulePath、descriptionRulePath、proseStyleRulePath、minimumWordCount、maximumWordCount、boundaryPace、causalityFocus。三条规则路径必须逐字引用本轮已提供的真实候选路径；字数须同时给最小值和最大值；boundaryPace 取 advance_allowed 或 hold_without_resolution；causalityFocus 取 auto、buildup、action 或 payoff。只补写作设置时可单独提交写作设置块。如需本轮结束后自动继续下一轮，另起一行写 <continue-turn/>。读取资料用原生读取工具；不输出 JSON 封套。\n\n${textToolFormat}`
                   return { ...phasePrompt, text, digest: digest(text) }
                 }
-              if (discussionOnlyScope) {
+              if (discussionOnlyScope && input.readOnlyCompose !== true) {
                 const guidance = phasePrompt.text.replace(/^输出 JSON：顶层含[^\n]*\n?/mu, "").trimEnd()
                 const text = [
                   renderRuntimePrompt("discuss-messages", "discussion-only-scope"),
@@ -4807,7 +4846,7 @@ export class SynopsisConversationService {
                  ].join("\n")
                  return { ...phasePrompt, text, digest: digest(text) }
                }
-               if (isDraftOnlyScope(input.writeScope)) {
+               if (!independentMaterials && isDraftOnlyScope(input.writeScope)) {
                  const hasDraft = typeof input.latestDraftMarkdown === "string" && input.latestDraftMarkdown.trim().length > 0
                  const text = hasDraft
                    ? [
@@ -4822,7 +4861,7 @@ export class SynopsisConversationService {
                      ].join("\n")
                  return { ...phasePrompt, text, digest: digest(text) }
                }
-               if (isOutlinePatchScope(input.writeScope)) {
+               if (!independentMaterials && isOutlinePatchScope(input.writeScope)) {
                  const text = [
                    "本轮仅获准局部修订细纲。请调用 write_outline（先 describe 再 invoke；mode=patch；ops 为 1–20 对 oldText/newText，oldText 须在当前细纲唯一命中；可选 baseDigest）。",
                    "不要输出 compose 标签或整篇细纲；需要资料时调用原生读取工具；不要输出 JSON 封套。",
@@ -4854,12 +4893,10 @@ export class SynopsisConversationService {
                 ? [
                     fullCompose
                       ? "在本轮内完成构思。建议依次考虑梗概、细纲、草稿，可复用现稿、跳过无需修改的材料，也可按需要回头编辑。交付后用普通文本简短总结。"
-                      : "直接处理本轮授权的材料。局部修改优先使用 patch 或 edit_draft，明确整写时再提交全文。",
-                    "按工具目录及回执操作，每次只提交一个非读取工具请求。长草稿可使用分块模式，按回执续写。资料可用原生读取工具合批获取。",
-                    textToolFormat,
-                    ...(input.writeScope?.synopsis === undefined ? [] : ["- write_synopsis（全文或 mode=patch + ops）"]),
-                    ...(input.writeScope?.outline === undefined ? [] : [`- ${writeTools.outline}`]),
-                    ...(input.writeScope?.draft === undefined ? [] : [`- ${writeTools.draft}，局部改用 edit_draft`]),
+                      : "直接处理本轮授权的材料，改动范围依作者要求决定。",
+                    "从本轮工具目录复制材料路径。用 read_file 读取最新内容，按需选择 write_file 新写或整写、edit_file 局部修改。已有材料足够时可直接引用。工作草稿路径是版本化正文，不含章标题。保存工作稿后仍须作者确认才能发布。",
+                    "每次只提交一个文件工具请求，可调用原生函数或使用 <tool-request> 文本块。文件工具可直接 invoke。长草稿可使用分块模式，按回执续写。其他资料需要查证时用原生 request_read。",
+                    ...(input.writeScope?.draft === undefined ? [] : ["局部改草稿时参考 edit-draft 技能的写前与写后自检。"]),
                     ...(titleAuthorized ? ["本轮授权改章名时可调用 rename_chapter。"] : []),
                   ].join("\n")
                 : sections.length === 0
@@ -4881,7 +4918,7 @@ export class SynopsisConversationService {
                       : []),
                   ].join("\n")
               const phaseGuidance = phasePrompt.text.replace(/^输出 JSON：顶层含[^\n]*\n?/mu, "").trimEnd()
-              const text = `【本轮讨论输出协议】\n${protocol}\n如需根据用户要求更新作品名或简介，调用 update_work_metadata 工具（title/description）。${titleAuthorized && sections.length === 0 ? "本轮获准改章名时必须调用 rename_chapter。" : ""}如需提供备选方向，可用 <creative-choices> 和 </creative-choices> 包住至少两个选项，每行以 - 开头。如需本轮结束后自动继续下一轮，另起一行写 <continue-turn/>。不要输出 JSON 响应封套。下文的旧输出字段名只说明篇章内容或工作流程，以本段输出格式为准。assistantMessage 只写对用户的简短说明，稿件正文放在 write_* 的 arguments 里。\n\n${phaseGuidance}`
+              const text = `【本轮讨论输出协议】\n${protocol}\n如需根据用户要求更新作品名或简介，调用 update_work_metadata 工具（title/description）。${titleAuthorized && sections.length === 0 ? "本轮获准改章名时必须调用 rename_chapter。" : ""}如需提供备选方向，可用 <creative-choices> 和 </creative-choices> 包住至少两个选项，每行以 - 开头。如需本轮结束后自动继续下一轮，另起一行写 <continue-turn/>。不要输出 JSON 响应封套。下文的旧输出字段名只说明篇章内容或工作流程，以本段输出格式为准。assistantMessage 只写对用户的简短说明，稿件正文放在本轮授权的写入或编辑工具参数里。\n\n${phaseGuidance}`
               return { ...phasePrompt, text, digest: digest(text) }
             })(),
             outputMode: "text",
@@ -5083,7 +5120,7 @@ export class SynopsisConversationService {
             remainingCalls -= 1
             await noteDiscussBlock(
               "text_protocol",
-              `${message} 若要补资料，直接发起原生 request_read 函数调用，参数为 {"reads":[...]}，不要输出任何读取标签；材料已齐则跳过读取。只有非读取工具可使用 <tool-request> 文本块：每行一个字段，用半角冒号，name 和 action 值不加引号，arguments 为单行 JSON。构思写入用 write_synopsis / write_outline / write_draft；局部改已有草稿用 edit_draft。`,
+              `${message} 查证资料使用原生 request_read，参数为 {"reads":[...]}。章节文件操作以本轮工具目录为准。使用 <tool-request> 文本块时，每行一个字段，用半角冒号，name 和 action 值不加引号，arguments 为单行 JSON。`,
             )
             attempt += 1
             continue
@@ -5344,7 +5381,10 @@ export class SynopsisConversationService {
         }
         if (independentMaterials && toolRequest.name === "todo_write") composeTodoCalls += 1
         const toolAvailable = isSynopsisToolAvailable(toolRequest.name, visibleToolCallbacks)
-        if (toolAvailable && (toolRequest.name === "chapter_workflow" || toolRequest.name === "write_draft")
+        const targetsFileDraft = (toolRequest.name === "write_file" || toolRequest.name === "edit_file")
+          && toolRequest.action === "invoke" && parseToolFilePath(toolRequest.arguments) === draftPath
+        if (toolAvailable && (toolRequest.name === "chapter_workflow" || toolRequest.name === "write_draft"
+          || (toolRequest.name === "write_file" && targetsFileDraft && visibleToolCallbacks.writeDraft !== undefined))
           && toolRequest.action === "invoke"
           && !outlineToDraftGuideLoaded) {
           discussionDraftGuide = await this.dependencies.prompts.loadOutlineToDraftGuide()
@@ -5359,6 +5399,7 @@ export class SynopsisConversationService {
         }
         const unavailableChapterTool = !toolAvailable && isChapterMaterialTool(toolRequest.name)
         const retainWritesAcrossTool = !toolAvailable || toolRequest.name === "todo_write"
+          || toolRequest.name === "read_file" || toolRequest.name === "write_file" || toolRequest.name === "edit_file"
           || toolRequest.name === "write_synopsis"
           || toolRequest.name === "write_outline"
           || toolRequest.name === "write_draft"
@@ -5516,6 +5557,11 @@ export class SynopsisConversationService {
             const renamedSession = await this.dependencies.conversation.findSession(input.sessionId)
               ?? await this.dependencies.conversation.findBySequence(input.projectId, input.chapterSequence)
             if (renamedSession !== undefined) {
+              if (planningPaths !== undefined) {
+                const synopsis = renamedSession.synopsisPath
+                const outline = siblingPlanningMarkdownPath(synopsis, "outline")
+                if (outline !== undefined) planningPaths = { synopsis, outline }
+              }
               await this.syncProceedProgressFromMaterials({
                 projectId: input.projectId,
                 workspaceRootRef: input.workspaceRootRef,
@@ -5539,7 +5585,7 @@ export class SynopsisConversationService {
           }
           const toolErrorMessage = typeof toolResult.message === "string" ? toolResult.message : ""
           if (!unavailableChapterTool && toolRequest.action === "invoke"
-            && (toolRequest.name === "write_draft" || toolRequest.name === "edit_draft" || toolRequest.name === "chapter_workflow")) {
+            && (targetsFileDraft || toolRequest.name === "write_draft" || toolRequest.name === "edit_draft" || toolRequest.name === "chapter_workflow")) {
             if (toolFailed) {
               draftToolFailure = toolErrorMessage || "草稿工具执行失败。"
             } else if (toolResult.status === "draft_written" || toolResult.status === "draft_edited"
@@ -5738,7 +5784,7 @@ export class SynopsisConversationService {
           draftToolWrapUpRetried = true
           const next = draftChunkBuffer === undefined
             ? "按最近的草稿工具错误纠正参数或正文，并重新提交。"
-            : `请继续调用 write_draft，mode=chunk、chunkIndex=${String(draftChunkBuffer.nextIndex)}；完整正文达到字数要求后再设 done=true。也可用 mode=full 替换当前暂存。`
+            : `请继续调用本轮目录中的草稿写入工具，mode=chunk、chunkIndex=${String(draftChunkBuffer.nextIndex)}；完整正文达到字数要求后再设 done=true。也可用 mode=full 替换当前暂存。`
           await noteDiscussBlock("draft_tool_incomplete", `${unfinishedDraftToolNote()}\n${next}`, { held: true })
           attempt += 1
           continue
@@ -7303,19 +7349,8 @@ export class SynopsisConversationService {
   }): Promise<SynopsisEditDraftResult> {
     const revisions = this.dependencies.revisions
     if (revisions === undefined) throw new SynopsisInvalidStateError("草稿修订能力不可用")
-    const workspace = await revisions.getDraftWorkspace({
-      projectId: input.projectId,
-      chapterSequence: input.chapterSequence,
-    })
-    if (workspace === undefined) {
-      throw new SynopsisInvalidStateError("当前章还没有草稿，请先用 write_draft 或 chapter_workflow 生成草稿。")
-    }
-    const listed = await revisions.listDraftVersions(workspace.revisionTaskId)
-    const latest = [...listed.versions].reverse().find((version) => version.source !== "baseline")
-      ?? listed.versions.at(-1)
-    if (latest === undefined) {
-      throw new SynopsisInvalidStateError("当前章还没有可编辑的草稿版本。")
-    }
+    const latest = await this.readLatestEditableDraft(input.projectId, input.chapterSequence)
+    if (latest === undefined) throw new SynopsisInvalidStateError("当前章还没有可编辑的草稿，请先写入工作稿。")
     if (input.baseDigest !== undefined && digest(latest.body) !== input.baseDigest) {
       throw new SynopsisInvalidStateError("草稿已变化（baseDigest 不匹配），请基于最新草稿重抄 oldText。")
     }
@@ -7328,15 +7363,16 @@ export class SynopsisConversationService {
     if (body.length === 0) throw new SynopsisInvalidStateError("修订后的正文为空，未写入草稿。")
     assertDiscussDraftLength(input.chapterSequence, body, input.presentation)
     const stored = await revisions.appendDraftVersion({
-      revisionTaskId: workspace.revisionTaskId,
+      revisionTaskId: latest.revisionTaskId,
       source: "agent",
       heading,
       body,
-      parentVersionId: latest.versionId,
+      expectedBase: latest,
+      beforeSave: async () => { input.signal?.throwIfAborted() },
     })
     return {
-      revisionTaskId: workspace.revisionTaskId,
-      chapterId: workspace.chapterId,
+      revisionTaskId: latest.revisionTaskId,
+      chapterId: (await revisions.readRevision(latest.revisionTaskId)).chapterId,
       draftVersionId: stored.versionId,
       draftLabel: stored.label,
       heading: stored.heading,
@@ -7998,6 +8034,15 @@ export class SynopsisConversationService {
     } catch {
       return undefined
     }
+  }
+
+  private async readLatestEditableDraft(projectId: ProjectId, chapterSequence: number) {
+    const revisions = this.dependencies.revisions
+    if (revisions === undefined) return undefined
+    const workspace = await revisions.getDraftWorkspace({ projectId, chapterSequence })
+    if (workspace === undefined) return undefined
+    const { versions } = await revisions.listDraftVersions(workspace.revisionTaskId)
+    return versions.at(-1)
   }
 
   private async readFocusedLatestDraft(
@@ -9303,7 +9348,7 @@ function draftContinuationHint(
   const minimum = Math.max(1, range.minimum - buffer.receivedChars)
   const maximum = range.maximum - buffer.receivedChars
   if (maximum < minimum) return "请用 mode=full 提交一份符合字数要求的完整正文。"
-  return `下一步调用 write_draft，mode=chunk、chunkIndex=${String(buffer.nextIndex)}，body 只写新增正文，补写至少 ${String(minimum)} 字、至多 ${String(maximum)} 字。沿暂存正文结尾续写，不重交前文或标题，累计达标时设 done=true。`
+  return `下一步用本轮目录中的草稿写入工具，mode=chunk、chunkIndex=${String(buffer.nextIndex)}，只提交新增正文，补写至少 ${String(minimum)} 字、至多 ${String(maximum)} 字。沿暂存正文结尾续写，不重交前文或标题，累计达标时设 done=true。`
 }
 
 function assertDiscussDraftLength(chapterSequence: number, body: string, presentation: SynopsisToolContext["presentation"]): void {
@@ -9355,8 +9400,17 @@ function scopedComposeIntent(scope: DiscussTurnWriteScope | undefined): Readonly
   }
 }
 
+function parseToolFilePath(args: string | undefined): string | undefined {
+  try {
+    const value = (JSON.parse(args ?? "{}") as { path?: unknown } | null)?.path
+    return typeof value === "string" ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
 function isChapterMaterialTool(name: string): boolean {
-  return name === "write_synopsis" || name === "write_outline" || name === "write_draft"
+  return name === "write_file" || name === "edit_file" || name === "write_synopsis" || name === "write_outline" || name === "write_draft"
     || name === "edit_draft" || name === "chapter_workflow" || name === "restage_chapter" || name === "publish_draft"
 }
 
@@ -9371,17 +9425,18 @@ function discussWriteTransitionHint(
   intent: Readonly<{ synopsis?: "create" | "rewrite"; outline?: "create" | "rewrite"; draft?: "write" }> | undefined,
 ): string | undefined {
   const status = typeof result.status === "string" ? result.status : ""
-  if (toolName === "write_synopsis" && status === "synopsis_written") {
+  const fileMutation = toolName === "write_file" || toolName === "edit_file"
+  if ((fileMutation || toolName === "write_synopsis") && status === "synopsis_written") {
     return intent?.outline !== undefined
-      ? "系统衔接：本轮梗概已收到并暂存。可按需检查现有细纲或调用 write_outline；复用有效现稿，只有发现具体问题时才回改梗概。"
+      ? "系统衔接：本轮梗概已收到并暂存。可按需检查或调整现有细纲；复用有效现稿，只有发现具体问题时才回改梗概。"
       : "系统衔接：本轮梗概已收到并暂存。若已完成本轮授权的修改，输出简短结果。"
   }
-  if (toolName === "write_outline" && status === "outline_written") {
+  if ((fileMutation || toolName === "write_outline") && status === "outline_written") {
     return intent?.draft === "write"
       ? "系统衔接：本轮细纲已收到并暂存。可按需复用现稿或修改草稿，长稿分块时按回执续写；如发现具体问题，可以回头局部修订。"
       : "系统衔接：本轮细纲已收到并暂存。若已完成本轮授权的修改，输出简短结果。"
   }
-  if (toolName === "write_draft" && status === "draft_written") {
+  if ((fileMutation || toolName === "write_draft") && status === "draft_written") {
     return "系统衔接：本轮草稿已交付，版本状态见上方回执。请输出简短收尾说明，不要重复提交已交齐的草稿。"
   }
   return undefined

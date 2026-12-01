@@ -6,7 +6,6 @@ import type {
   ChapterRevision,
   ChapterRevisionReadResult,
   ChapterSummary,
-  ChapterSynopsis,
   ChapterWorkflowGate,
   DeductionGoalsSnapshot,
   HistoryCheckoutResult,
@@ -212,8 +211,11 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
   displayedRevisionRef.current = chapterRevision?.revisionTaskId
   const selectedPathRef = useRef<string | undefined>(undefined)
   selectedPathRef.current = selectedPath
-  const [chapterSynopsis, setChapterSynopsis] = useState<ChapterSynopsis>()
-  const [relatedChapterArtifacts, setRelatedChapterArtifacts] = useState<readonly RelatedChapterArtifact[]>([])
+  const [relatedChapterPreview, setRelatedChapterPreview] = useState<Readonly<{
+    projectId: string
+    selectedPath: string
+    artifacts: readonly RelatedChapterArtifact[]
+  }>>()
   const [prompt, setPrompt] = useState("")
   const [presentation, updatePresentation] = useCreationDeskPresentationPreferences(project?.projectId)
   const {
@@ -308,8 +310,6 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
     setBrowseChapterSequence(undefined)
     setBrowseVolumeFolderName(undefined)
     setLineageMode(false)
-    setRelatedChapterArtifacts([])
-    setChapterSynopsis(undefined)
   }
 
   const applyDiscussProceedProgress = useCallback((
@@ -372,62 +372,35 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
     }
   }, [applyDiscussProceedProgress, project])
 
-  const refreshChapterSynopsis = useCallback(async (chapterId: string): Promise<void> => {
-    if (project === undefined) return
-    const requestedPath = selectedPathRef.current
-    const result = await invokeBackend<ChapterSynopsis | undefined>("chapter.synopsis.get", {
-      projectId: project.projectId,
-      workspaceRootRef: project.workspaceRootRef,
-      chapterId,
-    })
-    if (documentProjectRef.current === project.projectId && selectedPathRef.current === requestedPath) setChapterSynopsis(result)
-  }, [project])
+  useEffect(() => {
+    const previewOpen = mobileLayout ? mobilePane === "details" : rightPanelOpen
+    if (project === undefined || selectedPath === undefined || !previewOpen || browseChapters) return
+    const relations = resolveChapterArtifactRelationsWithInventory(selectedPath, workspaceFilePaths)
+    if (relations === undefined) return
 
-  const loadRelatedChapterArtifacts = useCallback(async (path: string): Promise<void> => {
-    if (project === undefined) {
-      setRelatedChapterArtifacts([])
-      return
-    }
-    const relations = resolveChapterArtifactRelationsWithInventory(path, workspaceFilePaths)
-    if (relations === undefined) {
-      setRelatedChapterArtifacts([])
-      return
-    }
-    const candidates: Array<{ kind: RelatedChapterArtifact["kind"]; path: string }> = [
+    let cancelled = false
+    const candidates = [
       { kind: "plot_synopsis", path: relations.synopsisPath },
       { kind: "plot_outline", path: relations.outlinePath },
-      { kind: "chapter_body", path: relations.bodyPath },
-    ]
-    const visible = relations.kind === "chapter_body"
-      ? candidates.filter((item) => item.kind !== "chapter_body")
-      : candidates.filter((item) => item.path !== relations.currentPath)
-
-    const loaded = await Promise.all(visible.map(async (item) => {
+    ] as const
+    void Promise.all(candidates.filter((item) => item.path !== relations.currentPath).map(async (item) => {
       try {
         const result = await invokeBackend<{ content: string }>("workspace.read", {
           projectId: project.projectId,
           workspaceRootRef: project.workspaceRootRef,
           relativePath: item.path,
         })
-        return {
-          kind: item.kind,
-          path: item.path,
-          present: true,
-          // Preview only — full body lives in the editor when opened.
-          content: result.content.length > 2800
-            ? `${result.content.slice(0, 2800)}\n…`
-            : result.content,
-        } satisfies RelatedChapterArtifact
+        return { ...item, present: true, content: result.content } satisfies RelatedChapterArtifact
       } catch {
-        return {
-          kind: item.kind,
-          path: item.path,
-          present: false,
-        } satisfies RelatedChapterArtifact
+        return { ...item, present: false } satisfies RelatedChapterArtifact
       }
-    }))
-    if (documentProjectRef.current === project.projectId && selectedPathRef.current === path) setRelatedChapterArtifacts(loaded)
-  }, [project, workspaceFilePaths])
+    })).then((loaded) => {
+      if (!cancelled && documentProjectRef.current === project.projectId && selectedPathRef.current === selectedPath) {
+        setRelatedChapterPreview({ projectId: project.projectId, selectedPath, artifacts: loaded })
+      }
+    })
+    return () => { cancelled = true }
+  }, [browseChapters, mobileLayout, mobilePane, project, rightPanelOpen, selectedPath, workspaceFilePaths])
 
   const refreshChapterDraftVersions = useCallback(async (revisionTaskId: string | undefined): Promise<void> => {
     const requestId = chapterDraftVersionRequestRef.current + 1
@@ -994,7 +967,6 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
       setContent(current.content)
       setChapterBody(current.body)
       setSavedContent(current.content)
-      void loadRelatedChapterArtifacts(current.publishPath)
       setChapterRevision(revision)
       setChapterRevisionContent(revision.proposedBody)
       setChapterDraftVersions(drafts.versions)
@@ -1008,8 +980,6 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
     setContent("")
     setChapterBody("")
     setSavedContent("")
-    setChapterSynopsis(undefined)
-    if (revision.publishPath !== undefined) void loadRelatedChapterArtifacts(revision.publishPath)
     setChapterRevision(revision)
     setChapterRevisionContent(revision.proposedBody)
     setChapterDraftVersions(drafts.versions)
@@ -1075,7 +1045,6 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
       if (buffered?.content !== undefined && buffered.content !== buffered.savedContent) {
         showMarkdown(path, buffered.savedContent ?? "")
         if (isChapterPlanningMarkdownPath(path)) {
-          void loadRelatedChapterArtifacts(path)
           void syncDiscussFocus(path)
         }
         return
@@ -1086,7 +1055,6 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
         if (!isCurrentNavigation()) return
         const openedPath = opened.path
         showMarkdown(openedPath, opened.content)
-        void loadRelatedChapterArtifacts(openedPath)
         void syncDiscussFocus(openedPath)
         return
       }
@@ -1108,8 +1076,6 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
         if (resolved.activeRevision !== undefined && shouldMonitorChapterRevision(resolved.activeRevision.graphSyncStatus)) {
           void monitorChapterRevision(resolved.activeRevision.revisionTaskId)
         }
-        void refreshChapterSynopsis(resolved.committed.chapterId)
-        void loadRelatedChapterArtifacts(path)
         void syncDiscussFocus(path)
         return
       }
@@ -3371,12 +3337,12 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
     setChapterRevision(undefined)
     setChapterRevisionContent(undefined)
     setChapterDraftVersions([])
+    setRelatedChapterPreview(undefined)
     setDiscussDraftPromotion(undefined)
     setSynopsisConversation({ messages: [] })
     setSynopsisConversationBusy(false)
     setSynopsisStream(undefined)
     setSynopsisUsage(undefined)
-    setChapterSynopsis(undefined)
     setPrompt("")
     setTask(undefined)
     setGraphSlice(undefined)
@@ -3430,6 +3396,46 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
     void openFile(openedDocumentPath)
   }
 
+  const selectedChapterKind = selectedPath === undefined ? undefined : resolveChapterMarkdownKind(selectedPath)
+  const displayedChapter = selectedChapter?.publishPath === selectedPath ? selectedChapter : undefined
+  const displayedDraftRevision = chapterRevision !== undefined && chapterRevision.projectId === project?.projectId
+    && (chapterRevision.publishPath === selectedPath || chapterRevision.chapterId === displayedChapter?.chapterId)
+    ? chapterRevision
+    : undefined
+  const selectedChapterSequence = selectedChapterKind === undefined || selectedPath === undefined
+    ? undefined
+    : displayedChapter?.sequence ?? displayedDraftRevision?.chapterSequence ?? parseChapterSequenceFromPath(selectedPath)
+  const unpublishedRailRevision = selectedChapterSequence === undefined ? undefined : unpublishedDrafts.find((draft) => (
+    draft.projectId === project?.projectId
+    && draft.chapterSequence === selectedChapterSequence
+    && (displayedChapter === undefined || draft.chapterId === displayedChapter.chapterId)
+  ))
+  const railRevision = [displayedDraftRevision, unpublishedRailRevision]
+    .filter((revision): revision is ChapterRevisionReadResult => revision !== undefined && revision.status !== "completed" && revision.status !== "retired")
+    .sort((left, right) => right.updatedAtMs - left.updatedAtMs)[0]
+  const projectId = project?.projectId
+  const workspaceRootRef = project?.workspaceRootRef
+  const railRevisionId = railRevision?.revisionTaskId
+  const railRevisionUpdatedAt = railRevision?.updatedAtMs
+  const [loadedRailDraft, setLoadedRailDraft] = useState<RevisionDraftVersion>()
+  useEffect(() => {
+    const previewOpen = mobileLayout ? mobilePane === "details" : rightPanelOpen
+    if (!previewOpen || browseChapters || projectId === undefined || workspaceRootRef === undefined || railRevisionId === undefined) return
+    let cancelled = false
+    void invokeBackend<RevisionDraftVersionListResult>("chapter.revision.draftVersion.list", {
+      projectId,
+      workspaceRootRef,
+      revisionTaskId: railRevisionId,
+    }).then(({ versions }) => {
+      if (!cancelled) {
+        setLoadedRailDraft(versions.filter((version) => version.source !== "baseline").at(-1))
+      }
+    }).catch(() => {
+      if (!cancelled) setLoadedRailDraft(undefined)
+    })
+    return () => { cancelled = true }
+  }, [browseChapters, mobileLayout, mobilePane, projectId, railRevisionId, railRevisionUpdatedAt, rightPanelOpen, workspaceRootRef])
+
   if (project === undefined) {
     return <>
       <AppChrome
@@ -3467,10 +3473,7 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
     : project.workspaceRootRef
   const readOnly = isWorkspaceDocumentReadOnly(selectedPath)
   const dirty = content !== savedContent
-  const selectedChapterKind = selectedPath === undefined
-    ? undefined
-    : resolveChapterMarkdownKind(selectedPath)
-  const showChapterConversation = selectedPath?.startsWith("章节正文/") === true
+  const showChapterConversation = selectedChapterKind !== undefined
   const browseChapter = browseChapters && browseChapterSequence !== undefined
     ? discussFocusChapters.find((item) => item.sequence === browseChapterSequence)
     : undefined
@@ -3487,16 +3490,22 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
   )
   const showRightPanel = mobileLayout ? mobilePane === "tools" || mobilePane === "details" : rightPanelAvailable && rightPanelOpen
   const rightPanelChapterMode = mobileLayout ? mobilePane === "details" : showChapterConversation || browseChapters
-  const relatedSynopsis = relatedChapterArtifacts.find((item) => item.kind === "plot_synopsis")
-  const relatedOutline = relatedChapterArtifacts.find((item) => item.kind === "plot_outline")
-  const railSynopsisMarkdown = selectedChapterKind === "plot_synopsis"
-    ? content
-    : (chapterSynopsis?.synopsisMarkdown ?? relatedSynopsis?.content)
-  const railOutlineMarkdown = selectedChapterKind === "plot_outline"
-    ? content
-    : relatedOutline?.content
+  const relatedChapterArtifacts = relatedChapterPreview?.projectId === project.projectId && relatedChapterPreview.selectedPath === selectedPath
+    ? relatedChapterPreview.artifacts : []
+  const relatedSynopsis = relatedChapterArtifacts.find((item) => item.kind === "plot_synopsis" && item.present)
+  const relatedOutline = relatedChapterArtifacts.find((item) => item.kind === "plot_outline" && item.present)
+  const railSynopsisMarkdown = selectedChapterKind === "plot_synopsis" ? savedContent : relatedSynopsis?.content
+  const railOutlineMarkdown = selectedChapterKind === "plot_outline" ? savedContent : relatedOutline?.content
   const railSynopsisPath = selectedChapterKind === "plot_synopsis" ? selectedPath : relatedSynopsis?.path
   const railOutlinePath = selectedChapterKind === "plot_outline" ? selectedPath : relatedOutline?.path
+  const railDraftPath = selectedChapterSequence === undefined ? undefined : `工作草稿/第${String(selectedChapterSequence)}章.md`
+  const matchesRailRevision = (version: RevisionDraftVersion): boolean => version.projectId === project.projectId
+    && version.revisionTaskId === railRevisionId
+    && version.source !== "baseline"
+  const editorRailDraft = chapterDraftVersions.filter(matchesRailRevision).at(-1)
+  const queriedRailDraft = loadedRailDraft !== undefined && matchesRailRevision(loadedRailDraft) ? loadedRailDraft : undefined
+  const railDraft = editorRailDraft !== undefined && editorRailDraft.createdAtMs >= (queriedRailDraft?.createdAtMs ?? 0)
+    ? editorRailDraft : queriedRailDraft
 
   return <><WorkbenchPages settings={<AppDialogsHost
     projectName={project.displayName}
@@ -3884,6 +3893,15 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
                       {...(railOutlineMarkdown === undefined ? {} : { outlineMarkdown: railOutlineMarkdown })}
                       {...(railSynopsisPath === undefined ? {} : { synopsisPath: railSynopsisPath })}
                       {...(railOutlinePath === undefined ? {} : { outlinePath: railOutlinePath })}
+                      {...(railDraftPath === undefined ? {} : { draftPath: railDraftPath })}
+                      {...(railDraft === undefined ? {} : {
+                        draftMarkdown: railDraft.body,
+                        onOpenDraft: () => {
+                          void openDraftWorkspace(railDraft.revisionTaskId).then(() => { setMobilePane("editor") }).catch((cause: unknown) => {
+                            setError(cause instanceof Error ? cause.message : String(cause))
+                          })
+                        },
+                      })}
                       onOpenFile={(path) => { void openFile(path); }}
                     />}
                 defaultPanel={<RightRail

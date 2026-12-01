@@ -750,7 +750,7 @@ describe("renderer workbench UI contract", () => {
     expect(html).not.toContain("放弃修订")
   })
 
-  it("renders only synopsis and outline tabs in the chapter workspace rail", () => {
+  it("renders the three chapter file tabs in the chapter workspace rail", () => {
     const html = renderToStaticMarkup(React.createElement(ChapterWorkspaceRail, {
       synopsisMarkdown: "梗概正文。",
       outlineMarkdown: "细纲正文。",
@@ -763,6 +763,7 @@ describe("renderer workbench UI contract", () => {
     expect(html).toContain("aria-selected=\"true\"")
     expect(html).toContain("data-testid=\"chapter-rail-tab-outline\"")
     expect(html).toContain("data-testid=\"chapter-rail-tab-synopsis\"")
+    expect(html).toContain("data-testid=\"chapter-rail-tab-draft\"")
     expect(html).not.toContain("Agent 对话")
     expect(html).not.toContain("data-testid=\"chapter-rail-tab-conversation\"")
     expect(html).not.toContain("章节修订")
@@ -773,24 +774,41 @@ describe("renderer workbench UI contract", () => {
     expect(html).not.toContain("data-testid=\"chapter-conversation\"")
   })
 
-  it("switches the chapter rail between outline and synopsis", () => {
-    const synopsisHtml = renderToStaticMarkup(React.createElement(ChapterWorkspaceRail, {
-      activeTab: "synopsis",
-      synopsisMarkdown: "雨夜来信的梗概。",
-      outlineMarkdown: "细纲段落。",
-    }))
+  it("renders only the selected chapter file as Markdown", () => {
+    const files = {
+      synopsisMarkdown: "# 雨夜来信的梗概。",
+      outlineMarkdown: "- **细纲段落。**",
+      draftMarkdown: "> 最新草稿。",
+      draftPath: "工作草稿/第1章.md",
+      onOpenDraft: vi.fn(),
+    }
+    const synopsisHtml = renderToStaticMarkup(React.createElement(ChapterWorkspaceRail, { ...files, activeTab: "synopsis" }))
     expect(synopsisHtml).toContain("data-testid=\"chapter-synopsis-panel\"")
-    expect(synopsisHtml).toContain("雨夜来信的梗概。")
+    expect(synopsisHtml).toContain("<h1>雨夜来信的梗概。</h1>")
     expect(synopsisHtml).not.toContain("细纲段落。")
 
-    const outlineHtml = renderToStaticMarkup(React.createElement(ChapterWorkspaceRail, {
-      activeTab: "outline",
-      synopsisMarkdown: "雨夜来信的梗概。",
-      outlineMarkdown: "细纲段落。",
-    }))
+    const outlineHtml = renderToStaticMarkup(React.createElement(ChapterWorkspaceRail, { ...files, activeTab: "outline" }))
     expect(outlineHtml).toContain("data-testid=\"chapter-outline-panel\"")
-    expect(outlineHtml).toContain("细纲段落。")
+    expect(outlineHtml).toContain("<strong>细纲段落。</strong>")
     expect(outlineHtml).not.toContain("雨夜来信的梗概。")
+
+    const draftHtml = renderToStaticMarkup(React.createElement(ChapterWorkspaceRail, { ...files, activeTab: "draft" }))
+    expect(draftHtml).toContain("data-testid=\"chapter-draft-panel\"")
+    expect(draftHtml).toContain("工作草稿/第1章.md")
+    expect(draftHtml).toContain("<blockquote>")
+    expect(draftHtml).toContain("<p>最新草稿。</p>")
+    expect(draftHtml).toContain("在编辑器打开")
+    expect(draftHtml).not.toContain("细纲段落。")
+  })
+
+  it("shows an empty draft without offering to open its logical path as a workspace file", () => {
+    const html = renderToStaticMarkup(React.createElement(ChapterWorkspaceRail, {
+      activeTab: "draft",
+      draftPath: "工作草稿/第2章.md",
+      onOpenFile: vi.fn(),
+    }))
+    expect(html).toContain("本章无工作草稿记录")
+    expect(html).not.toContain("在编辑器打开")
   })
 
   it("hides set_focus choices in the chapter-locked discuss rail", () => {

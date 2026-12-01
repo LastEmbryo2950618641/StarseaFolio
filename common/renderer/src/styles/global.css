@@ -7875,12 +7875,25 @@ a.project-rail-download {
   padding: 6px 10px;
   border-bottom: 1px solid var(--border-subtle);
 }
+.chapter-rail-document-label {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
 .chapter-rail-document-head strong {
   font-size: 11px;
   font-weight: 700;
   color: #ffffff;
 }
+.chapter-rail-document-path {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .chapter-rail-document-open {
+  flex: 0 0 auto;
   height: 20px;
   padding: 0 7px;
   border: 1px solid var(--border);
@@ -7894,16 +7907,23 @@ a.project-rail-download {
   color: #ffffff;
   border-color: var(--border-strong);
 }
-.chapter-rail-document .chapter-synopsis-markdown,
+.chapter-rail-document .chapter-rail-markdown,
 .chapter-rail-document .chapter-synopsis-empty {
   flex: 1 1 auto;
   min-height: 0;
+  height: auto;
   overflow: auto;
   margin: 0;
   padding: 10px;
   font-size: 12px;
   line-height: 1.65;
 }
+.chapter-rail-markdown h1 { margin: 14px 0 8px; font-size: 18px; }
+.chapter-rail-markdown h2 { margin: 12px 0 6px; font-size: 16px; }
+.chapter-rail-markdown h3,
+.chapter-rail-markdown h4 { margin: 10px 0 6px; font-size: 14px; }
+.chapter-rail-markdown table { font-size: inherit; }
+.chapter-rail-markdown img { max-width: 100%; }
 .chapter-workspace-rail-toolbar { display: flex; justify-content: flex-end; padding: 8px 10px 0; }
 .chapter-workspace-rail-toolbar button { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border); background: var(--surface); border-radius: 4px; padding: 4px 10px; font-size: 12px; }
 .chapter-workspace-rail-toolbar button.active { border-color: var(--accent); color: var(--accent); }
@@ -8656,7 +8676,6 @@ a.project-rail-download {
 }
 .chapter-browse-markdown {
   margin: 0;
-  white-space: pre-wrap;
   word-break: break-word;
   font-family: inherit;
   font-size: 12px;
@@ -8664,6 +8683,22 @@ a.project-rail-download {
   color: var(--text);
   overflow: visible;
 }
+.chapter-browse-markdown > :first-child { margin-top: 0; }
+.chapter-browse-markdown > :last-child { margin-bottom: 0; }
+.chapter-browse-markdown h1,
+.chapter-browse-markdown h2,
+.chapter-browse-markdown h3,
+.chapter-browse-markdown h4 { color: var(--text); }
+.chapter-browse-markdown h1 { margin: 8px 0; font-size: 16px; }
+.chapter-browse-markdown h2 { margin: 8px 0 5px; font-size: 14px; }
+.chapter-browse-markdown h3,
+.chapter-browse-markdown h4 { margin: 7px 0 4px; font-size: 13px; }
+.chapter-browse-markdown p { margin: 0 0 8px; }
+.chapter-browse-markdown ul,
+.chapter-browse-markdown ol { margin: 0 0 8px; padding-left: 1.35em; }
+.chapter-browse-markdown blockquote { margin: 8px 0; padding-left: 9px; border-left: 2px solid var(--border-strong); color: var(--text-muted); }
+.chapter-browse-markdown pre { overflow: auto; }
+.chapter-browse-markdown img { max-width: 100%; }
 .chapter-draft-detail-select-label {
   display: block;
   margin-bottom: 5px;

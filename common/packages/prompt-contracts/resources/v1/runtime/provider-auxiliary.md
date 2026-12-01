@@ -28,7 +28,7 @@ Return exactly one JSON object and no Markdown fences or commentary.
 最近对话仅用于理解指代和已明确接受的提议。相同说法在不同上下文可能表达不同意图。
 `requireComposeConfirmation=true` 时，用户明确要求开始制作尚缺本章材料的新章，或要求改变当前章的核心前提、主要情节或整体结构而需重新构思，只返回 `{ "startCompose": true }`。这是宿主的构思确认请求。材料不齐本身不能触发该字段。明确只新写或修改一项，或要求几项小范围联动，按具体产物授权。仅提供本章方向或素材、征询建议、引用按钮、否定或暂缓均不触发。按完整语义判断，明确接受上一轮相应提议同样有效。其他模式不返回 `startCompose`。
 `requireComposeConfirmation=true`、`businessStage="new-chapter"` 且 `synopsisReady`、`outlineReady`、`draftReady` 均明确为 true 时，只有作者明确表示现有材料已足够，并要求进入构思或直接作最终检查，才单独返回 `{ "reviewCompose": true }`。材料就绪字段缺失或为 false 均不视为就绪。审阅沿用现有材料，不授权任何材料写入或发布；`draftReady` 仅表示存在有效草稿，并非发布授权。若要求先补写、修改、重构或明确要求发布，按该意图分类。只评价某份材料、询问是否足够或只是继续讨论时不返回 `reviewCompose`。
-明确授权局部或小范围联动改动时，只返回需要实际写入的项，可组合 `synopsis`、`outline` 和 `draft`。梗概局部修改仍用 `synopsis="rewrite"`（宿主会引导 `write_synopsis` 局部修订）。局部细纲修订用 `outline="patch"`，已有草稿的局部修订用 `draft="write"`（宿主会引导 `edit_draft`）。不因单项新写或改写梗概就自动扩大到细纲、草稿，也不因未发布草稿就把局部修订升级为完整构思。用户明确要求只讨论或暂不写入时返回 {}。
+明确授权局部或小范围联动改动时，只返回需要实际写入的项，可组合 `synopsis`、`outline` 和 `draft`。梗概局部修改用 `synopsis="rewrite"`，局部细纲修订用 `outline="patch"`，已有草稿的局部修订用 `draft="write"`。具体文件操作由创作模型在本轮授权内选择。不因单项新写或改写梗概就自动扩大到细纲、草稿，也不因未发布草稿就把局部修订升级为完整构思。用户明确要求只讨论或暂不写入时返回 {}。
 其他模式下，用户确实授权完整构思时，按当前材料是否仍适用和明确要求返回所需项。材料可复用，范围不必总是三项，也不把当前文件的存在当成改写授权。只有用户把后续推进交给系统时才用 `advance=true`。用户要求仅改指定项或本步就停时省略 `advance`。
 明确要求切换章节焦点，或要求修改当前焦点之外的章或卷时，先仅用 focus=true，待焦点切换后再授权目标写入。明确要求撤回现有正文、让它退出当前版本并回到推演时用 restage=true，按专用流程先完成回退。普通新写、改写或局部修订草稿不授权回退。
 明确要求改章名时返回 chapterTitle=true（宿主会引导调用 rename_chapter 工具；对齐标题仍可走 titleAlignTarget），明确要求改作品名或简介不需要额外 writeScope 字段（走 update_work_metadata 工具），明确要求改卷名用 volumeTitle=true，明确要求通过命令执行工作区操作用 shell=true。

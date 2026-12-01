@@ -175,6 +175,71 @@ async function closeHarness(harness: ChapterHarness): Promise<void> {
 }
 
 describe("precise chapter progression", () => {
+  it("writes and edits the chapter files by path, reads back pending changes, and refuses unlisted paths", async () => {
+    let round = 0
+    let synopsisPath = ""
+    let outlinePath = ""
+    const draftPath = "工作草稿/第1章.md"
+    const model = createPreciseModel({
+      reply: ({ context }) => {
+        switch (round++) {
+          case 0:
+            expect(context).toContain(JSON.stringify({ kind: "synopsis", path: synopsisPath, access: "write" }))
+            expect(context).toContain(JSON.stringify({ kind: "draft", path: draftPath, access: "write" }))
+            return toolRequest("write_file", { path: "工作草稿/第2章.md", content: composeDraft })
+          case 1:
+            expect(context).toContain('"code":"file_not_allowed"')
+            return toolRequest("write_file", { path: outlinePath, content: composeOutline })
+          case 2:
+            return toolRequest("write_file", { path: synopsisPath, content: composeSynopsis })
+          case 3:
+            return toolRequest("read_file", { path: synopsisPath })
+          case 4:
+            expect(context).toContain(JSON.stringify({ content: composeSynopsis, exists: true, baseDigest: digest(composeSynopsis) }))
+            return toolRequest("edit_file", { path: synopsisPath, baseDigest: digest(composeSynopsis),
+              ops: [{ oldText: "留下的线索", newText: "留下的字条" }] })
+          case 5:
+            return toolRequest("write_file", { path: draftPath, content: composeDraft })
+          case 6:
+            return toolRequest("read_file", { path: draftPath })
+          case 7:
+            expect(context).toContain(JSON.stringify({ content: composeDraft, exists: true, baseDigest: digest(composeDraft) }))
+            return toolRequest("edit_file", { path: draftPath, baseDigest: digest(composeDraft),
+              ops: [{ oldText: "最后上了车。", newText: "她招手，他跨上车。" }] })
+          default:
+            return "三份材料已完成。"
+        }
+      },
+      reviewDraftStyle: async ({ draft }) => {
+        expect(draft).toBe(composeDraft.replace("最后上了车。", "她招手，他跨上车。"))
+        return { verdict: "pass", issues: [], usage: { inputTokens: 4, outputTokens: 2, latencyMs: 0 } }
+      },
+    })
+    const harness = await openChapterHarness("Chapter files by path", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      synopsisPath = await clearChapterPlanningMaterials(harness)
+      outlinePath = synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")
+      const sent = await send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      expect(round).toBe(9)
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath)).toBe(composeSynopsis.replace("留下的线索", "留下的字条"))
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toBe(composeOutline)
+      const savedDraft = await invoke<RevisionDraftVersion>(harness, "chapter.revision.draftVersion.read", {
+        versionId: sent.appendedDraft?.draftVersionId,
+      })
+      expect(savedDraft.heading).toBe(synopsisPath.split("/").at(-1)?.replace(" [剧情梗概].md", ""))
+      expect(sent.messages.at(-1)?.choices).toContainEqual(expect.objectContaining({
+        action: "promote_draft_to_body", publishDraftVersionId: sent.appendedDraft?.draftVersionId,
+      }))
+      expect(sent.messages.at(-1)?.toolRuns?.filter((run) => run.status === "failed")).toEqual([
+        expect.objectContaining({ name: "write_file", arguments: expect.stringContaining("工作草稿/第2章.md") }),
+      ])
+      expect(await invoke<unknown[]>(harness, "chapter.list", {})).toEqual([])
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
   it("start_compose bypasses the classifier, carries prior discussion into model history, and writes all three artifacts", async () => {
     const classifyCalls: string[] = []
     const discussCalls: DiscussCall[] = []
@@ -258,7 +323,7 @@ describe("precise chapter progression", () => {
       expect(assistant?.content).toContain("已按审核更新草稿")
       expect(assistant?.content).not.toContain("补足林烬最后上车的理由")
       expect(reviewInputs[0]).toMatchObject({
-        draft: expect.stringContaining(composeDraft),
+        draft: composeDraft,
         synopsis: expect.stringContaining("末班车广播前追上失踪者留下的线索"),
         outline: expect.stringContaining("林烬发现车票背面有字"),
         instructions: expect.stringContaining("# 去 AI 味审核"),
@@ -338,8 +403,8 @@ describe("precise chapter progression", () => {
 
   it.each([
     { kind: "empty patch", ops: [], lastRun: "review_draft_style", status: "completed", summary: /未生成可应用/u },
-    { kind: "missing anchor", ops: [{ oldText: "林烬", newText: "他" }, { oldText: "并不存在", newText: "换掉" }],
-      lastRun: "edit_draft", status: "failed", summary: /未命中/u },
+    { kind: "missing anchor", ops: [{ oldText: "最后上了车。", newText: "他跨上车。" }, { oldText: "并不存在\n  的原文。", newText: "换掉" }],
+      lastRun: "edit_draft", status: "failed", summary: /第 2 条 oldText 未命中.*"并不存在\\n  的原文。"/u },
     { kind: "below word limit", ops: [{ oldText: "，最后上了车。", newText: "。" }],
       lastRun: "edit_draft", status: "failed", summary: /要求 .* 字/u },
   ])("keeps the original draft on an unusable style review ($kind)", async ({ ops, lastRun, status, summary }) => {
@@ -365,6 +430,12 @@ describe("precise chapter progression", () => {
       const assistant = sent.messages.at(-1)
       expect(assistant?.content).toMatch(summary)
       expect(assistant?.toolRuns?.at(-1)).toMatchObject({ name: lastRun, status })
+      if (lastRun === "edit_draft") {
+        const reloaded = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.list", {})
+        expect(reloaded.messages.at(-1)?.toolRuns?.at(-1)).toMatchObject({
+          name: lastRun, status, resultSummary: expect.stringMatching(summary),
+        })
+      }
       expect(assistant?.choices).toContainEqual(expect.objectContaining({
         action: "promote_draft_to_body", publishDraftVersionId: saved.draftVersionId,
       }))

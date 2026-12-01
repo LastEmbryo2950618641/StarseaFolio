@@ -17,6 +17,9 @@ describe("discuss provider tools", () => {
       }
       if (tool.function.name === "request_read") {
         expect(parameters.required).toContain("reads")
+      } else if (["read_file", "write_file", "edit_file"].includes(tool.function.name)) {
+        expect(parameters.properties.path).toEqual(expect.objectContaining({ type: "string" }))
+        expect(parameters.required ?? []).not.toContain("action")
       } else {
         expect(parameters.required).toContain("action")
       }
@@ -51,6 +54,17 @@ describe("discuss provider tools", () => {
 })
 
 describe("parseDiscussNativeToolCall", () => {
+  it.each([
+    ["read_file", { path: "工作草稿/第1章.md" }],
+    ["write_file", { path: "工作草稿/第1章.md", content: "雨停了。" }],
+    ["edit_file", { path: "工作草稿/第1章.md", ops: [{ oldText: "雨停了。", newText: "雨还在下。" }] }],
+  ])("accepts path-based %s without a separate describe call", (name, args) => {
+    expect(parseDiscussNativeToolCall(name, JSON.stringify(args))).toEqual({
+      action: "invoke",
+      arguments: JSON.stringify(args),
+    })
+  })
+
   it("accepts flat write_draft fields", () => {
     expect(parseDiscussNativeToolCall("write_draft", JSON.stringify({
       action: "invoke",

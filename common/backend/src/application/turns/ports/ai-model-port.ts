@@ -59,6 +59,8 @@ export type ModelExecutionOptions = Readonly<{
   onSchemaRepair?: () => void
   /** Force DeepSeek thinking on for this call regardless of profile default. */
   forceThinking?: boolean
+  /** Native tool names authorized for this discussion request. */
+  discussToolNames?: readonly string[]
   /** `text` bypasses JSON schema/artifact validation and returns raw text. */
   outputMode?: "json" | "text"
 }>

@@ -8,6 +8,9 @@ export const DISCUSS_PROVIDER_TOOL_NAMES = [
   "write_outline",
   "write_draft",
   "edit_draft",
+  "read_file",
+  "write_file",
+  "edit_file",
   "chapter_workflow",
   "publish_draft",
   "restage_chapter",
@@ -37,6 +40,9 @@ const TOOL_SUMMARIES: Readonly<Record<DiscussProviderToolName, string>> = {
   write_outline: "写入当前焦点章完整细纲，或 mode=patch 局部修订",
   write_draft: "追加当前焦点章完整草稿版本；超长可用 mode=chunk 分块",
   edit_draft: "在已有草稿上做局部 search/replace 修订",
+  read_file: "读取授权章节材料路径的文本内容",
+  write_file: "写入授权章节材料路径；chunk 模式仅宿主对草稿开放",
+  edit_file: "按精确文本替换编辑授权章节材料",
   chapter_workflow: "正文推演工具：读取、梗概/细纲/草稿与图治理",
   publish_draft: "发布已确认草稿并触发图治理",
   restage_chapter: "回退章节到指定阶段",
@@ -54,6 +60,9 @@ const FLAT_WRITE_TOOLS = new Set<DiscussProviderToolName>([
   "write_outline",
   "write_draft",
   "edit_draft",
+  "read_file",
+  "write_file",
+  "edit_file",
 ])
 
 const LEGACY_WRAPPED_SCHEMA = {
@@ -100,7 +109,7 @@ const WRITE_DRAFT_SCHEMA = {
     mode: {
       type: "string",
       enum: ["full", "chunk"],
-      description: "full=一次交齐；chunk=分块，按 chunkIndex 递增，最后一块 done=true",
+      description: "full=一次交齐；chunk=分块，仅宿主对草稿开放，按 chunkIndex 递增，最后一块 done=true",
     },
     body: { type: "string", description: "草稿正文（full 为全文；chunk 为本块文本）" },
     heading: { type: "string", description: "可选标题；仅 full 或 chunkIndex=0" },
@@ -108,6 +117,52 @@ const WRITE_DRAFT_SCHEMA = {
     done: { type: "boolean", description: "chunk 模式最后一块为 true" },
   },
   required: ["action"],
+  additionalProperties: false,
+} as const
+
+const FILE_EDIT_OP_SCHEMA = {
+  type: "object",
+  properties: {
+    oldText: { type: "string", minLength: 1 },
+    newText: { type: "string" },
+  },
+  required: ["oldText", "newText"],
+  additionalProperties: false,
+} as const
+
+const READ_FILE_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", enum: ["describe", "invoke"] },
+    path: { type: "string", minLength: 1 },
+  },
+  required: [],
+  additionalProperties: false,
+} as const
+
+const WRITE_FILE_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", enum: ["describe", "invoke"] },
+    path: { type: "string", minLength: 1 },
+    content: { type: "string" },
+    mode: { type: "string", enum: ["full", "chunk"] },
+    chunkIndex: { type: "integer", minimum: 0 },
+    done: { type: "boolean" },
+  },
+  required: [],
+  additionalProperties: false,
+} as const
+
+const EDIT_FILE_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", enum: ["describe", "invoke"] },
+    path: { type: "string", minLength: 1 },
+    ops: { type: "array", minItems: 1, maxItems: 20, items: FILE_EDIT_OP_SCHEMA },
+    baseDigest: { type: "string", minLength: 1 },
+  },
+  required: [],
   additionalProperties: false,
 } as const
 
@@ -189,6 +244,9 @@ function schemaForTool(name: DiscussProviderToolName): Record<string, unknown> {
   }
   if (name === "write_draft") return { ...WRITE_DRAFT_SCHEMA }
   if (name === "edit_draft") return { ...EDIT_DRAFT_SCHEMA }
+  if (name === "read_file") return { ...READ_FILE_SCHEMA }
+  if (name === "write_file") return { ...WRITE_FILE_SCHEMA }
+  if (name === "edit_file") return { ...EDIT_FILE_SCHEMA }
   return { ...LEGACY_WRAPPED_SCHEMA }
 }
 
@@ -267,6 +325,8 @@ export function parseDiscussNativeToolCall(
 function hasFlatWriteFields(record: Record<string, unknown>): boolean {
   return record.markdown !== undefined
     || record.body !== undefined
+    || record.path !== undefined
+    || record.content !== undefined
     || record.ops !== undefined
     || record.chunkIndex !== undefined
     || record.done !== undefined

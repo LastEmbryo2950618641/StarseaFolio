@@ -10,6 +10,7 @@ const TOOL_NAMES = new Set([
   "load_skill", "conversation_archive", "original_work_search", "original_work_download",
   "character_update", "rename_chapter", "update_work_metadata",
   "write_synopsis", "write_outline", "write_draft", "edit_draft",
+  "read_file", "write_file", "edit_file",
 ])
 
 /** Parse the optional plain-text tool request block used for non-native tools. */
@@ -59,7 +60,7 @@ export function parseComposeToolRequest(text: string): {
     }
   }
   const name = parsed.name
-  const action = parsed.action
+  const action = parsed.action ?? (name === "read_file" || name === "write_file" || name === "edit_file" ? "invoke" : undefined)
   if (name === "request_read") {
     throw new ComposeProtocolError("request_read 只能使用原生函数调用，不能写在 <tool-request> 文本块里。")
   }
