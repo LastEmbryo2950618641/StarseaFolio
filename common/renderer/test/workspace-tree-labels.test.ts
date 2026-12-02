@@ -44,6 +44,12 @@ describe("workspace tree labels", () => {
     expect(html).toContain("写作基调.md（系统）".replace("写作基调.md", "01-世界与基础规则.md"))
   })
 
+  it("resolves the Chinese compose prompt path without adding a line suffix", () => {
+    expect(resolveWorkspaceAbsolutePath("提示词/基础规则/阶段提示词/02-构思阶段.md", {
+      workspaceRootRef: "C:\\Books\\名册归位",
+    })).toBe("C:\\Books\\名册归位\\提示词\\基础规则\\阶段提示词\\02-构思阶段.md")
+  })
+
   it("resolves absolute paths for project files and shared presentation rules", () => {
     const roots = { workspaceRootRef: "C:\\Books\\雾港纪事", sharedPresentationRoot: "D:\\SharedRules" }
     expect(resolveWorkspaceAbsolutePath("设定集/人物/林照.md", roots))

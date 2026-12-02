@@ -110,6 +110,30 @@ describe("prompt library", () => {
     expect((await prompts.loadUserMessageBrackets({ phase: "interpret" })).after).toBe("保存后的第二版\n")
   })
 
+  it("loads creation guidance from the slim compose document and keeps separate entry protocols", async () => {
+    const library = await temporaryLibrary()
+    await library.ensureSeeded()
+    const prompts = new NodePromptResourceAdapter(packageRoot, library)
+    const compose = await prompts.loadComposePrompt("full")
+    const discuss = await prompts.loadDefaultPromptPack("synopsis_discuss")
+    expect(compose.text).toContain("<review-draft-style/>")
+    expect((await prompts.loadComposePrompt()).text).not.toMatch(/review-draft-style|## 完整构思|## 直接编辑|## 只读终审/u)
+    expect((await prompts.loadComposePrompt("edit")).text).toContain("保留范围外文字")
+    const review = (await prompts.loadComposePrompt("review")).text
+    expect(review).toContain("宿主另行装载文风审核技能")
+    expect(review).not.toContain("<review-draft-style/>")
+    expect(compose.text + discuss.text).not.toMatch(/开始推演|批量推演|start_turn|chapterDraftProposal|contentMarkdown|开书冷启动/u)
+    expect((await prompts.loadOutlineToDraftGuide()).text).toContain("上一章结尾或相关已发布章节段落")
+    expect((await prompts.loadPrompt("book-cold-start")).text).toContain("作品风格的 8 个小节")
+
+    const formalDraft = await prompts.loadPhase("draft", "compose")
+    expect(formalDraft.ref).toContain("resources/v1/phases/draft.md")
+    expect(formalDraft.text.trim()).toBe((await readFile(join(packageRoot, "resources/v1/phases/draft.md"), "utf8")).trim())
+    const mirrors = await library.buildWorkspaceMirrorFiles()
+    expect(mirrors.find((file) => file.relativePath === "提示词/基础规则/阶段提示词/02-构思阶段.md")?.markdown)
+      .toBe(await library.readEffective("resources/v1/prompt-docs/stages/02-compose.md"))
+  })
+
   it("maps new prompt document paths back to one library entry", async () => {
     const library = await temporaryLibrary()
     await library.ensureSeeded()
@@ -221,17 +245,38 @@ describe("prompt library", () => {
     expect((await readSeedManifest(library)).seeds[targetPath]).toBe(seedDigest(bundled))
   })
 
-  it("loads old custom rules from the merged compose document", async () => {
+  it("keeps migrated author rules in their respective sections without restoring the old defaults", async () => {
     const library = await temporaryLibrary()
     const directory = join(library.libraryRoot, "基础规则/阶段提示词")
     await mkdir(directory, { recursive: true })
+    await writeFile(join(directory, "02-梗概阶段.md"), "我的旧梗概规则\n")
     await writeFile(join(directory, "细纲阶段.md"), "我的旧细纲规则\n")
     const draft = await bundledMarkdown({ resourcePath: "resources/v1/prompt-docs/stages/03-draft.md" })
-    await writeFile(join(directory, "03-草稿阶段.md"), draft.replace("<!-- /skill:outline-to-draft -->", "我的旧草稿规则\n\n<!-- /skill:outline-to-draft -->"))
+    const oldDraft = draft.replace("<!-- /skill:outline-to-draft -->", "我的旧草稿规则\n\n<!-- /skill:outline-to-draft -->")
+    await writeFile(join(directory, "03-草稿阶段.md"), oldDraft)
+    await library.ensureSeeded()
     await library.ensureSeeded()
     const adapter = new NodePromptResourceAdapter(packageRoot, library)
-    expect((await adapter.loadComposePrompt()).text).toContain("我的旧细纲规则")
-    expect((await adapter.loadOutlineToDraftGuide()).text).toContain("我的旧草稿规则")
+    expect((await adapter.loadComposePrompt()).text).not.toMatch(/我的旧|迁移自/u)
+    expect((await adapter.loadDefaultPromptPack("synopsis_discuss")).text).not.toMatch(/我的旧|迁移自/u)
+    expect((await adapter.loadUserToSynopsisGuide()).text).toContain("我的旧梗概规则")
+    expect((await adapter.loadSynopsisToOutlineGuide()).text).toContain("我的旧细纲规则")
+    const draftGuide = (await adapter.loadOutlineToDraftGuide()).text
+    expect(draftGuide).toContain("### 迁移自 03-草稿阶段.md\n\n我的旧草稿规则\n")
+    expect(draftGuide).toContain("再按人物、伏笔和事件线补读前几章")
+    expect(draftGuide).not.toMatch(/我的旧梗概规则|我的旧细纲规则/u)
+    expect(await readFile(join(directory, "03-草稿阶段.md"), "utf8")).toBe(oldDraft)
+  })
+
+  it("keeps a markerless legacy draft out of ordinary discussion", async () => {
+    const library = await temporaryLibrary()
+    const directory = join(library.libraryRoot, "基础规则/阶段提示词")
+    await mkdir(directory, { recursive: true })
+    await writeFile(join(directory, "03-草稿阶段.md"), "无标记的草稿偏好\n")
+    await library.ensureSeeded()
+    const adapter = new NodePromptResourceAdapter(packageRoot, library)
+    expect((await adapter.loadComposePrompt()).text).not.toContain("无标记的草稿偏好")
+    expect((await adapter.loadOutlineToDraftGuide()).text).toContain("无标记的草稿偏好")
   })
 
   it("serializes concurrent seeding without leaving temp files", async () => {

@@ -47,7 +47,7 @@ export const PASSIVE_PROMPTS: readonly PassivePromptDefinition[] = Object.freeze
     resourcePath: "resources/skills/starsea-writing/SKILL.md",
     stageDocument: "compose",
     stageMarker: "skill:starsea-writing",
-    defaultPhases: ["synopsis_discuss"],
+    defaultPhases: [],
   },
   {
     id: "discuss-workflow",

@@ -519,7 +519,9 @@ describe("discuss session chain", () => {
       const secondSend = model.calls.slice(afterFirst)
       expect(secondSend.length).toBeGreaterThan(0)
       expect(secondSend[0]?.contextKinds).toContain("phase_request")
-      expect(secondSend[0]?.systemRules).toContain("你负责虚构小说的创作与续写")
+      expect(secondSend[0]?.systemRules).toContain("按作者本轮明确的目标、范围和宿主发放的权限")
+      expect(secondSend[0]?.systemRules).not.toContain("旧版讨论规则")
+      expect(secondSend[0]?.systemRules).not.toContain("# 去 AI 味与写作声音")
       expect(secondSend[0]?.conversationHistory).toBeUndefined()
       expect(secondSend[0]?.evidenceOwnerIds.some((ownerId) => ownerId.includes("描写规则"))).toBe(false)
 

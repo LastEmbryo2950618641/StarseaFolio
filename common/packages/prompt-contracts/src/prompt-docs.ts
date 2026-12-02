@@ -63,7 +63,7 @@ export function stagePromptDocForPhase(phase: AIPhase): PromptDocDefinition | un
 /** Old stage documents include technical subphase and skill appendices. Only their shared prose
  * belongs on every call in that business stage. Plain author-edited Markdown passes through intact. */
 export function sharedStageMarkdown(markdown: string): string {
-  return markdown.replace(/<!-- ((?:phase|skill):[\w-]+) -->[\s\S]*?<!-- \/\1 -->/gu, "").trimEnd() + "\n"
+  return markdown.replace(/<!-- ((?:phase|skill|discuss):[\w-]+) -->[\s\S]*?<!-- \/\1 -->/gu, "").trimEnd() + "\n"
 }
 
 export const STAGE_PROMPT_SECTIONS: Readonly<Record<string, Readonly<{ doc: string; marker: string }>>> = Object.freeze({

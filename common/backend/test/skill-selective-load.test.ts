@@ -29,22 +29,26 @@ describe("skill selective loading", () => {
     }
   })
 
-  it("keeps fixed writing and settings rules in both system composites", async () => {
+  it("keeps only world and base rules sticky, with phase-gated prose and query rules", async () => {
     const adapter = new NodePromptResourceAdapter(packageRoot)
     const overview = await adapter.loadWorldRulesOverview()
     expect(overview.text).toContain("你负责虚构小说的创作与续写")
-    for (const { text } of [await adapter.loadTurnSystemRules(), await adapter.loadSynopsisDiscussSystemRules()]) {
-      expect(text).toContain(overview.text.trim())
+    const defaultTurn = await adapter.loadTurnSystemRules()
+    const defaultDiscuss = await adapter.loadSynopsisDiscussSystemRules()
+    for (const { text } of [defaultTurn, defaultDiscuss]) {
+      expect(text).toContain("# 世界推演规则总览")
       expect(text).not.toContain("平台 Skill 索引")
-      for (const body of [
-        "# 去 AI 味（deslop）", "# 对话与台词（dialogue）", "# 人味 / 失控感（human）",
-        "# 情绪描写 · 演出来别喊出来（emotion）", "# 37. 项目风格手册与角色声音规范",
-        "# 106. 命名、称谓、术语与可识别性一致性专项", "# 75. 对话潜台词、战术话轮与高密度台词专项",
-        "文风档案生成与单独重建", "# 设定集默认查询规则", "专项参考要点",
-        "不得把明确意思改写成抽象概念、象征或口号", "使用现代中文，不擅自转成古白话、文言句法或仿古腔",
-        "把人变成规矩",
-      ]) expect(text).toContain(body)
+      expect(text).not.toContain("# 去 AI 味（deslop）")
+      expect(text).not.toContain("# 设定集默认查询规则")
+      expect(text).not.toContain("《去 AI 味与写作声音》")
     }
+    expect((await adapter.loadTurnSystemRules({ phase: "draft" })).text).toContain("# 去 AI 味与写作声音")
+    expect((await adapter.loadSynopsisDiscussSystemRules({ includeProseRules: true })).text)
+      .toContain("# 去 AI 味与写作声音")
+    expect((await adapter.loadTurnSystemRules({ workflow: "query" })).text)
+      .toContain("# 查询事实规则")
+    expect((await adapter.loadTurnSystemRules({ phase: "revision_review" })).text)
+      .toContain("# 修订审核规则")
   })
 
   it("only lists and explicitly loads the two on-demand skills", async () => {
@@ -64,8 +68,8 @@ describe("skill selective loading", () => {
     expect(review.skillId).toBe("draft-style-review")
     expect(review.text).toContain("【skill:draft-style-review】")
     expect(review.text).toContain("# 去 AI 味审核")
-    expect(review.text).toContain('{"verdict":"pass","issues":[]}')
-    expect(review.text).toContain("不生成、续写、重写或替换小说段落")
+    expect(review.text).toContain('{"verdict":"pass","issues":[],"ops":[]}')
+    expect(review.text).toContain("你只生成审核结果与补丁，由宿主校验和保存")
   })
 
   it("loads only passive prompts in the default packs for each phase", async () => {
@@ -74,7 +78,7 @@ describe("skill selective loading", () => {
       (await adapter.loadSkill(id)).text.replace(/^【skill:[^\n]+\n\n---\n\n/u, "").trim()
     )))
     for (const [phase, expected] of [
-      ["synopsis_discuss", ["starsea-writing", "discuss-workflow", "plot-synopsis"]],
+      ["synopsis_discuss", ["discuss-workflow", "plot-synopsis"]],
       ["draft", ["outline-to-draft"]],
       ["settings_extraction", ["settings-revision"]],
     ] as const) {
@@ -96,12 +100,21 @@ describe("skill selective loading", () => {
   it("loads the canonical compose phase prompt for synopsis discussion", async () => {
     const adapter = new NodePromptResourceAdapter(packageRoot)
     const phase = await adapter.loadComposePrompt()
-    // 讨论默认取构思阶段文档；无显式阶段时按技术子阶段取对应小节。
+    const full = await adapter.loadComposePrompt("full")
+    const edit = await adapter.loadComposePrompt("edit")
+    const review = await adapter.loadComposePrompt("review")
     expect((await adapter.loadPhase("synopsis_discuss")).ref).toContain("prompt-docs/stages/02-compose.md")
-    expect(phase.ref).toContain("prompt-docs/stages/02-compose.md")
-    expect(phase.text).toContain("创作台构思的回复协议")
+    for (const prompt of [phase, full, edit, review]) {
+      expect(prompt.ref).toContain("prompt-docs/stages/02-compose.md")
+      expect(prompt.text).toContain("创作台构思")
+    }
     expect(phase.text).toContain("本轮只讨论时用普通文本")
-    expect(phase.text).toContain("完整构思默认一次交齐")
+    expect(phase.text).not.toContain("<review-draft-style/>")
+    expect(phase.text).not.toContain("完整构思材料齐备后")
+    expect(full.text).toContain("完整构思材料齐备后")
+    expect(edit.text).toContain("只读写本轮任务所需的材料")
+    expect(review.text).toContain("只给结论与建议")
+    expect(review.text).not.toContain("只读写本轮任务所需的材料")
   })
 
   it("does not expose the retired deslop skill script through the skill whitelist", () => {

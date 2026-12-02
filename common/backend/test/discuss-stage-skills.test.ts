@@ -10,10 +10,26 @@ import { synopsisConversationStreamHub } from "../src/application/chapters/synop
 import { digest, siblingPlanningMarkdownPath } from "../src/core/index.js"
 import { FakeAiModelAdapter } from "../src/infrastructure/models/fake-ai-model-adapter.js"
 import { openChapterHarness, prepareChapterPlanning, prepareVolumePlanning, seedCommittedChapter, type ChapterHarness } from "./helpers/chapter-coordination-harness.js"
-import { textFixtureModel } from "./helpers/discuss-fixture-text.js"
+
+function chapterFileWrite(path: string, content: string): string {
+  return `<tool-request>\nname: write_file\naction: invoke\narguments: ${JSON.stringify({ path, content })}\n</tool-request>`
+}
+
+function chapterPlanningPaths(harness: ChapterHarness): [string, string] {
+  const database = new Database(join(harness.applicationDataRoot, "projects", harness.projectId, "project.sqlite"))
+  try {
+    const { synopsis_path: synopsisPath } = database.prepare(
+      "SELECT synopsis_path FROM synopsis_conversation_sessions WHERE project_id = ? AND chapter_sequence = 1",
+    ).get(harness.projectId) as { synopsis_path: string }
+    return [synopsisPath, siblingPlanningMarkdownPath(synopsisPath, "outline")!]
+  } finally {
+    database.close()
+  }
+}
 
 /** discuss 基础包 = 三个阶段共用的指南；其余 prompt 由 service 按本轮动作注入 phasePrompt。 */
-const BASE_DISCUSS_PROMPT_IDS = ["starsea-writing", "discuss-workflow", "plot-synopsis"] as const
+const BASE_DISCUSS_PROMPT_IDS = ["discuss-workflow", "plot-synopsis"] as const
+const DRAFT_STYLE_MARKERS = ["【skill:starsea-writing】", "《去 AI 味与写作声音》"] as const
 const STAGE_ONLY_PROMPT_IDS = [
   "user-to-synopsis",
   "synopsis-to-outline",
@@ -116,6 +132,7 @@ function expectBasePromptPack(capture: DiscussCapture): void {
   const packs = promptPackMessages(capture)
   expect(packs).toHaveLength(1)
   const pack = packs[0]!
+  expect(pack).not.toContain("【prompt:starsea-writing】")
   expect(pack).not.toMatch(/【skill(?:-pack)?:/u)
   expect(capture.phasePromptText).not.toMatch(/【skill(?:-pack)?:/u)
   for (const promptId of BASE_DISCUSS_PROMPT_IDS) {
@@ -202,7 +219,7 @@ describe("discuss stage prompt injection", () => {
     }
   })
 
-  it("keeps the default pack at the three shared prompts and only adds stage prompts to the turn prompt", async () => {
+  it("keeps the default pack at the shared prompts and adds only stage prompts to the turn", async () => {
     const captures: DiscussCapture[] = []
     const model = createDiscussModel({ captures })
     const harness = await openChapterHarness("Discuss base prompt pack", { model })
@@ -212,10 +229,11 @@ describe("discuss stage prompt injection", () => {
       const capture = captures[0]
       expect(capture).toBeDefined()
       expectBasePromptPack(capture!)
-      // 已有细纲时注入写草稿指南；讨论链只追加，指南会留在历史里供后续轮次继续可见。
       expectPhasePromptIds(harness, capture!, [])
       expect(capture!.contextMessages.filter((message) => message.content.startsWith(DRAFT_GUIDE_HEADER)))
-        .toHaveLength(1)
+        .toHaveLength(0)
+      expect(capture!.contextMessages.map((message) => message.content).join("\n"))
+        .not.toContain("《去 AI 味与写作声音》")
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })
@@ -239,28 +257,29 @@ describe("discuss stage prompt injection", () => {
     }
   })
 
-  it("injects both planning guides when the router authorizes a synopsis write", async () => {
+  it("does not attach draft rules for a synopsis-only authorized write", async () => {
     const captures: DiscussCapture[] = []
+    let synopsisPath = ""
+    const rewritten = `${synopsis}\n\n他决意追查，赶上了末班车。`
     const model = createDiscussModel({
       captures,
       classifyScope: () => ({ synopsis: "rewrite" }),
-      artifact: () => ({
-        assistantMessage: [
-          COMPOSE_TAGS.synopsisStart, synopsis, COMPOSE_TAGS.synopsisEnd,
-          COMPOSE_TAGS.outlineStart, "- 林烬追上末班车。", COMPOSE_TAGS.outlineEnd,
-          COMPOSE_TAGS.draftStart, "林烬攥紧车票，跃上末班车。", COMPOSE_TAGS.draftEnd,
-        ].join("\n"),
-      }),
+      artifact: () => ({ assistantMessage: captures.length === 1
+        ? chapterFileWrite(synopsisPath, rewritten)
+        : "已修改梗概。" }),
     })
-    const harness = await openChapterHarness("Discuss synopsis write prompt", { model: textFixtureModel(model) })
+    const harness = await openChapterHarness("Discuss synopsis write prompt", { model })
     try {
       await prepareChapterPlanning(harness)
+      synopsisPath = chapterPlanningPaths(harness)[0]
       const result = await send(harness, "把梗概改成他赶上末班车。")
       const capture = captures[0]
       expect(capture).toBeDefined()
       expectBasePromptPack(capture!)
-      expectPhasePromptIds(harness, capture!, ["user-to-synopsis", "synopsis-to-outline"])
-      expect(result.appendedDraft).toBeDefined()
+      expectPhasePromptIds(harness, capture!, ["user-to-synopsis"])
+      expect(capture!.contextMessages.filter((message) => message.content.startsWith(DRAFT_GUIDE_HEADER))).toHaveLength(0)
+      expect(result.appendedDraft).toBeUndefined()
+      expect(readFileSync(join(harness.workspaceRootRef, synopsisPath), "utf8")).toContain("他决意追查，赶上了末班车。")
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })
@@ -317,27 +336,38 @@ describe("discuss stage prompt injection", () => {
     }
   })
 
-  it("keeps anti-AI rules in the system prefix instead of re-injecting them for a draft write", async () => {
+  it("loads draft rules only during an authorized draft write, not subsequent ordinary discussion", async () => {
     const captures: DiscussCapture[] = []
+    let turn = 0
     const model = createDiscussModel({
       captures,
-      classifyScope: () => ({ draft: "write" }),
+      classifyScope: () => turn++ === 0 ? ({ draft: "write" }) : ({}),
       artifact: () => ({
-        assistantMessage: `${COMPOSE_TAGS.draftStart}\n# 第一章 雨夜旧站台\n\n广播响了三遍。林烬把车票按在掌心里，最后没有回头。\n${COMPOSE_TAGS.draftEnd}`,
+        assistantMessage: captures.length === 1
+          ? `${COMPOSE_TAGS.draftStart}\n# 第一章 雨夜旧站台\n\n广播响了三遍。林烬把车票按在掌心里，最后没有回头。\n${COMPOSE_TAGS.draftEnd}`
+          : "我们可以先讨论这个开场的节奏。",
       }),
     })
     const harness = await openChapterHarness("Discuss draft write prompts", { model })
     try {
       await prepareChapterPlanning(harness)
       await send(harness, "按细纲写一版正文。")
-      const capture = captures[0]
-      expect(capture).toBeDefined()
-      expectBasePromptPack(capture!)
-      expectPhasePromptIds(harness, capture!, [])
-      // outline-to-draft 仍只走既有 discussionDraftGuide，不在阶段 prompt 里重复。
-      expect(capture!.phasePromptText).not.toContain("【prompt:outline-to-draft】")
-      expect(capture!.contextMessages.filter((message) => message.content.startsWith(DRAFT_GUIDE_HEADER)))
+      await send(harness, "先普通讨论，不要写正文。")
+      const [authorizedCapture, ordinaryCapture] = captures
+      expect(authorizedCapture).toBeDefined()
+      expectBasePromptPack(authorizedCapture!)
+      expectPhasePromptIds(harness, authorizedCapture!, [])
+      expect(authorizedCapture!.phasePromptText).not.toContain("【prompt:outline-to-draft】")
+      expect(authorizedCapture!.contextMessages.filter((message) => message.content.startsWith(DRAFT_GUIDE_HEADER)))
         .toHaveLength(1)
+      expect(ordinaryCapture).toBeDefined()
+      expectBasePromptPack(ordinaryCapture!)
+      expect(ordinaryCapture!.contextMessages.filter((message) => message.content.startsWith(DRAFT_GUIDE_HEADER)))
+        .toHaveLength(0)
+      expect(ordinaryCapture!.contextMessages.map((message) => message.content).join("\n"))
+        .not.toContain("《去 AI 味与写作声音》")
+      expect(ordinaryCapture!.contextMessages.map((message) => message.content).join("\n"))
+        .not.toContain("【skill:starsea-writing】")
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })
@@ -377,56 +407,50 @@ describe("discuss stage prompt injection", () => {
       rmSync(harness.root, { recursive: true, force: true })
     }
   })
-  it.each([false, true])("requires writing tools for an authorized composition (legacy tags=%s)", async (legacyTags) => {
-    const full = [
-      COMPOSE_TAGS.synopsisStart, "林烬在末班车前追上线索。", COMPOSE_TAGS.synopsisEnd,
-      COMPOSE_TAGS.outlineStart, "- 章定位：追查。", COMPOSE_TAGS.outlineEnd,
-      COMPOSE_TAGS.draftStart, "# 第一章 末班车", "", "林烬跑向站台。", COMPOSE_TAGS.draftEnd,
-    ].join("\n")
+  it.each([false, true])("requires file tools for a linked edit (legacy tags=%s)", async (legacyTags) => {
+    const captures: DiscussCapture[] = []
+    const updatedSynopsis = `${synopsis}\n\n林烬在末班车前追上线索。`
+    const updatedOutline = `${outline}\n- 车门合拢前，林烬决定追查。`
+    let planningPaths: [string, string]
     const model = createDiscussModel({
-      captures: [],
-      classifyScope: () => ({ synopsis: "rewrite", outline: "rewrite", draft: "write" }),
-      artifact: () => ({ assistantMessage: full }),
+      captures,
+      classifyScope: () => ({ synopsis: "rewrite", outline: "rewrite" }),
+      artifact: () => ({ assistantMessage: legacyTags
+        ? [COMPOSE_TAGS.synopsisStart, updatedSynopsis, COMPOSE_TAGS.synopsisEnd,
+            COMPOSE_TAGS.outlineStart, updatedOutline, COMPOSE_TAGS.outlineEnd].join("\n")
+        : captures.length === 1 ? chapterFileWrite(planningPaths[0], updatedSynopsis)
+          : captures.length === 2 ? chapterFileWrite(planningPaths[1], updatedOutline)
+            : "已修改梗概和细纲。" }),
     })
     const execute = model.execute.bind(model)
     model.execute = async (request, options) => {
       if (request.phase === "synopsis_discuss") {
         expect(options?.outputMode).toBe("text")
-        expect(options?.phasePrompt?.text).toContain("本轮执行完整构思：在同一讨论循环内按序交付 write_synopsis → write_outline → write_draft")
-        expect(options?.phasePrompt?.text).toContain("分块草稿按回执指定的序号续写，直到收到 draft_written")
-        expect(options?.phasePrompt?.text).not.toContain("输出 JSON：顶层含")
+        expect(options?.phasePrompt?.text).toContain("只读写本轮任务所需的材料")
+        expect(options?.phasePrompt?.text).not.toContain("<review-draft-style/>")
+        expect(options?.phasePrompt?.text).toContain("write_file")
+        expect(options?.phasePrompt?.text).not.toMatch(/开始推演|write_synopsis → write_outline → write_draft|输出 JSON：顶层含/u)
         expect(options?.onSchemaRepair).toBeUndefined()
-        for (const chunk of [full.slice(0, 20), full.slice(20)]) options?.onPartial?.({ contentDelta: chunk })
       }
       return execute(request, options)
     }
-    const harness = await openChapterHarness("Discuss compose text", { model: legacyTags ? model : textFixtureModel(model) })
+    const harness = await openChapterHarness("Discuss linked edit text", { model })
     try {
       await prepareChapterPlanning(harness)
-      const database = new Database(join(harness.applicationDataRoot, "projects", harness.projectId, "project.sqlite"))
-      const currentPaths = (): [string, string] => {
-        const { synopsis_path: synopsisPath } = database.prepare(
-          "SELECT synopsis_path FROM synopsis_conversation_sessions WHERE project_id = ? AND chapter_sequence = 1",
-        ).get(harness.projectId) as { synopsis_path: string }
-        return [synopsisPath, siblingPlanningMarkdownPath(synopsisPath, "outline")!]
-      }
-      const readPlanning = (): string[] => currentPaths().map((path) => readFileSync(join(harness.workspaceRootRef, path), "utf8"))
-      try {
-        const before = readPlanning()
-        const result = await send(harness, "重写梗概和细纲，然后接着写草稿。")
-        if (legacyTags) {
-          expect(result.appendedDraft).toBeUndefined()
-          expect(result.messages.at(-1)?.content).toContain("本轮未交齐通过校验的写入结果")
-          expect(readPlanning()).toEqual(before)
-        } else {
-          expect(result.appendedDraft).toMatchObject({ draftVersionId: expect.any(String) })
-          expect(readPlanning()).toEqual([expect.stringContaining("林烬在末班车前追上线索。"), expect.stringContaining("- 章定位：追查。")])
-        }
-      } finally {
-        database.close()
+      planningPaths = chapterPlanningPaths(harness)
+      const readPlanning = (): string[] => planningPaths.map((path) => readFileSync(join(harness.workspaceRootRef, path), "utf8"))
+      const before = readPlanning()
+      const result = await send(harness, "重写梗概和细纲，让林烬在末班车前追上线索。不改草稿。")
+      expect(result.appendedDraft).toBeUndefined()
+      expect(captures.length).toBeGreaterThan(0)
+      if (legacyTags) {
+        expect(readPlanning()).toEqual(before)
+      } else {
+        expect(readPlanning()).toEqual([expect.stringContaining("林烬在末班车前追上线索。"), expect.stringContaining("车门合拢前，林烬决定追查。")])
       }
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })
     }
-  })})
+  })
+})

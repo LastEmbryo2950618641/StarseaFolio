@@ -53,6 +53,8 @@ export type ModelExecutionOptions = Readonly<{
   /** Exact current author text; null for host actions, chapter bodies and automatic handoffs. */
   authorMessage?: string | null
   phasePrompt?: PromptResource
+  /** Discussion calls attach the prose rules only when this round may write or revise chapter prose. */
+  includeProseRules?: boolean
   /** When set, adapters should stream provider deltas when the protocol supports it. */
   onPartial?: (partial: ModelStreamPartial) => void
   /** Called before a schema-repair completion so UIs can reset streamed resulting text. */
@@ -164,12 +166,12 @@ export interface PromptResourcePort {
   loadSettingsQueryGuide(): Promise<PromptResource>
   loadSettingsRevisionGuide(): Promise<PromptResource>
   loadDiscussCreationDeskWorkflow(): Promise<PromptResource>
-  loadTurnSystemRules(): Promise<PromptResource>
-  loadSynopsisDiscussSystemRules(): Promise<PromptResource>
+  loadTurnSystemRules(input?: Readonly<{ phase?: AIPhase; workflow?: string; includeProseRules?: boolean }>): Promise<PromptResource>
+  loadSynopsisDiscussSystemRules(input?: Readonly<{ includeProseRules?: boolean }>): Promise<PromptResource>
   loadPhase(phase: AIPhase, stage?: "ingestion" | "compose"): Promise<PromptResource>
   /** Editable business-stage instructions, selected by the host's action rather than the model subphase. */
   loadNewChapterDiscussion?(): Promise<PromptResource>
-  loadComposePrompt?(): Promise<PromptResource>
+  loadComposePrompt?(mode?: "full" | "edit" | "review"): Promise<PromptResource>
   loadChapterIngestion?(): Promise<PromptResource>
   /** Load one platform skill body (+ optional references) after an explicit load_skill request. */
   loadSkill(skillId: string, options?: Readonly<{ includeReferences?: boolean }>): Promise<LoadedSkillResource>

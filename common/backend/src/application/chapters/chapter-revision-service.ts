@@ -700,7 +700,7 @@ export class ChapterRevisionService {
           sequence: 0,
           role: "system",
           kind: "system_rules",
-          content: (await this.dependencies.prompts.loadTurnSystemRules()).text,
+          content: (await this.dependencies.prompts.loadTurnSystemRules({ phase: "revision_review", workflow: "revision" })).text,
         }],
       })
       if (execution.result.artifact === undefined) {

@@ -5,17 +5,35 @@ import type { BackendProcess } from "../src/main/backend-process.js"
 import type { FileCredentialVault } from "../src/main/credential-vault.js"
 import { registerIpcRouter } from "../src/main/ipc-router.js"
 
-const { handlers } = vi.hoisted(() => ({
+const { handlers, writeClipboardText } = vi.hoisted(() => ({
   handlers: new Map<string, (event: unknown, payload: unknown) => unknown>(),
+  writeClipboardText: vi.fn(),
 }))
 
 vi.mock("electron", () => ({
   app: {},
+  clipboard: { writeText: writeClipboardText },
   dialog: {},
   net: {},
   shell: {},
   ipcMain: { handle: (channel: string, handler: (event: unknown, payload: unknown) => unknown) => { handlers.set(channel, handler) } },
 }))
+
+it("copies the exact absolute path through the native clipboard from the main frame only", () => {
+  const mainFrame = {}
+  const webContents = { mainFrame }
+  registerIpcRouter({} as BackendProcess, { webContents } as Parameters<typeof registerIpcRouter>[1], {} as FileCredentialVault, "unused")
+  const copy = handlers.get("worldseed:copy-file-path")
+  if (copy === undefined) throw new Error("Missing copy file path handler")
+  const event = { sender: webContents, senderFrame: mainFrame }
+  const path = "C:\\Books\\名册归位\\提示词\\基础规则\\阶段提示词\\02-构思阶段.md"
+
+  expect(() => copy({ ...event, senderFrame: {} }, path)).toThrow("main window frame")
+  expect(() => copy(event, "阶段提示词/02-构思阶段.md")).toThrow("absolute file path")
+  expect(writeClipboardText).not.toHaveBeenCalled()
+  copy(event, path)
+  expect(writeClipboardText).toHaveBeenCalledExactlyOnceWith(path)
+})
 
 it("returns the committed custom selection and 3M context from the desktop save", async () => {
   const custom = {

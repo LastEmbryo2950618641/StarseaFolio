@@ -2,6 +2,11 @@ import { aiPhaseValues, type AIPhase } from "@starseafolio/contracts"
 
 import { SYSTEM_PROMPT_DOCS } from "./prompt-docs.js"
 
+const [worldRulesDoc, contentDoc, writingVoiceDoc, queryFactsDoc, revisionAuditDoc] = SYSTEM_PROMPT_DOCS
+export const PROSE_RULE_RESOURCES = [contentDoc, writingVoiceDoc] as const
+export const QUERY_FACTS_PROMPT_DOC = queryFactsDoc
+export const REVISION_AUDIT_PROMPT_DOC = revisionAuditDoc
+
 export const PROMPT_CONTRACT_VERSION = "v1" as const
 export const WORLD_RULES_OVERVIEW_RESOURCE = "resources/v1/world-rules-overview.md" as const
 export const BASE_RULES_RESOURCE = "resources/v1/base-rules.md" as const
@@ -48,7 +53,7 @@ export const WEBNOVEL_VENDOR_WRITE_RULE_RESOURCES = Object.freeze([
  * Skill index is discuss-only (it needs load_skill); writing/query guides load by phase/skill.
  */
 export const PLATFORM_BASE_RULE_RESOURCES = Object.freeze([
-  ...SYSTEM_PROMPT_DOCS,
+  worldRulesDoc,
 ] as const)
 
 /** Discuss uses the shared fixed system prompts. Stage prompts and explicit skills are loaded separately. */

@@ -29,10 +29,22 @@ export const RETIRED_LIBRARY_PATHS = [
 
 const COMPOSE_RESOURCE = "resources/v1/prompt-docs/stages/02-compose.md"
 const LEGACY_COMPOSE_DOCS = [
-  ["02-梗概阶段.md", "resources/v1/prompt-docs/stages/02-synopsis.md"],
-  ["03-草稿阶段.md", "resources/v1/prompt-docs/stages/03-draft.md"],
-  ["细纲阶段.md", "resources/v1/synopsis-to-outline-guide.md"],
+  ["02-梗概阶段.md", "resources/v1/prompt-docs/stages/02-synopsis.md", "skill:user-to-synopsis"],
+  ["03-草稿阶段.md", "resources/v1/prompt-docs/stages/03-draft.md", "skill:outline-to-draft"],
+  ["细纲阶段.md", "resources/v1/prompt-docs/stages/02-synopsis.md", "skill:synopsis-to-outline"],
 ] as const
+
+// This released default also appeared in flat libraries whose manifest still recorded the prior default.
+const PREVIOUS_BEFORE_USER_DEFAULT = "1d98c92bd9a8ba8478a001e00b4ee9124370ba1ec9ada0e7efb2f8e8c9980bde" as const
+
+function isKnownBeforeUserDefault(libraryPath: string, digest: string): boolean {
+  return libraryPath === "基础规则/消息前后/01-用户消息前.md" && digest === PREVIOUS_BEFORE_USER_DEFAULT
+}
+
+function addedMarkdownLines(markdown: string, baseline: string): string {
+  const baselineLines = new Set(normalizeMarkdown(baseline).split("\n").map((line) => line.trim()))
+  return normalizeMarkdown(markdown).split("\n").filter((line) => line.trim() === "" || !baselineLines.has(line.trim())).join("\n").trim()
+}
 
 const SEED_MANIFEST_VERSION = 1
 const SEED_DIGEST_PATTERN = /^[0-9a-f]{64}$/u
@@ -230,28 +242,33 @@ export class PromptLibraryService {
           const legacyPath = entry.legacyLibraryPath
           const legacy = legacyPath === undefined ? undefined : await readTextIfPresent(join(this.libraryRoot, legacyPath))
           const previousSeed = legacyPath === undefined ? undefined : seeds.get(legacyPath)
-          const edited = legacy !== undefined && seedDigest(legacy) !== (previousSeed ?? bundledDigest)
-          await writeTextAtomically(target, edited ? legacy : markdown)
+          const legacyDigest = legacy === undefined ? undefined : seedDigest(legacy)
+          const edited = legacyDigest !== undefined
+            && legacyDigest !== (previousSeed ?? bundledDigest)
+            && !isKnownBeforeUserDefault(key, legacyDigest)
+          await writeTextAtomically(target, edited && legacy !== undefined ? legacy : markdown)
           seeds.set(key, edited ? previousSeed ?? bundledDigest : bundledDigest)
           changed = true
           continue
         }
         const currentDigest = seedDigest(current)
         const recordedSeed = seeds.get(key)
-        if (recordedSeed !== undefined) {
-          if (currentDigest !== recordedSeed) continue // User edit: keep file and baseline.
-          if (currentDigest !== bundledDigest) {
-            await writeTextAtomically(target, markdown)
-            changed = true
-          }
+        if (currentDigest === bundledDigest) {
           if (recordedSeed !== bundledDigest) {
             seeds.set(key, bundledDigest)
             changed = true
           }
           continue
         }
-        if (currentDigest === bundledDigest) {
-          // Content already equals this bundle, e.g. seeded by a build without a manifest.
+        if (isKnownBeforeUserDefault(key, currentDigest)) {
+          await writeTextAtomically(target, markdown)
+          seeds.set(key, bundledDigest)
+          changed = true
+          continue
+        }
+        if (recordedSeed !== undefined) {
+          if (currentDigest !== recordedSeed) continue // User edit: keep file and baseline.
+          await writeTextAtomically(target, markdown)
           seeds.set(key, bundledDigest)
           changed = true
           continue
@@ -292,27 +309,29 @@ export class PromptLibraryService {
 
   private async migrateComposeMarkdown(markdown: string, seeds: ReadonlyMap<string, string>): Promise<string> {
     let merged = markdown
-    const supplemental: string[] = []
-    const blocks = /<!-- ((?:phase|skill):[\w-]+) -->[\s\S]*?<!-- \/\1 -->/gu
-    for (const [name, resourcePath] of LEGACY_COMPOSE_DOCS) {
+    const blocks = /<!-- ((?:phase|skill):[\w-]+) -->([\s\S]*?)<!-- \/\1 -->/gu
+    const activeMarkers = new Set(Array.from(markdown.matchAll(blocks), (match) => match[1]))
+    for (const [name, resourcePath, fallbackMarker] of LEGACY_COMPOSE_DOCS) {
       const key = `基础规则/阶段提示词/${name}`
       const legacy = await readTextIfPresent(join(this.libraryRoot, key))
       if (legacy === undefined) continue
       const baseline = await this.readBundled(resourcePath)
-      if (seedDigest(legacy) === (seeds.get(key) ?? seedDigest(baseline))) continue
-      const originalBlocks = new Map(Array.from(baseline.matchAll(blocks), (match) => [match[1], match[0]]))
-      let recognized = false
-      for (const match of normalizeMarkdown(legacy).matchAll(blocks)) {
-        const marker = match[1]
-        const currentBlock = Array.from(merged.matchAll(blocks)).find((block) => block[1] === marker)
-        if (currentBlock === undefined) continue
-        recognized = true
-        if (originalBlocks.get(marker) !== match[0]) merged = merged.replace(currentBlock[0], () => match[0])
+      const legacyDigest = seedDigest(legacy)
+      if (legacyDigest === seeds.get(key) || legacyDigest === seedDigest(baseline)) continue
+      if (name === "细纲阶段.md" && legacyDigest === "e9a8009755ad0c00a7206c787a5fb374a5feda973ae73283613a6ec7b1d9c95d") continue
+      const originalBlocks = new Map(Array.from(baseline.matchAll(blocks), (match) => [match[1], match[2]]))
+      const legacyBlocks = [...normalizeMarkdown(legacy).matchAll(blocks)]
+      const additions = legacyBlocks.length === 0
+        ? [[fallbackMarker, addedMarkdownLines(legacy, originalBlocks.get(fallbackMarker) ?? baseline)] as const]
+        : legacyBlocks.flatMap(([, marker, body]) => marker === undefined || body === undefined
+          ? []
+          : [[marker, addedMarkdownLines(body, originalBlocks.get(marker) ?? "")] as const])
+      // Keep author additions with their own stage without reintroducing the superseded template. The source files stay on disk.
+      for (const [marker, content] of additions) {
+        if (!activeMarkers.has(marker) || content.length === 0) continue
+        const closing = `<!-- /${marker} -->`
+        merged = merged.replace(closing, () => `### 迁移自 ${name}\n\n${content}\n\n${closing}`)
       }
-      if (!recognized) supplemental.push(`## 迁移自 ${name}\n\n${legacy.trim()}`)
-    }
-    if (supplemental.length > 0) {
-      merged = merged.replace("<!-- /phase:synopsis-discuss -->", () => `${supplemental.join("\n\n")}\n\n<!-- /phase:synopsis-discuss -->`)
     }
     return normalizeMarkdown(merged)
   }

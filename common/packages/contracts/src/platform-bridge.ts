@@ -105,6 +105,7 @@ export type WorldseedBridge = Readonly<{
   installAppUpdateAndQuit(installerPath: string): Promise<{ ok: true }>
   onAppUpdateDownloadProgress(listener: (progress: UpdateDownloadProgress) => void): () => void
   allocateBookPath(workDirectory: string): Promise<string>
+  copyFilePath?(absolutePath: string): Promise<void>
   selectDirectory(input?: { title?: string; defaultPath?: string }): Promise<string | undefined>
   selectMarkdownFiles(input?: { title?: string; defaultPath?: string }): Promise<readonly string[]>
   selectImageFile(input?: { title?: string; defaultPath?: string }): Promise<string | undefined>

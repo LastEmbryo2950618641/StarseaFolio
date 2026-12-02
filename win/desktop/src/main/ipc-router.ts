@@ -1,5 +1,6 @@
-import { dialog, ipcMain, type BrowserWindow } from "electron"
+import { clipboard, dialog, ipcMain, type BrowserWindow } from "electron"
 import { randomUUID } from "node:crypto"
+import { posix, win32 } from "node:path"
 import {
   chapterGraphRevisionRetryPayloadSchema,
   folioActionEnqueuePayloadSchema,
@@ -109,6 +110,16 @@ export function registerIpcRouter(
       })
       throw error
     }
+  })
+  ipcMain.handle("worldseed:copy-file-path", (event, absolutePath: unknown) => {
+    if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) {
+      throw new Error("Copying file paths is only available to the main window frame")
+    }
+    if (typeof absolutePath !== "string" || absolutePath.includes("\0")
+      || (!posix.isAbsolute(absolutePath) && !win32.isAbsolute(absolutePath))) {
+      throw new Error("Expected an absolute file path")
+    }
+    clipboard.writeText(absolutePath)
   })
   ipcMain.handle("worldseed:backend-continue-wait", (_event, requestId: unknown) => {
     if (typeof requestId !== "string" || requestId.trim().length === 0) return false
@@ -278,6 +289,7 @@ export function registerIpcRouter(
 
 export function unregisterIpcRouter(): void {
   ipcMain.removeHandler("worldseed:request")
+  ipcMain.removeHandler("worldseed:copy-file-path")
   ipcMain.removeHandler("worldseed:backend-continue-wait")
   ipcMain.removeHandler("worldseed:backend-abandon")
   ipcMain.removeHandler("worldseed:model-profiles:read")

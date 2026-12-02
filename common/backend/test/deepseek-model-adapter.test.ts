@@ -72,17 +72,19 @@ describe("DeepSeekAiModelAdapter", () => {
 
   it("renders the context-compression instructions and preserves literal fragment text", async () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: "旧站台熄灯了。" })
+    const prompts = new NodePromptResourceAdapter(promptRoot)
     const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
-      { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
+      { getSecret: () => Promise.resolve("test-key") }, prompts, { complete })
 
     const result = await adapter.compressContext({ texts: ["旧站台亮着灯。", "## chapter-notes\n{{index}} 熄灯了。"] })
 
     expect(complete).toHaveBeenCalledOnce()
     expect(complete.mock.calls[0]?.[0].messages).toEqual([
-      { role: "system", content: (await new NodePromptResourceAdapter(promptRoot).loadTurnSystemRules()).text },
+      { role: "system", content: (await prompts.loadTurnSystemRules()).text },
       { role: "user", content: expect.stringContaining("必须保留：剧情事实") },
       { role: "user", content: "请压缩以下上下文片段：\n\n### 片段 1\n旧站台亮着灯。\n\n### 片段 2\n## chapter-notes\n{{index}} 熄灯了。" },
     ])
+    expect(complete.mock.calls[0]?.[0].messages[0]?.content).not.toContain("《去 AI 味与写作声音》")
     expect(result.summary).toBe("旧站台熄灯了。")
   })
 
@@ -90,7 +92,7 @@ describe("DeepSeekAiModelAdapter", () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: "折叠后的入库摘要。" })
     const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
-    const marker = "以作者确认发布的当前章草稿版本为准"
+    const marker = "沿用作者已确认发布的草稿版本和范围"
 
     await adapter.compressContext({ texts: ["第一章正文。"], businessStage: "ingestion" })
     await adapter.compressContext({ texts: ["仍在入库。"], businessStage: "ingestion" })
@@ -119,7 +121,7 @@ describe("DeepSeekAiModelAdapter", () => {
     const authorIndex = wires[0]?.indexOf("本章写雨夜站台。") ?? -1
     expect(authorIndex).toBeGreaterThan(0)
     expect(wires[0]?.[authorIndex - 1]).toContain("本轮输入原文")
-    expect(wires[0]?.[authorIndex + 1]).toContain("《去 AI 味与写作声音》")
+    expect(wires[0]?.[authorIndex + 1]).not.toContain("《去 AI 味与写作声音》")
     expect(wires[1]).not.toContain("本章写雨夜站台。")
     expect(wires[1]?.some((content) => content.includes("本轮输入原文"))).toBe(false)
   })
@@ -150,7 +152,8 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(sent[2]?.content).toBe(JSON.stringify({ ...context, message: undefined }))
     expect(sent[3]?.content).toContain("本轮输入原文")
     expect(sent[4]?.content).toBe(context.message)
-    expect(sent[5]?.content).toContain("《去 AI 味与写作声音》")
+    expect(sent[5]?.content).toContain("按本轮作者原文保留明确的范围")
+    expect(sent[5]?.content).not.toContain("《去 AI 味与写作声音》")
     expect(result.scope).toEqual({ outline: "patch" })
   })
 
@@ -225,7 +228,8 @@ describe("DeepSeekAiModelAdapter", () => {
     const payloadIndex = sent.findIndex((message) => message.content === "只改草稿结尾。")
     expect(payloadIndex).toBeGreaterThan(0)
     const reminder = sent[payloadIndex + 1]
-    expect(reminder?.content).toContain("《去 AI 味与写作声音》")
+    expect(reminder?.content).toContain("按本轮作者原文保留明确的范围")
+    expect(reminder?.content).not.toContain("《去 AI 味与写作声音》")
     expect(sent[payloadIndex - 1]?.content).toContain("本轮输入原文")
     // 用户消息本身原样保留，提醒只紧跟其后追加，不改写 payload。
     expect(sent[payloadIndex]?.content).toBe("只改草稿结尾。")
@@ -263,12 +267,12 @@ describe("DeepSeekAiModelAdapter", () => {
       } },
     )
     await adapter.execute(request)
-    const reminderIndex = messages.findIndex((message) => message.content.includes("以刚读到的本轮原文为准"))
+    const reminderIndex = messages.findIndex((message) => message.content.includes("按本轮作者原文保留明确的范围"))
     expect(reminderIndex).toBeGreaterThan(0)
     // 提醒紧跟当前用户负载之后，用户负载本身不被改写。
     expect(messages[reminderIndex - 1]?.content).toBe((request.input as { userInput: string }).userInput)
     expect(messages[reminderIndex - 2]?.content).toContain("本轮输入原文")
-    expect(messages.filter((message) => message.content.includes("以刚读到的本轮原文为准"))).toHaveLength(1)
+    expect(messages.filter((message) => message.content.includes("按本轮作者原文保留明确的范围"))).toHaveLength(1)
   })
 
   it("sends the base and proposed chapter prose to the revision reviewer", async () => {
@@ -2768,7 +2772,7 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(finalMessage).not.toContain("Draft path rule")
   })
 
-  it("appends the fiction delivery reminder to draft output contracts", async () => {
+  it("loads prose system rules for draft output contracts", async () => {
     const request = createRequest({ phase: "draft" })
     let input: Parameters<DeepSeekCompletionClient["complete"]>[0] | undefined
     const client: DeepSeekCompletionClient = {
@@ -2788,9 +2792,10 @@ describe("DeepSeekAiModelAdapter", () => {
     )
 
     await adapter.execute(request)
-    expect(input?.messages[0]?.content).toContain("内容处理规则")
+    expect(input?.messages[0]?.content).toContain("# 内容处理与安全边界")
+    expect(input?.messages[0]?.content).toContain("# 去 AI 味与写作声音")
     expect(input?.messages.at(-1)?.content).toContain("FICTION DELIVERY")
-    expect(input?.messages.at(-1)?.content).toContain("创作任务遵循《世界推演规则总览》《内容处理规则》和本阶段指令")
+    expect(input?.messages.at(-1)?.content).toContain("结合作者的最新要求、作品笔风和人物处境落笔")
   })
 
   it("repairs a refused draft by retrying the original fictional request", async () => {

@@ -15,6 +15,9 @@ import {
   WEBNOVEL_PROSE_LOGIC_RESOURCE,
   WORLD_RULES_OVERVIEW_RESOURCE,
   PLATFORM_BASE_RULE_RESOURCES,
+  PROSE_RULE_RESOURCES,
+  QUERY_FACTS_PROMPT_DOC,
+  REVISION_AUDIT_PROMPT_DOC,
   SYNOPSIS_DISCUSS_BASE_RULE_RESOURCES,
   defaultPromptIdsForPhase,
   tryExtractPromptDocSection,
@@ -91,12 +94,19 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
     return this.load(DISCUSS_CREATION_DESK_WORKFLOW_RESOURCE)
   }
 
-  public async loadTurnSystemRules(): Promise<PromptResource> {
-    return this.loadComposite("turn-system-rules", PLATFORM_BASE_RULE_RESOURCES)
+  public async loadTurnSystemRules(input?: Parameters<PromptResourcePort["loadTurnSystemRules"]>[0]): Promise<PromptResource> {
+    const resources: string[] = [...PLATFORM_BASE_RULE_RESOURCES]
+    if (input?.workflow === "query") resources.push(QUERY_FACTS_PROMPT_DOC)
+    else if (input?.includeProseRules === true || input?.phase === "draft") resources.push(...PROSE_RULE_RESOURCES)
+    if (input?.phase === "revision_review") resources.push(REVISION_AUDIT_PROMPT_DOC)
+    return this.loadComposite("turn-system-rules", resources)
   }
 
-  public async loadSynopsisDiscussSystemRules(): Promise<PromptResource> {
-    return this.loadComposite("synopsis-discuss-system-rules", SYNOPSIS_DISCUSS_BASE_RULE_RESOURCES)
+  public async loadSynopsisDiscussSystemRules(input?: Parameters<PromptResourcePort["loadSynopsisDiscussSystemRules"]>[0]): Promise<PromptResource> {
+    return this.loadComposite("synopsis-discuss-system-rules", [
+      ...SYNOPSIS_DISCUSS_BASE_RULE_RESOURCES,
+      ...(input?.includeProseRules === true ? PROSE_RULE_RESOURCES : []),
+    ])
   }
 
   public async loadPhase(phase: AIPhase, stage?: "ingestion" | "compose"): Promise<PromptResource> {
@@ -167,24 +177,30 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
   }
 
   public async loadNewChapterDiscussion(): Promise<PromptResource> {
-    return this.loadBusinessStage("new-chapter")
+    return this.loadBusinessStage("new-chapter", "discuss:chapter-requirements")
   }
 
-  public async loadComposePrompt(): Promise<PromptResource> {
-    return this.loadBusinessStage("compose", "phase:synopsis-discuss")
+  public async loadComposePrompt(mode?: "full" | "edit" | "review"): Promise<PromptResource> {
+    return this.loadBusinessStage("compose", "phase:synopsis-discuss", ...(mode === undefined ? [] : [`phase:compose-${mode}`]))
   }
 
   public async loadChapterIngestion(): Promise<PromptResource> {
     return this.loadBusinessStage("ingestion")
   }
 
-  private async loadBusinessStage(id: (typeof STAGE_PROMPT_DOCS)[number]["id"], section?: string): Promise<PromptResource> {
+  private async loadBusinessStage(id: (typeof STAGE_PROMPT_DOCS)[number]["id"], ...sections: string[]): Promise<PromptResource> {
     const { resourcePath } = STAGE_PROMPT_DOCS.find((doc) => doc.id === id)!
     const markdown = await this.readBundledOrOverride(resourcePath)
     const shared = sharedStageMarkdown(markdown)
-    const specific = section === undefined ? undefined : tryExtractPromptDocSection(markdown, section)
-    const text = specific === undefined ? shared : composePromptTexts([shared, specific])
-    return this.sectionResource(resourcePath, "stage", text)
+    const specific: string[] = []
+    for (const section of sections) {
+      const text = tryExtractPromptDocSection(markdown, section)
+        ?? (section.startsWith("phase:compose-") && id === "compose"
+          ? tryExtractPromptDocSection(await readFile(resolve(this.promptPackageRoot, resourcePath), "utf8"), section)
+          : undefined)
+      if (text !== undefined) specific.push(text)
+    }
+    return this.sectionResource(resourcePath, "stage", specific.length === 0 ? shared : composePromptTexts([shared, ...specific]))
   }
 
   public loadAfterUserMessageReminder(): Promise<PromptResource> {

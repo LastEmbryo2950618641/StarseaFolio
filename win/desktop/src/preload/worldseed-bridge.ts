@@ -147,6 +147,9 @@ export const worldseedBridge: WorldseedBridge = {
     return () => ipcRenderer.removeListener("worldseed:app-update:download-progress", handler)
   },
   allocateBookPath: async (workDirectory) => ipcRenderer.invoke("worldseed:book-path:allocate", { workDirectory }) as Promise<string>,
+  copyFilePath: async (absolutePath) => {
+    await ipcRenderer.invoke("worldseed:copy-file-path", absolutePath)
+  },
   selectDirectory: async (input) => ipcRenderer.invoke("worldseed:select-directory", input) as Promise<string | undefined>,
   selectMarkdownFiles: async (input) => {
     const paths = await ipcRenderer.invoke("worldseed:select-markdown-files", input ?? {}) as unknown

@@ -60,7 +60,12 @@ export function WorkspaceTreeContextMenu({ x, y, absolutePath, onClose }: Props)
 
   const copy = async (): Promise<void> => {
     try {
-      await navigator.clipboard.writeText(absolutePath)
+      const bridge = window.worldseed
+      if (bridge?.copyFilePath !== undefined) {
+        await bridge.copyFilePath(absolutePath)
+      } else {
+        await navigator.clipboard.writeText(absolutePath)
+      }
       setStatus("copied")
       if (closeTimerRef.current !== undefined) window.clearTimeout(closeTimerRef.current)
       closeTimerRef.current = window.setTimeout(() => { onClose() }, COPIED_CLOSE_DELAY_MS)

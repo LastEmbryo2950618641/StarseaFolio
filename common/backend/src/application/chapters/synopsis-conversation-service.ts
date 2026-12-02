@@ -1343,7 +1343,9 @@ export class SynopsisConversationService {
         userEditedOutlineSinceAgent,
         synopsisConfirmed,
         ...(startComposeRequirements.length === 0 ? {} : { startComposeRequirements }),
-        ...(fullCompose ? { businessStage: "compose" as const } : {}),
+        ...(fullCompose ? { businessStage: "compose" as const }
+          : inChapterRequirements && !directMaterialEdit && !readOnlyCompose && writeScope !== undefined
+            && Object.keys(writeScope).length === 0 ? { businessStage: "new-chapter" as const } : {}),
         ...(directMaterialEdit ? { directMaterialEdit: true } : {}),
         ...(readOnlyCompose ? { readOnlyCompose: true } : {}),
         ...(batchAutomation ? { batchAutomation: true } : {}),
@@ -1453,8 +1455,9 @@ export class SynopsisConversationService {
         }
       }
       const planningWriteIntent = assist.planningWriteIntent
-      // Keep the stream active while a composed draft may still need an independent review.
-      if (shouldReviewComposedDraft) {
+      // In complete compose, the model chooses when to hand off to independent review.
+      const runStyleReview = shouldReviewComposedDraft && (!fullCompose || assist.requestDraftStyleReview === true)
+      if (runStyleReview) {
         synopsisConversationStreamHub.resumeHostWork(input.projectId, this.dependencies.now())
         synopsisConversationStreamHub.setContent(input.projectId, assist.content, this.dependencies.now())
       } else {
@@ -2553,7 +2556,7 @@ export class SynopsisConversationService {
       let savedDraft = draftApply.appended
       const savedDraftPublished = savedDraft !== undefined && this.dependencies.revisions !== undefined
         && (await this.dependencies.revisions.readRevision(savedDraft.revisionTaskId)).status === "completed"
-      const draftToReview = shouldReviewComposedDraft && !draftSaveBlocked && !savedDraftPublished
+      const draftToReview = runStyleReview && !draftSaveBlocked && !savedDraftPublished
         && appliedFocusSequence === undefined
         ? savedDraft ?? (fullCompose || draftApply.unchanged === true
           ? await this.findPublishableFocusDraft(input.projectId, session.chapterSequence)
@@ -3664,6 +3667,7 @@ export class SynopsisConversationService {
     focusChange?: Readonly<NonNullable<SynopsisDiscussArtifact["focusChange"]>>
     continueTurn?: boolean
     autoContinueBlocked?: boolean
+    requestDraftStyleReview?: true
     choices?: SynopsisConversationSendResult["messages"][number]["choices"]
     goalProposals?: readonly Readonly<{ payload: GoalProposalPayload; reason?: string }>[]
     stagingDelta?: Readonly<{
@@ -3698,12 +3702,14 @@ export class SynopsisConversationService {
     }>> {
     const currentWorkDisplayName = await this.dependencies.readDisplayName?.()
     const currentWorkDescription = await this.dependencies.readWorkDescription?.()
-    // 讨论底稿始终是正式讨论阶段提示：新章进入用新章文档，其余一律带完整讨论规则。
-    // 构思提示作为追加内容进入，不替换底稿，避免普通讨论丢失既有约束。
-    const discussionPrompt = await this.dependencies.prompts.loadComposePrompt?.()
-    const basePhasePrompt = input.businessStage === "new-chapter"
-      ? await this.dependencies.prompts.loadNewChapterDiscussion?.() ?? discussionPrompt ?? await this.dependencies.prompts.loadPhase("synopsis_discuss")
-      : discussionPrompt ?? await this.dependencies.prompts.loadPhase("synopsis_discuss")
+    const fullCompose = input.businessStage === "compose" && input.volumePlanning?.ready === true
+      && input.allowChapterWorkflowTools === true
+    const composeMode = input.readOnlyCompose === true ? "review"
+      : fullCompose ? "full" : input.directMaterialEdit === true ? "edit" : undefined
+    const basePhasePrompt = (input.businessStage === "new-chapter"
+      ? await this.dependencies.prompts.loadNewChapterDiscussion?.()
+      : await this.dependencies.prompts.loadComposePrompt?.(composeMode))
+      ?? await this.dependencies.prompts.loadPhase("synopsis_discuss")
     // 用户发出的任何消息（含「开始构思」按钮绑定的那条）都要连同消息前后两份 Markdown 进入上下文；
     // 只有代码自己发起的交接/阶段入口没有作者原文。历史只追加，缩短只发生在折叠。
     const authorMessage = input.authorMessage !== undefined
@@ -3711,19 +3717,17 @@ export class SynopsisConversationService {
       : input.discussTrigger === "turn_handoff"
         ? null
         : input.userMessage
-    const fullCompose = input.businessStage === "compose" && input.volumePlanning?.ready === true
-      && input.allowChapterWorkflowTools === true
     const independentMaterials = fullCompose || input.directMaterialEdit === true
     const focusedMaterialTurn = independentMaterials || input.readOnlyCompose === true
-    // 写草稿动作：显式 draft=write，或「无 writeScope/允许推进且已有细纲」的既有条件。
-    // 讨论链只追加，所以指南一旦注入就留在链里，后续轮次仍可见。
-    const shouldAttachDraftGuide = input.writeScope?.draft === "write"
-      || ((input.writeScope === undefined || input.writeScope.advance === true)
-        && hasPlanningContent(input.outlineMarkdown, false))
+    // Only a round authorized to write prose should receive its guide upfront.
+    // Legacy tool-driven rounds can still attach it when an authorized draft tool is requested.
+    const shouldAttachDraftGuide = input.writeScope?.draft === "write" && input.readOnlyCompose !== true
     // 按动作提供的提示只拼进本轮 phasePrompt，不反复写入会话历史。
     const stagePrompts = await Promise.all(resolveDiscussStagePromptIds({
       workStyleGateActive: input.workStyleGate !== undefined,
       creativeSetupActive: input.creativeSetup !== undefined,
+      useMissingMaterialGuides: !focusedMaterialTurn && input.businessStage !== "new-chapter"
+        && (input.writeScope === undefined || input.writeScope.advance === true),
       writeScope: input.writeScope,
       synopsisMarkdown: input.synopsisMarkdown,
       outlineMarkdown: input.outlineMarkdown,
@@ -3738,12 +3742,8 @@ export class SynopsisConversationService {
       : buildComposeWorkStylePrompt(input.workStyleGate)
     const { discussAgentModePromptAppendix } = await import("./discuss-agent-mode.js")
     const { discussWritePermissionPromptAppendix } = await import("./discuss-write-permission.js")
-    const modeAppendix = input.readOnlyCompose === true
-      ? renderRuntimePrompt("discuss-messages", "compose-review")
-      : fullCompose
-      ? "【完整构思】按需复用或修改现有梗概、细纲、草稿。顺序仅作建议，发现问题可以回头修改。材料已达成要求即可收尾，宿主在收尾后独立审核当前稿。无需维护 Todo。"
-      : input.directMaterialEdit === true
-      ? "【直接编辑】只改本轮授权的焦点章工作材料。优先局部修改，完成后简短汇报。无需补齐其他阶段、推进或发布正文。"
+    const modeAppendix = focusedMaterialTurn
+      ? undefined
       : discussAgentModePromptAppendix(input.agentMode ?? "auto", {
           batchProceed: input.batchProceed === true || input.batchAutomation === true,
           ...(input.proceedMode === undefined ? {} : { proceedMode: input.proceedMode }),
@@ -3904,13 +3904,11 @@ export class SynopsisConversationService {
     }
     await compactOlderHistory()
     const draftGuideHostNotice = renderRuntimePrompt("discuss-repairs", "draft-guide-host-notice")
-    const hasDraftGuide = storedContext.some((message) => message.kind === "phase_instruction"
-      && message.role === "system" && isDiscussDraftGuide(message.content))
-    if (shouldAttachDraftGuide || hasDraftGuide) {
+    if (shouldAttachDraftGuide) {
       discussionDraftGuide = await this.dependencies.prompts.loadOutlineToDraftGuide()
       outlineToDraftGuideLoaded = true
     }
-    // 阶段提示词随内容变化追加，同文只写入一次。旧记录保留用于会话历史。
+    // Persist shared guidance for auditing. Active phase instructions are composed per request.
     if (storedContext.length === 0) {
       await this.dependencies.conversation.appendDiscussContextMessages({
         sessionId: input.sessionId,
@@ -3926,9 +3924,7 @@ export class SynopsisConversationService {
       })
       storedContext = [...await this.dependencies.conversation.listDiscussContextMessages(input.sessionId)]
     }
-    const persistableStageTexts = [basePhasePrompt.text, defaultPromptPack?.text,
-      ...(discussionDraftGuide === undefined ? [] : [draftGuideHostNotice, discussionDraftGuide.text]),
-    ].filter((content): content is string => content !== undefined && content.trim().length > 0
+    const persistableStageTexts = [defaultPromptPack?.text].filter((content): content is string => content !== undefined && content.trim().length > 0
       && !storedContext.some((message) => message.content === content))
     if (persistableStageTexts.length > 0) {
       await this.dependencies.conversation.appendDiscussContextMessages({
@@ -4052,11 +4048,11 @@ export class SynopsisConversationService {
       repairHints.push(
         renderRuntimePrompt("discuss-repairs", "batch-automation"),
       )
-    } else if (!discussionOnlyScope && input.creativeSetup === undefined && !hasPlanningContent(input.synopsisMarkdown, true)) {
+    } else if (!focusedMaterialTurn && !discussionOnlyScope && input.creativeSetup === undefined && !hasPlanningContent(input.synopsisMarkdown, true)) {
       repairHints.push(
         renderRuntimePrompt("discuss-repairs", "synopsis-missing"),
       )
-    } else if (!discussionOnlyScope && input.creativeSetup === undefined && !hasPlanningContent(input.outlineMarkdown, false)) {
+    } else if (!focusedMaterialTurn && !discussionOnlyScope && input.creativeSetup === undefined && !hasPlanningContent(input.outlineMarkdown, false)) {
       repairHints.push(
         renderRuntimePrompt("discuss-repairs", "outline-missing"),
       )
@@ -4070,7 +4066,7 @@ export class SynopsisConversationService {
       }))
     }
     const carriedTodos = synopsisConversationStreamHub.carriedTodos(input.projectId)
-    const carriedTodoNotice = input.workStyleGate !== undefined || carriedTodos.length === 0
+    const carriedTodoNotice = focusedMaterialTurn || input.workStyleGate !== undefined || carriedTodos.length === 0
       ? undefined
       : renderRuntimePrompt("discuss-messages", "carried-todos", {
           todos: carriedTodos.map((item) => `- [${item.status}] ${item.content}`).join("\n"),
@@ -4185,6 +4181,8 @@ export class SynopsisConversationService {
       })
     }
     let focusedDraftMarkdown = input.latestDraftMarkdown
+    const currentSynopsisMarkdown = () => pendingWrites?.synopsisBody ?? input.synopsisMarkdown
+    const currentOutlineMarkdown = () => pendingWrites?.outlineBody ?? input.outlineMarkdown
     const projectSettingsForTools = this.dependencies.readProjectSettings === undefined
       ? undefined
       : await this.dependencies.readProjectSettings()
@@ -4467,8 +4465,8 @@ export class SynopsisConversationService {
             : callbacks.editDraft !== undefined ? "edit" : "read" },
         ],
         readChapterFile: async ({ kind }) => {
-          const content = kind === "synopsis" ? pendingWrites?.synopsisBody ?? input.synopsisMarkdown
-            : kind === "outline" ? pendingWrites?.outlineBody ?? input.outlineMarkdown
+          const content = kind === "synopsis" ? currentSynopsisMarkdown()
+            : kind === "outline" ? currentOutlineMarkdown()
               : await readDraftBody()
           const exists = content.length > 0
           return { content, exists, ...(exists ? { baseDigest: digest(content) } : {}) }
@@ -4510,6 +4508,10 @@ export class SynopsisConversationService {
       } else if (remainingCalls === 1) {
         repairHints.push(renderRuntimePrompt("discuss-repairs", "last-call"))
       }
+      const synopsisMarkdown = independentMaterials ? currentSynopsisMarkdown() : input.synopsisMarkdown
+      const outlineMarkdown = independentMaterials ? currentOutlineMarkdown() : input.outlineMarkdown
+      const synopsisReady = hasPlanningContent(synopsisMarkdown, true)
+      const outlineReady = hasPlanningContent(outlineMarkdown, false)
       const request = phaseRequestEnvelopeSchema.parse({
         schemaVersion: SCHEMA_VERSION,
         envelopeId: this.dependencies.createId(),
@@ -4543,17 +4545,19 @@ export class SynopsisConversationService {
           synopsisDiscuss: {
             heading: input.heading,
             chapterSequence: input.chapterSequence,
-            synopsisMarkdown: input.synopsisMarkdown,
-            outlineMarkdown: input.outlineMarkdown,
+            synopsisMarkdown,
+            outlineMarkdown,
             ...(input.chapterBodyMarkdown === undefined ? {} : { chapterBodyMarkdown: input.chapterBodyMarkdown }),
             ...(focusedDraftMarkdown === undefined ? {} : { latestDraftMarkdown: focusedDraftMarkdown }),
             ...(input.focusKind === undefined ? {} : { focusKind: input.focusKind }),
             ...(input.focusLocked === true ? { focusLocked: true } : {}),
-            ...(input.outlineDigest === undefined ? {} : { outlineDigest: input.outlineDigest }),
+            ...(pendingWrites?.outlineBody !== undefined && independentMaterials
+              ? { outlineDigest: digest(outlineMarkdown) }
+              : input.outlineDigest === undefined ? {} : { outlineDigest: input.outlineDigest }),
             userEditedSinceAgent: input.userEditedSinceAgent,
             userEditedOutlineSinceAgent: input.userEditedOutlineSinceAgent,
-            synopsisReady: hasPlanningContent(input.synopsisMarkdown, true),
-            outlineReady: hasPlanningContent(input.outlineMarkdown, false),
+            synopsisReady,
+            outlineReady,
             synopsisConfirmed: input.synopsisConfirmed === true,
             ...(input.workStyleGate === undefined ? {} : { workStyleGate: input.workStyleGate }),
             ...(input.volumePlanning === undefined ? {} : { volumePlanning: input.volumePlanning }),
@@ -4592,6 +4596,16 @@ export class SynopsisConversationService {
       const currentTodos = synopsisConversationStreamHub.peek(input.projectId, input.sessionId).todos
       const hasCurrentTodos = discussTurnHasTodos(currentTodos)
       const currentTodosSettled = hasCurrentTodos && discussTodosAreSettled(currentTodos)
+      const materialStatus = independentMaterials ? [
+        "【当前章节材料】以本条状态、最近一次成功回执和当前文件为准。授权范围仅表示可以修改，已满足作者要求的材料直接复用。",
+        `梗概：${pendingWrites?.synopsisBody !== undefined ? "本轮修改已接收暂存" : synopsisReady ? "有现稿" : "无有效材料"}。`,
+        `细纲：${pendingWrites?.outlineBody !== undefined ? "本轮修改已接收暂存" : outlineReady ? "有现稿" : "无有效材料"}。`,
+        `草稿：${latestToolDraft !== undefined ? `当前工作稿 ${latestToolDraft.draftLabel}` : focusedDraftMarkdown?.trim() ? "有现稿" : "无工作稿"}。`,
+        ...(draftChunkBuffer === undefined ? [] : [`另有未保存的草稿分块，下一块序号 ${String(draftChunkBuffer.nextIndex)}；读取草稿路径返回已保存版本。`]),
+        fullCompose
+          ? "三份材料符合作者要求且一致时，用最终回复交接独立审核。只有发现具体未达要求或冲突时才继续修改。"
+          : "授权改动已完成时直接简短汇报。待办与其他阶段不影响本轮收尾。",
+      ].join("\n") : undefined
       const activeRepairHints = repairHints.filter((hint) => (
         !(hasCurrentTodos && hint === DISCUSS_TODO_REQUIRED_HINT)
         && !(currentTodosSettled && hint === DISCUSS_TODO_INCOMPLETE_HINT)
@@ -4616,15 +4630,20 @@ export class SynopsisConversationService {
       const fixedRules = visibleContext.find((message) => message.kind === "system_rules" && message.content === systemRules.text)
       const activeHistory = visibleContext.filter((message) => {
         if (message.kind === "system_rules") return false
-        if (message.kind !== "phase_instruction" || message.role !== "system") return true
-        // The focused compose prompt already includes this document. Keep that copy so
-        // the current stage guidance stays present even if older context is folded.
-        if (fullCompose && message.content === basePhasePrompt.text) return false
         const text = message.content.trimStart()
+        if (message.kind === "phase_instruction" && text.startsWith("【本轮讨论输出协议】")) return false
+        if (focusedMaterialTurn && message.kind === "phase_instruction") {
+          if (message.role === "system"
+            && /^\{"protocol":"discuss-gate-v1","gate":"todo_(?:required|incomplete)"/u.test(text)) return false
+        }
+        if (message.kind !== "phase_instruction" || message.role !== "system") return true
+        // The current phase prompt carries the effective stage document.
+        if (message.content === basePhasePrompt.text
+          || /^---\s*\ntitle: (?:构思阶段|新章节阶段|梗概阶段|草稿阶段)\s*\n---/u.test(text)) return false
         if (text.startsWith("【skill-pack:synopsis_discuss】")) return false
         if (text.startsWith("【prompt-pack:synopsis_discuss】")) return text === defaultPromptPack?.text
         if (isDiscussDraftGuide(text)) return message.content === discussionDraftGuide?.text
-        if (text.startsWith("【宿主已注入 outline-to-draft】")) return message.content === draftGuideHostNotice
+        if (text.startsWith("【宿主已注入 outline-to-draft】")) return false
         // An older compose prompt still instructs the model to call a now-retired skill ID.
         return !text.includes("skillId=outline-to-draft") || message.content === basePhasePrompt.text
       })
@@ -4686,9 +4705,18 @@ export class SynopsisConversationService {
           sequence: storedContext.length,
           role: "system" as const,
           kind: "phase_instruction" as const,
-          content: discussionOnlyScope
-            ? renderRuntimePrompt("discuss-messages", "discussion-only-scope")
-            : renderRuntimePrompt("discuss-messages", "write-scope", { writeScope: JSON.stringify(input.writeScope) }),
+          content: independentMaterials
+            ? `【本轮写入权限】${JSON.stringify(input.writeScope)}。章节文件以本轮路径目录为准。权限不是交付清单。`
+            : discussionOnlyScope
+              ? renderRuntimePrompt("discuss-messages", "discussion-only-scope")
+              : renderRuntimePrompt("discuss-messages", "write-scope", { writeScope: JSON.stringify(input.writeScope) }),
+        }]),
+        ...(materialStatus === undefined ? [] : [{
+          messageId: this.dependencies.createId(),
+          sequence: storedContext.length,
+          role: "system" as const,
+          kind: "phase_instruction" as const,
+          content: materialStatus,
         }]),
         ...(carriedTodoNotice === undefined || currentTodosSettled
           ? []
@@ -4706,9 +4734,9 @@ export class SynopsisConversationService {
               role: "system" as const,
               kind: "phase_instruction" as const,
               content: [
-                renderRuntimePrompt("discuss-messages", "react-reminder", { evidenceCount: readEvidence.length }),
+                ...(independentMaterials ? [] : [renderRuntimePrompt("discuss-messages", "react-reminder", { evidenceCount: readEvidence.length })]),
                 ...activeRepairHints.slice(-2),
-                ...(currentTodosSettled
+                ...(!focusedMaterialTurn && currentTodosSettled
                   ? [renderRuntimePrompt("discuss-messages", "todo-settled")]
                   : []),
               ].join("\n"),
@@ -4716,6 +4744,7 @@ export class SynopsisConversationService {
           : []),
       ]
       let streamedReasoning = ""
+      let requestDraftStyleReview = false
       const thinkingRound = attempt + 1
       let compactedEstimate: number | undefined
       let execution
@@ -4780,6 +4809,7 @@ export class SynopsisConversationService {
           createMessageId: () => this.dependencies.createId(),
           options: {
             authorMessage,
+            includeProseRules: outlineToDraftGuideLoaded,
             ...(visibleToolCallbacks.chapterFiles === undefined ? {} : {
               discussToolNames: DISCUSS_PROVIDER_TOOL_NAMES.filter((name) => name === "request_read"
                 || (!["write_synopsis", "write_outline", "write_draft", "edit_draft"].includes(name)
@@ -4888,14 +4918,11 @@ export class SynopsisConversationService {
               } as const
               const titleAuthorized = input.writeScope?.chapterTitle === true
               const protocol = input.readOnlyCompose === true
-                ? "请用纯文本按梗概、细纲、草稿顺序输出检查建议。宿主随后显式加载审核技能并追加独立的文风审核建议。"
+                ? "用纯文本提交终审结论，限本轮开放的读取工具。"
                 : independentMaterials
                 ? [
-                    fullCompose
-                      ? "在本轮内完成构思。建议依次考虑梗概、细纲、草稿，可复用现稿、跳过无需修改的材料，也可按需要回头编辑。交付后用普通文本简短总结。"
-                      : "直接处理本轮授权的材料，改动范围依作者要求决定。",
-                    "从本轮工具目录复制材料路径。用 read_file 读取最新内容，按需选择 write_file 新写或整写、edit_file 局部修改。已有材料足够时可直接引用。工作草稿路径是版本化正文，不含章标题。保存工作稿后仍须作者确认才能发布。",
-                    "每次只提交一个文件工具请求，可调用原生函数或使用 <tool-request> 文本块。文件工具可直接 invoke。长草稿可使用分块模式，按回执续写。其他资料需要查证时用原生 request_read。",
+                    "用 read_file 读取、write_file 整写、edit_file 局部修改。工作草稿路径对应版本化正文，参数不含章标题。",
+                    "每次只提交一个文件工具请求，可直接调用原生函数或使用 <tool-request> 文本块。其他资料用原生 request_read。",
                     ...(input.writeScope?.draft === undefined ? [] : ["局部改草稿时参考 edit-draft 技能的写前与写后自检。"]),
                     ...(titleAuthorized ? ["本轮授权改章名时可调用 rename_chapter。"] : []),
                   ].join("\n")
@@ -4966,8 +4993,17 @@ export class SynopsisConversationService {
             || typeof artifact.assistantMessage !== "string" || !artifact.assistantMessage.trim()) {
             throw new SynopsisInvalidStateError("模型未返回有效的讨论文本，本次响应不会写入。")
           }
-          const { text: rawText, continueTurn } = extractContinueTurnMarker(artifact.assistantMessage)
-          const toolRequestParsed = parseComposeToolRequest(rawText)
+          const { text, continueTurn } = extractContinueTurnMarker(artifact.assistantMessage)
+          const toolRequestParsed = parseComposeToolRequest(text)
+          // Only a final compose response can hand off to review, never a file tool call.
+          const reviewMarker = /(?:^|\r?\n)<review-draft-style\/>$/u
+          const rawText = fullCompose && continueTurn !== true && toolRequestParsed.toolRequest === undefined
+            && !("toolRequest" in artifact) && reviewMarker.test(text.trimEnd())
+            ? (() => {
+                requestDraftStyleReview = draftChunkBuffer === undefined
+                return text.trimEnd().replace(reviewMarker, "").trimEnd()
+              })()
+            : text
           if (toolRequestParsed.toolRequest !== undefined) {
             const visible = toolRequestParsed.text.trim()
             execution = {
@@ -5619,7 +5655,7 @@ export class SynopsisConversationService {
             })
           } else {
             const transitionHint = toolFailed || toolRequest.action !== "invoke" ? undefined
-              : discussWriteTransitionHint(toolRequest.name, toolResult, scopedComposeIntent(input.writeScope))
+              : discussWriteTransitionHint(toolRequest.name, toolResult, independentMaterials, scopedComposeIntent(input.writeScope))
             await this.dependencies.conversation.appendDiscussContextMessages({
               sessionId: input.sessionId,
               projectId: input.projectId,
@@ -5776,7 +5812,7 @@ export class SynopsisConversationService {
           && artifact.data.focusChange?.chapterSequence !== input.chapterSequence
         const hasFocusDraftProposal = artifact.data.chapterDraftProposal !== undefined
           || artifact.data.chapterDraftProposals?.some((proposal) => proposal.chapterSequence === input.chapterSequence) === true
-        if (!switchingAtUserRequest && latestToolDraft === undefined && !hasFocusDraftProposal
+        if (!independentMaterials && !switchingAtUserRequest && latestToolDraft === undefined && !hasFocusDraftProposal
           && (draftToolFailure !== undefined || draftChunkBuffer !== undefined)) {
           if (draftToolWrapUpRetried || remainingCalls <= 0 || budgetGraceUsed) {
             return await stopDiscussLoop("本轮没有生成可保存的完整草稿，已暂停自动推进。")
@@ -5798,7 +5834,7 @@ export class SynopsisConversationService {
             latestToolDraft !== undefined,
             input.volumePlanning,
             chapterRenamedViaTool,
-            fullCompose,
+            independentMaterials,
             verifiedOutlinePatch,
           )
         if (scopeIssues.length > 0) {
@@ -5947,7 +5983,7 @@ export class SynopsisConversationService {
           await recordStepOutcome("style_write")
         }
         const turnTodos = synopsisConversationStreamHub.peek(input.projectId, input.sessionId).todos
-        if (input.workStyleGate === undefined
+        if (!focusedMaterialTurn && input.workStyleGate === undefined
           && discussArtifactRequiresTodos(artifact.data)
           && !discussTurnHasTodos(turnTodos)
           && todoRequiredRepairs < 2
@@ -5962,7 +5998,7 @@ export class SynopsisConversationService {
         // Plan mode may leave the checklist open as the deliverable plan.
         // continueTurn hands the open items to the auto-continued next turn.
         if (
-          (input.agentMode ?? "auto") !== "plan"
+          !focusedMaterialTurn && (input.agentMode ?? "auto") !== "plan"
           && artifact.data.continueTurn !== true
           && input.workStyleGate === undefined
           && discussTurnHasTodos(turnTodos)
@@ -6151,6 +6187,7 @@ export class SynopsisConversationService {
         return finalizeDiscussReturn(input.projectId, latestBudgetAdvisory, {
           content: finalAssistantMessage,
           ...(autoContinueBlocked ? { autoContinueBlocked: true } : {}),
+          ...(requestDraftStyleReview ? { requestDraftStyleReview: true as const } : {}),
           availableProseStylePaths,
           availableDescriptionRulePaths,
           availableNovelMajorCategoryRulePaths,
@@ -6439,7 +6476,7 @@ export class SynopsisConversationService {
         return fallback
       }
 
-      if (input.workStyleGate === undefined
+      if (!focusedMaterialTurn && input.workStyleGate === undefined
         && !discussTurnHasTodos(synopsisConversationStreamHub.peek(input.projectId, input.sessionId).todos)
         && todoRequiredRepairs < 2
         && remainingCalls > 0) {
@@ -8825,6 +8862,7 @@ function finalizeDiscussReturn(
   result: Readonly<{
     content: string
     autoContinueBlocked?: boolean
+    requestDraftStyleReview?: true
     appendedDraft?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
     reasoningContent?: string
     chapterTitle?: string
@@ -8882,6 +8920,7 @@ function finalizeDiscussReturn(
 ): Readonly<{
   content: string
   autoContinueBlocked?: boolean
+  requestDraftStyleReview?: true
   appendedDraft?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
   reasoningContent?: string
   chapterTitle?: string
@@ -9415,17 +9454,24 @@ function isChapterMaterialTool(name: string): boolean {
 }
 
 /**
- * Next-step guidance appended right after a successful write-tool receipt.
- * Small models re-anchor on the first instruction line each round and restart
- * from write_synopsis; this tells them which single step comes next instead.
+ * Interpret the successful write receipt without making it a stage transition.
  */
 function discussWriteTransitionHint(
   toolName: string,
   result: Record<string, unknown>,
+  independentMaterials: boolean,
   intent: Readonly<{ synopsis?: "create" | "rewrite"; outline?: "create" | "rewrite"; draft?: "write" }> | undefined,
 ): string | undefined {
   const status = typeof result.status === "string" ? result.status : ""
   const fileMutation = toolName === "write_file" || toolName === "edit_file"
+  if (independentMaterials) {
+    if (status === "synopsis_written") return "系统衔接：本轮梗概已收到并暂存。后续核对以更新后的梗概为准。"
+    if (status === "outline_written") return "系统衔接：本轮细纲已收到并暂存。后续核对以更新后的细纲为准。"
+    if (status === "draft_written" || status === "draft_edited") {
+      return "系统衔接：本轮草稿已保存，后续核对以上方回执的版本为准。仅有具体问题时再修改。"
+    }
+    return undefined
+  }
   if ((fileMutation || toolName === "write_synopsis") && status === "synopsis_written") {
     return intent?.outline !== undefined
       ? "系统衔接：本轮梗概已收到并暂存。可按需检查或调整现有细纲；复用有效现稿，只有发现具体问题时才回改梗概。"
@@ -9550,13 +9596,14 @@ function hasPlanningContent(markdown: string, synopsis: boolean): boolean {
 }
 
 /**
- * discuss 基础包保持 3 个（discuss-workflow + plot-synopsis + starsea-writing），
+ * 讨论默认包提供工作流和梗概细纲共同指南。
  * 冷启动、梗概和细纲提示按本轮动作挂到 phasePrompt。
  * 正文草稿指南单独装配。
  */
 function resolveDiscussStagePromptIds(input: Readonly<{
   workStyleGateActive: boolean
   creativeSetupActive: boolean
+  useMissingMaterialGuides: boolean
   writeScope: DiscussTurnWriteScope | undefined
   synopsisMarkdown: string
   outlineMarkdown: string
@@ -9564,7 +9611,7 @@ function resolveDiscussStagePromptIds(input: Readonly<{
   const synopsisReady = hasPlanningContent(input.synopsisMarkdown, true)
   const outlineReady = hasPlanningContent(input.outlineMarkdown, false)
   // 创意设定问答生成轮的梗概/细纲是刻意留空的，不能据此判定“材料缺失”。
-  const materialsTrustworthy = !input.creativeSetupActive && !input.workStyleGateActive
+  const materialsTrustworthy = input.useMissingMaterialGuides && !input.creativeSetupActive && !input.workStyleGateActive
   const ids: string[] = []
   if (input.workStyleGateActive) ids.push("book-cold-start")
   if (input.writeScope?.synopsis !== undefined || (materialsTrustworthy && !synopsisReady)) {

@@ -295,8 +295,12 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       modelReferenceAliasCount: referenceView.aliasCount,
       deadlineRemainingMs: request.remainingBudget.deadlineAtMs - Date.now(),
     })
+    const input = asRecord(request.input)
+    const workflow = readString(input.workflow)
     const [baseRules, phasePrompt, client] = await Promise.all([
-      request.phase === "synopsis_discuss" ? this.prompts.loadSynopsisDiscussSystemRules() : this.prompts.loadTurnSystemRules(),
+      request.phase === "synopsis_discuss"
+        ? this.prompts.loadSynopsisDiscussSystemRules({ includeProseRules: options?.includeProseRules === true })
+        : this.prompts.loadTurnSystemRules({ phase: request.phase, ...(workflow === undefined ? {} : { workflow }) }),
       options?.phasePrompt === undefined
         ? this.prompts.loadPhase(request.phase)
         : Promise.resolve(options.phasePrompt),
@@ -307,7 +311,6 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       version: PROTOCOL_VERSION,
       phase: request.phase,
     })
-    const input = asRecord(request.input)
     const authorMessage = options?.authorMessage === undefined
       ? (input.workflow === "revision" ? undefined : readString(input.userInput))
       : options.authorMessage ?? undefined
@@ -1050,10 +1053,10 @@ function normalizeContextMessages(
   reattachingAuthor: boolean,
 ): DeepSeekMessage[] {
   return contextMessages.flatMap((message) => {
-    if (message.kind === "system_rules" || message.kind === "phase_protocol") return []
+    if (message.kind === "system_rules" || message.kind === "phase_protocol" || message.kind === "author_bracket") return []
     if (message.kind === "phase_instruction" && message.phase !== undefined) return []
     if (message.kind === "phase_request" && message.content.startsWith(OUTPUT_CONTRACT_PREFIX)) return []
-    if (reattachingAuthor && message.turnId === currentTurnId && (message.kind === "author_message" || message.kind === "author_bracket")) return []
+    if (reattachingAuthor && message.turnId === currentTurnId && message.kind === "author_message") return []
     return [{ role: message.role === "system" ? "user" : message.role, content: message.content }]
   })
 }
