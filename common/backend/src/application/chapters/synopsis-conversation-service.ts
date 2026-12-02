@@ -4945,7 +4945,7 @@ export class SynopsisConversationService {
                       : []),
                   ].join("\n")
               const phaseGuidance = phasePrompt.text.replace(/^输出 JSON：顶层含[^\n]*\n?/mu, "").trimEnd()
-              const text = `【本轮讨论输出协议】\n${protocol}\n如需根据用户要求更新作品名或简介，调用 update_work_metadata 工具（title/description）。${titleAuthorized && sections.length === 0 ? "本轮获准改章名时必须调用 rename_chapter。" : ""}如需提供备选方向，可用 <creative-choices> 和 </creative-choices> 包住至少两个选项，每行以 - 开头。如需本轮结束后自动继续下一轮，另起一行写 <continue-turn/>。不要输出 JSON 响应封套。下文的旧输出字段名只说明篇章内容或工作流程，以本段输出格式为准。assistantMessage 只写对用户的简短说明，稿件正文放在本轮授权的写入或编辑工具参数里。\n\n${phaseGuidance}`
+              const text = `【本轮讨论输出协议】\n${protocol}\n如需根据用户要求更新作品名或简介，调用 update_work_metadata 工具（title/description）。${titleAuthorized && sections.length === 0 ? "本轮获准改章名时必须调用 rename_chapter。" : ""}如需提供备选方向，可用 <creative-choices> 和 </creative-choices> 包住至少两个选项，每行以 - 开头。如需本轮结束后自动继续下一轮，另起一行写 <continue-turn/>。不要输出 JSON 响应封套。最终回复只写给作者的简短说明及当前阶段协议要求的标记，稿件正文放在本轮授权的写入或编辑工具参数里。\n\n${phaseGuidance}`
               return { ...phasePrompt, text, digest: digest(text) }
             })(),
             outputMode: "text",

@@ -118,6 +118,7 @@ describe("AnthropicMessagesModelAdapter", () => {
     const partial = [] as string[]
     const execution = await adapter.execute(request, {
       outputMode: "text",
+      discussToolNames: ["request_read"],
       ...(stream ? { onPartial: (event) => { if (event.contentDelta) partial.push(event.contentDelta) } } : {}),
     })
     expect((body?.tools as Array<{ name: string }>).map(tool => tool.name)).toEqual(["request_read"])

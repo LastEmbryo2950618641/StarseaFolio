@@ -3,6 +3,7 @@ import { aiPhaseValues, type AIPhase } from "@starseafolio/contracts"
 import { SYSTEM_PROMPT_DOCS } from "./prompt-docs.js"
 
 const [worldRulesDoc, contentDoc, writingVoiceDoc, queryFactsDoc, revisionAuditDoc] = SYSTEM_PROMPT_DOCS
+export const WRITING_VOICE_PROMPT_DOC = writingVoiceDoc
 export const PROSE_RULE_RESOURCES = [contentDoc, writingVoiceDoc] as const
 export const QUERY_FACTS_PROMPT_DOC = queryFactsDoc
 export const REVISION_AUDIT_PROMPT_DOC = revisionAuditDoc

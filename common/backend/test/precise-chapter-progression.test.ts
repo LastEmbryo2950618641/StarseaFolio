@@ -534,7 +534,7 @@ describe("precise chapter progression", () => {
     }
   })
 
-  it("writes materials out of order, revises an earlier artifact, and reviews the final draft", async () => {
+  it.each([false, true])("writes materials out of order and reviews only on handoff (explicit=%s)", async (explicitHandoff) => {
     let composeReplies = 0
     const revisedOutline = composeOutline.replace("车票背面有字", "车票内夹着纸条")
     const reviewedDrafts: string[] = []
@@ -548,7 +548,9 @@ describe("precise chapter progression", () => {
           toolRequest("write_draft"),
           toolRequest("write_draft", { body: composeDraft }),
           toolRequest("write_outline", { mode: "patch", ops: [{ oldText: "车票背面有字", newText: "车票内夹着纸条" }] }),
-          handoffToStyleReview("三份材料已核对，更新了细纲上的线索。"),
+          explicitHandoff
+            ? handoffToStyleReview("三份材料已核对，更新了细纲上的线索。")
+            : "三份材料已核对，更新了细纲上的线索。"
         ]
         return replies[composeReplies++] ?? "已完成。"
       },
@@ -573,15 +575,18 @@ describe("precise chapter progression", () => {
       expect(versions.versions.filter((version) => version.source !== "baseline")).toMatchObject([
         { versionId: saved.draftVersionId, body: composeDraft },
       ])
-      expect(reviewedDrafts).toEqual([expect.stringContaining(composeDraft)])
+      expect(reviewedDrafts).toEqual(explicitHandoff ? [expect.stringContaining(composeDraft)] : [])
       const assistant = sent.messages.at(-1)
       expect(assistant?.error).toBeUndefined()
       expect(assistant?.toolRuns?.filter((run) => run.action === "invoke").map((run) => run.name)).toEqual([
-        "write_outline", "write_synopsis", "write_draft", "write_outline", "load_skill", "review_draft_style",
+        "write_outline", "write_synopsis", "write_draft", "write_outline",
+        ...(explicitHandoff ? ["load_skill", "review_draft_style"] : []),
       ])
-      expect(assistant?.toolRuns?.at(-1)).toMatchObject({
-        status: "completed", arguments: expect.stringContaining(saved.draftVersionId),
-      })
+      if (explicitHandoff) {
+        expect(assistant?.toolRuns?.at(-1)).toMatchObject({
+          status: "completed", arguments: expect.stringContaining(saved.draftVersionId),
+        })
+      }
       expect(sent.session.draftVersionId).toBe(saved.draftVersionId)
       expect(await invoke<unknown[]>(harness, "chapter.list", {})).toEqual([])
     } finally {

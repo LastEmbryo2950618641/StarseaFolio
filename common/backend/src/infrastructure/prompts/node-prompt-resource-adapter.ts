@@ -14,6 +14,7 @@ import {
   SETTINGS_REVISION_GUIDE_RESOURCE,
   WEBNOVEL_PROSE_LOGIC_RESOURCE,
   WORLD_RULES_OVERVIEW_RESOURCE,
+  WRITING_VOICE_PROMPT_DOC,
   PLATFORM_BASE_RULE_RESOURCES,
   PROSE_RULE_RESOURCES,
   QUERY_FACTS_PROMPT_DOC,
@@ -99,7 +100,10 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
     if (input?.workflow === "query") resources.push(QUERY_FACTS_PROMPT_DOC)
     else if (input?.includeProseRules === true || input?.phase === "draft") resources.push(...PROSE_RULE_RESOURCES)
     if (input?.phase === "revision_review") resources.push(REVISION_AUDIT_PROMPT_DOC)
-    return this.loadComposite("turn-system-rules", resources)
+    const formalPhase = input?.phase !== undefined && input.phase !== "synopsis_discuss" && input.phase !== "work_naming"
+    const sections = formalPhase && input?.workflow !== "query" ? ["phase:world-graph"] : []
+    if (input?.phase === "commit_review" && input.workflow !== "query") sections.push("phase:publication-duties")
+    return this.loadComposite("turn-system-rules", resources, sections)
   }
 
   public async loadSynopsisDiscussSystemRules(input?: Parameters<PromptResourcePort["loadSynopsisDiscussSystemRules"]>[0]): Promise<PromptResource> {
@@ -181,7 +185,12 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
   }
 
   public async loadComposePrompt(mode?: "full" | "edit" | "review"): Promise<PromptResource> {
-    return this.loadBusinessStage("compose", "phase:synopsis-discuss", ...(mode === undefined ? [] : [`phase:compose-${mode}`]))
+    return this.loadBusinessStage(
+      "compose",
+      "phase:synopsis-discuss",
+      ...(mode === undefined ? [] : [`phase:compose-${mode}`]),
+      ...(mode === "full" ? ["phase:compose-style-handoff"] : []),
+    )
   }
 
   public async loadChapterIngestion(): Promise<PromptResource> {
@@ -265,9 +274,19 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
     return normalizePrompt(override ?? await readFile(resolve(this.promptPackageRoot, resourcePath), "utf8"))
   }
 
-  private async loadComposite(refSuffix: string, resourcePaths: readonly string[]): Promise<PromptResource> {
-    const parts = await Promise.all(resourcePaths.map((resourcePath) => this.load(resourcePath)))
-    const text = composePromptTexts(parts.map((part) => part.text))
+  private async loadComposite(
+    refSuffix: string, resourcePaths: readonly string[], baseSections: readonly string[] = [],
+  ): Promise<PromptResource> {
+    const parts = await Promise.all(resourcePaths.map(async (resourcePath) => {
+      const { text } = await this.load(resourcePath)
+      if (resourcePath === WRITING_VOICE_PROMPT_DOC) return sharedStageMarkdown(text)
+      if (resourcePath !== PLATFORM_BASE_RULE_RESOURCES[0]) return text
+      return composePromptTexts([
+        sharedStageMarkdown(text),
+        ...baseSections.map((marker) => tryExtractPromptDocSection(text, marker) ?? ""),
+      ])
+    }))
+    const text = composePromptTexts(parts)
     return {
       ref: `${PROMPT_CONTRACT_VERSION}:${refSuffix}`,
       version: PROMPT_CONTRACT_VERSION,
