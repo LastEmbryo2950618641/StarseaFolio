@@ -31,16 +31,28 @@ export function saveEditorDocument(
   return updateEditorDocument(documents, path, { savedContent })
 }
 
-export function closeEditorDocument(
+export type EditorTabCloseScope = "all" | "right" | "left"
+
+export function editorTabCloseTargets(
+  documents: readonly Pick<EditorDocument, "path">[],
+  anchorPath: string,
+  scope: EditorTabCloseScope,
+): string[] {
+  const index = documents.findIndex((document) => document.path === anchorPath)
+  if (index < 0) return []
+  if (scope === "right") return documents.slice(index + 1).map(({ path }) => path)
+  if (scope === "left") return documents.slice(0, index).map(({ path }) => path)
+  return documents.map(({ path }) => path)
+}
+
+export function closeEditorDocuments(
   documents: readonly EditorDocument[],
-  path: string,
+  paths: ReadonlySet<string>,
   activePath: string | undefined,
 ): Readonly<{ documents: readonly EditorDocument[]; activePath: string | undefined }> {
-  const index = documents.findIndex((document) => document.path === path)
-  if (index < 0) return { documents, activePath }
-  const remaining = documents.filter((document) => document.path !== path)
-  return {
-    documents: remaining,
-    activePath: activePath === path ? remaining[Math.min(index, remaining.length - 1)]?.path : activePath,
-  }
+  const remaining = documents.filter((document) => !paths.has(document.path))
+  const activeIndex = documents.findIndex((document) => document.path === activePath)
+  if (activeIndex < 0 || activePath === undefined || !paths.has(activePath)) return { documents: remaining, activePath }
+  const next = documents.slice(activeIndex + 1).find((document) => !paths.has(document.path)) ?? remaining.at(-1)
+  return { documents: remaining, activePath: next?.path }
 }

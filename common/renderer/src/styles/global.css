@@ -1216,8 +1216,9 @@ a.project-rail-download {
   text-align: left;
   cursor: pointer;
 }
-.tree-context-menu-item:hover,
-.tree-context-menu-item:focus-visible { background: var(--bg-hover); outline: none; }
+.tree-context-menu-item:enabled:hover,
+.tree-context-menu-item:enabled:focus-visible { background: var(--bg-hover); outline: none; }
+.tree-context-menu-item:disabled { opacity: 0.45; cursor: default; }
 .tree-context-menu-item.is-failed { color: var(--danger, #c45c5c); }
 
 .editor-area { display: grid; grid-template-rows: 44px minmax(0, 1fr); background: var(--surface); }

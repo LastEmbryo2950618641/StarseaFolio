@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import {
-  closeEditorDocument,
+  closeEditorDocuments,
+  editorTabCloseTargets,
   openEditorDocument,
   saveEditorDocument,
   updateEditorDocument,
@@ -27,21 +28,38 @@ describe("editor document tabs", () => {
     expect(blocked.accepted).toBe(false)
     expect(blocked.documents).toHaveLength(10)
     expect(openEditorDocument(documents, "设定集/1.md").accepted).toBe(true)
-    const closed = closeEditorDocument(documents, "设定集/4.md", "设定集/4.md")
+    const closed = closeEditorDocuments(documents, new Set(["设定集/4.md"]), "设定集/4.md")
     expect(openEditorDocument(closed.documents, "设定集/11.md").accepted).toBe(true)
   })
 
-  it("selects the adjacent file when closing the active file", () => {
-    const documents = [{ path: "甲.md" }, { path: "乙.md" }, { path: "丙.md" }]
-    expect(closeEditorDocument(documents, "乙.md", "乙.md").activePath).toBe("丙.md")
-    expect(closeEditorDocument(documents, "丙.md", "丙.md").activePath).toBe("乙.md")
-    expect(closeEditorDocument([{ path: "甲.md" }], "甲.md", "甲.md").activePath).toBeUndefined()
+  it("uses the right-clicked file as the boundary and excludes it from directional closes", () => {
+    const documents = [{ path: "甲.md" }, { path: "乙.md" }, { path: "丙.md" }, { path: "丁.md" }]
+    expect(editorTabCloseTargets(documents, "乙.md", "right")).toEqual(["丙.md", "丁.md"])
+    expect(editorTabCloseTargets(documents, "丙.md", "left")).toEqual(["甲.md", "乙.md"])
+    expect(editorTabCloseTargets(documents, "甲.md", "left")).toEqual([])
+    expect(editorTabCloseTargets(documents, "丁.md", "right")).toEqual([])
+    expect(editorTabCloseTargets(documents, "未知.md", "all")).toEqual([])
   })
 
-  it("does not navigate when closing a background file or a file from the conversation view", () => {
+  it("closes all open files, including the anchor and active file", () => {
     const documents = [{ path: "甲.md" }, { path: "乙.md" }]
-    expect(closeEditorDocument(documents, "乙.md", "甲.md").activePath).toBe("甲.md")
-    expect(closeEditorDocument(documents, "甲.md", undefined).activePath).toBeUndefined()
+    const targets = editorTabCloseTargets(documents, "乙.md", "all")
+    expect(targets).toEqual(["甲.md", "乙.md"])
+    expect(closeEditorDocuments(documents, new Set(targets), "甲.md")).toEqual({ documents: [], activePath: undefined })
+  })
+
+  it("selects the first surviving file to the right, or the last survivor", () => {
+    const documents = [{ path: "甲.md" }, { path: "乙.md" }, { path: "丙.md" }, { path: "丁.md" }]
+    expect(closeEditorDocuments(documents, new Set(["乙.md", "丙.md"]), "乙.md").activePath).toBe("丁.md")
+    expect(closeEditorDocuments(documents, new Set(["丙.md", "丁.md"]), "丙.md").activePath).toBe("乙.md")
+  })
+
+  it("keeps the active view and unsaved buffers when closing background files", () => {
+    const active = { path: "甲.md", content: "未保存", savedContent: "原文" }
+    const documents = [active, { path: "乙.md" }, { path: "丙.md" }]
+    const targets = new Set(["乙.md", "丙.md"])
+    expect(closeEditorDocuments(documents, targets, "甲.md")).toEqual({ documents: [active], activePath: "甲.md" })
+    expect(closeEditorDocuments(documents, targets, undefined)).toEqual({ documents: [active], activePath: undefined })
   })
 
   it("does not overwrite newer edits when an earlier save completes", () => {

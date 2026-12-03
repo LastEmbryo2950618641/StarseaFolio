@@ -59,7 +59,7 @@ import { EditorArea } from "../features/editor/EditorArea.js"
 import { PromptSaveConfirmDialog } from "../features/editor/PromptSaveConfirmDialog.js"
 import { isWorkspaceDocumentReadOnly } from "../features/editor/document-read-only.js"
 import { saveWorkspaceFile, type PromptSaveRequest } from "../features/editor/prompt-save.js"
-import { closeEditorDocument, MAX_OPEN_EDITOR_DOCUMENTS, openEditorDocument, saveEditorDocument, updateEditorDocument, type EditorDocument } from "../features/editor/editor-document-tabs.js"
+import { closeEditorDocuments, MAX_OPEN_EDITOR_DOCUMENTS, openEditorDocument, saveEditorDocument, updateEditorDocument, type EditorDocument } from "../features/editor/editor-document-tabs.js"
 import { ChapterBrowseDetailRail } from "../features/editor/ChapterBrowseDetailRail.js"
 import { mapAiCreationDeskSettings, useCreationDeskPresentationPreferences, reconcileSelectedRulePath } from "../features/editor/creation-desk-presentation-preferences.js"
 import { SettingsLineagePanel } from "../features/settings/SettingsLineagePanel.js"
@@ -1448,17 +1448,32 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
     }
   }
 
-  const closeDocument = async (path: string): Promise<void> => {
-    const document = openedDocumentsRef.current.find((item) => item.path === path)
-    if (document === undefined) return
-    if (document.content !== document.savedContent && !window.confirm(`「${path.split("/").at(-1) ?? path}」有未保存的修改，确定关闭并放弃这些修改？`)) return
-    const wasActive = selectedPathRef.current === path
-    if (wasActive && await beginDocumentNavigation() === undefined) return
-    documentLoadRequestsRef.current.delete(path)
-    const closed = closeEditorDocument(openedDocumentsRef.current, path, selectedPathRef.current)
+  const closeDocuments = async (paths: readonly string[]): Promise<void> => {
+    const targets = new Set(paths)
+    const snapshot = openedDocumentsRef.current.filter((document) => targets.has(document.path))
+    if (snapshot.length === 0) return
+    const confirmDiscard = (documents: readonly EditorDocument[]): boolean => {
+      const dirty = documents.filter((document) => document.content !== document.savedContent)
+      if (dirty.length === 0) return true
+      const names = dirty.map(({ path }) => `「${path.split("/").at(-1) ?? path}」`).join("、")
+      return window.confirm(`${names}有未保存的修改，确定关闭并放弃这些修改？`)
+    }
+    if (!confirmDiscard(snapshot)) return
+    const activePath = selectedPathRef.current
+    const wasActive = activePath !== undefined && targets.has(activePath)
+    if (wasActive) {
+      if (await beginDocumentNavigation() === undefined || documentProjectRef.current !== project?.projectId) return
+      const changed = openedDocumentsRef.current.filter((document) => targets.has(document.path)
+        && !snapshot.some((previous) => previous.path === document.path && previous.content === document.content))
+      if (!confirmDiscard(changed)) return
+    }
+    for (const path of targets) documentLoadRequestsRef.current.delete(path)
+    const closed = closeEditorDocuments(openedDocumentsRef.current, targets, activePath)
     setDocumentTabNotice(undefined)
     replaceOpenedDocuments(closed.documents)
-    if (openedDocumentPath === path) setOpenedDocumentPath(closed.activePath ?? closed.documents.at(-1)?.path)
+    if (openedDocumentPath !== undefined && targets.has(openedDocumentPath)) {
+      setOpenedDocumentPath(closed.activePath ?? closed.documents.at(-1)?.path)
+    }
     if (!wasActive) return
     selectedPathRef.current = undefined
     setSelectedPath(undefined)
@@ -3732,7 +3747,8 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
           })}
           {...(documentTabNotice === undefined ? {} : { documentTabNotice })}
           onSelectDocument={(path) => { void openFile(path) }}
-          onCloseDocument={(path) => { void closeDocument(path) }}
+          onCloseDocument={(path) => { void closeDocuments([path]) }}
+          onCloseDocuments={(paths) => { void closeDocuments(paths) }}
           onBeforeDocumentLeaveReady={registerBeforeDocumentLeave}
           rightPanelOpen={showRightPanel}
           {...(rightPanelAvailable ? { onToggleRightPanel: () => {

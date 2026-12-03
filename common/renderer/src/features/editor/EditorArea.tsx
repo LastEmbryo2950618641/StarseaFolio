@@ -1,5 +1,6 @@
 import { Editor, type Monaco } from "@monaco-editor/react"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import type { editor } from "monaco-editor"
 import type { ChapterNarrativeIntent, ChapterRevision, ChapterRevisionReadResult, ChapterSummary, DiscussFocusKind, RevisionDraftVersion, SynopsisConversationMessage, SynopsisConversationSession, SynopsisConversationStreamSnapshot, SynopsisStagingPromoteProposal } from "@starseafolio/contracts"
 import { WORLDSEED_EDITOR_THEME, ensureWorldseedEditorTheme } from "../../monaco.js"
@@ -9,7 +10,7 @@ import { ChapterPanel } from "./ChapterPanel.js"
 import { isCharacterProfilePath } from "@starseafolio/contracts"
 import { CharacterInfoPanel } from "./CharacterInfoPanel.js"
 import { isChapterPlanningMarkdownPath, type DiscussFocusChapterOption } from "./synopsis-path.js"
-import { AlertTriangle, BookOpenText, FilePlus2, LayoutList, PanelRightClose, PanelRightOpen, RotateCcw, Save, Sparkles, X } from "lucide-react"
+import { AlertTriangle, ArrowLeftToLine, ArrowRightToLine, BookOpenText, FilePlus2, LayoutList, PanelRightClose, PanelRightOpen, RotateCcw, Save, Sparkles, X } from "lucide-react"
 import { ChapterDraftDiffView } from "./ChapterDraftDiffView.js"
 import { ChapterDraftVersionsPrototype, type DraftDisplayMode } from "./ChapterDraftVersionsPrototype.js"
 import { ChapterWorkspaceToolbar } from "./ChapterWorkspaceToolbar.js"
@@ -38,6 +39,7 @@ import {
 } from "./chapter-workspace-types.js"
 import { UiTooltip } from "../../components/UiTooltip.js"
 import { MarkdownDocumentView } from "./MarkdownDocumentView.js"
+import { editorTabCloseTargets, type EditorTabCloseScope } from "./editor-document-tabs.js"
 
 /** Space between text and scrollbar reserved for the floating toolbar (px). */
 const CHAPTER_EDITOR_TOOLBAR_LANE = 52
@@ -68,6 +70,7 @@ type Props = Readonly<{
   documentTabNotice?: string
   onSelectDocument?(path: string): void
   onCloseDocument?(path: string): void
+  onCloseDocuments?(paths: readonly string[]): void
   onBeforeDocumentLeaveReady?(handler: (() => Promise<void>) | undefined): void
   rightPanelOpen?: boolean
   onToggleRightPanel?(): void
@@ -193,6 +196,12 @@ type Props = Readonly<{
 export function EditorArea(props: Props): React.JSX.Element {
   const [creatingDraft, setCreatingDraft] = useState(false)
   const [createDraftError, setCreateDraftError] = useState<string>()
+  const [tabMenu, setTabMenu] = useState<{ path: string; x: number; y: number; trigger: HTMLButtonElement | null }>()
+  const dismissTabMenu = useCallback(() => { setTabMenu(undefined) }, [])
+  const tabMenuOpen = tabMenu !== undefined && props.openedDocuments?.some(({ path }) => path === tabMenu.path) === true
+  useEffect(() => {
+    if (tabMenu !== undefined && !tabMenuOpen) dismissTabMenu()
+  }, [dismissTabMenu, tabMenu, tabMenuOpen])
   const chapterSaveRef = useRef<(() => Promise<void>) | undefined>(undefined)
   const chapterSaveAvailableRef = useRef(false)
   const [chapterSaveAvailable, setChapterSaveAvailable] = useState(false)
@@ -387,8 +396,31 @@ export function EditorArea(props: Props): React.JSX.Element {
           key={document.path}
           className={`editor-file-tab${props.selectedPath === document.path && mode !== "chapters" ? " active" : ""}`}
           data-testid="editor-file-tab"
+          onContextMenu={(event) => {
+            if (props.onCloseDocuments === undefined) return
+            event.preventDefault()
+            const trigger = event.currentTarget.querySelector<HTMLButtonElement>(".editor-file-tab-select")
+            const bounds = event.currentTarget.getBoundingClientRect()
+            const fromKeyboard = event.clientX === 0 && event.clientY === 0
+            setTabMenu({ path: document.path, trigger, x: fromKeyboard ? bounds.left : event.clientX, y: fromKeyboard ? bounds.bottom : event.clientY })
+          }}
         >
-          <button type="button" className="editor-file-tab-select" title={document.displayName ?? document.path} aria-label={`打开 ${document.displayName ?? document.path}`} onClick={() => { props.onSelectDocument?.(document.path) }}>
+          <button
+            type="button"
+            className="editor-file-tab-select"
+            title={document.displayName ?? document.path}
+            aria-label={`打开 ${document.displayName ?? document.path}`}
+            aria-haspopup={props.onCloseDocuments === undefined ? undefined : "menu"}
+            aria-expanded={props.onCloseDocuments === undefined ? undefined : tabMenuOpen && tabMenu.path === document.path}
+            onClick={() => { props.onSelectDocument?.(document.path) }}
+            onKeyDown={(event) => {
+              if (props.onCloseDocuments === undefined || (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10"))) return
+              event.preventDefault()
+              const trigger = event.currentTarget
+              const bounds = trigger.getBoundingClientRect()
+              setTabMenu({ path: document.path, trigger, x: bounds.left, y: bounds.bottom })
+            }}
+          >
             <span>{document.displayName ?? document.path.split("/").at(-1)}</span>
             {document.dirty ? <i aria-label="未保存" /> : null}
           </button>
@@ -427,7 +459,109 @@ export function EditorArea(props: Props): React.JSX.Element {
     {props.documentTabNotice === undefined ? null : <div className="editor-document-notice" role="status">{props.documentTabNotice}</div>}
     {createDraftError === undefined ? null : <div className="chapter-revision-error" role="alert">{createDraftError}</div>}
     <div className="editor-document">{documentPane}</div>
+    {tabMenuOpen && props.openedDocuments !== undefined && props.onCloseDocuments !== undefined
+      ? <EditorTabContextMenu
+          anchor={tabMenu}
+          documents={props.openedDocuments}
+          onDismiss={dismissTabMenu}
+          onCloseDocuments={props.onCloseDocuments}
+        />
+      : null}
   </section>
+}
+
+const editorTabCloseActions = [
+  { scope: "all", label: "关闭所有", Icon: X },
+  { scope: "right", label: "关闭右侧所有", Icon: ArrowRightToLine },
+  { scope: "left", label: "关闭左侧所有", Icon: ArrowLeftToLine },
+] as const satisfies readonly { scope: EditorTabCloseScope; label: string; Icon: typeof X }[]
+
+function EditorTabContextMenu({ anchor, documents, onDismiss, onCloseDocuments }: {
+  anchor: Readonly<{ path: string; x: number; y: number; trigger: HTMLButtonElement | null }>
+  documents: readonly Readonly<{ path: string }>[]
+  onDismiss(): void
+  onCloseDocuments(paths: readonly string[]): void
+}): React.JSX.Element {
+  const menuRef = useRef<HTMLDivElement>(null)
+  const [position, setPosition] = useState<{ left: number; top: number }>()
+  const dismissAndRestoreFocus = (): void => {
+    onDismiss()
+    anchor.trigger?.focus({ preventScroll: true })
+  }
+
+  useLayoutEffect(() => {
+    const menu = menuRef.current
+    if (menu === null) return
+    const margin = 8
+    setPosition({
+      left: Math.max(margin, Math.min(anchor.x, window.innerWidth - menu.offsetWidth - margin)),
+      top: Math.max(margin, Math.min(anchor.y, window.innerHeight - menu.offsetHeight - margin)),
+    })
+  }, [anchor])
+
+  useLayoutEffect(() => {
+    if (position === undefined) return
+    menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({ preventScroll: true })
+  }, [position])
+
+  useEffect(() => {
+    const handleOutsidePointer = (event: PointerEvent): void => {
+      if (event.target instanceof Node && menuRef.current?.contains(event.target) === true) return
+      onDismiss()
+    }
+    window.addEventListener("pointerdown", handleOutsidePointer, true)
+    window.addEventListener("resize", onDismiss)
+    window.addEventListener("blur", onDismiss)
+    window.addEventListener("scroll", onDismiss, true)
+    return () => {
+      window.removeEventListener("pointerdown", handleOutsidePointer, true)
+      window.removeEventListener("resize", onDismiss)
+      window.removeEventListener("blur", onDismiss)
+      window.removeEventListener("scroll", onDismiss, true)
+    }
+  }, [onDismiss])
+
+  return createPortal(<div
+    ref={menuRef}
+    className="tree-context-menu"
+    role="menu"
+    aria-label="文件标签操作"
+    style={{ left: position?.left ?? anchor.x, top: position?.top ?? anchor.y, visibility: position === undefined ? "hidden" : "visible" }}
+    onContextMenu={(event) => { event.preventDefault() }}
+    onKeyDown={(event) => {
+      if (event.key === "Escape" || event.key === "Tab") {
+        if (event.key === "Escape") event.preventDefault()
+        event.stopPropagation()
+        dismissAndRestoreFocus()
+        return
+      }
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return
+      event.preventDefault()
+      const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"))
+      if (items.length === 0) return
+      const current = items.findIndex((item) => item === event.target)
+      const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+        : event.key === "ArrowDown" ? (current + 1) % items.length
+        : current <= 0 ? items.length - 1 : current - 1
+      items[next]?.focus({ preventScroll: true })
+    }}
+  >
+    {editorTabCloseActions.map(({ scope, label, Icon }) => {
+      const targets = editorTabCloseTargets(documents, anchor.path, scope)
+      return <button
+        key={scope}
+        type="button"
+        role="menuitem"
+        className="tree-context-menu-item"
+        disabled={targets.length === 0}
+        tabIndex={-1}
+        onClick={() => {
+          dismissAndRestoreFocus()
+          onCloseDocuments(targets)
+        }}
+      ><Icon size={14} aria-hidden="true" /><span>{label}</span></button>
+    })}
+  </div>, document.body)
 }
 
 function MarkdownEditor(props: {
