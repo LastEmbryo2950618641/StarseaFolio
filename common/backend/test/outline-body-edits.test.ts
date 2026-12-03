@@ -320,7 +320,7 @@ describe("outline bodyEdits integration", () => {
       writeFileSync(outlineAbs, handEdited, "utf8")
 
       const sent = await invoke<{
-        messages: Array<{ role: string; content: string }>
+        messages: Array<{ role: string; toolRuns?: Array<{ name: string; action: string; status: string }> }>
       }>(harness, "synopsis.conversation.send", {
         projectId: harness.projectId,
         workspaceRootRef: harness.workspaceRootRef,
@@ -329,7 +329,9 @@ describe("outline bodyEdits integration", () => {
       const updatedOutline = readFileSync(outlineAbs, "utf8")
       const assistant = [...sent.messages].reverse().find((message) => message.role === "assistant")
 
-      expect(assistant?.content).toMatch(/已局部更新细纲/)
+      expect(assistant?.toolRuns).toContainEqual(expect.objectContaining({
+        name: "write_outline", action: "invoke", status: "completed",
+      }))
       expect(updatedOutline).toContain("作者手改标记")
       expect(updatedOutline).toContain("按用户要求收紧")
       expect(updatedOutline).not.toBe(handEdited)

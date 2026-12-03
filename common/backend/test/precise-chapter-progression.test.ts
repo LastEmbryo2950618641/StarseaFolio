@@ -226,7 +226,8 @@ describe("precise chapter progression", () => {
             expect(materials?.latestDraftMarkdown).toContain(composeDraft)
             return toolRequest("read_file", { path: draftPath })
           case 8:
-            expect(context).toContain(JSON.stringify({ content: composeDraft, exists: true, baseDigest: digest(composeDraft) }))
+            expect(context).toContain(`"baseDigest":"${digest(composeDraft)}","draftVersionId":`)
+            expect(context).toContain('"draftLabel":"v1"')
             return toolRequest("edit_file", { path: draftPath, baseDigest: digest(composeDraft),
               ops: [{ oldText: "最后上了车。", newText: "她招手，他跨上车。" }] })
           default:
@@ -261,6 +262,79 @@ describe("precise chapter progression", () => {
         expect.objectContaining({ name: "write_file", arguments: expect.stringContaining("工作草稿/第2章.md") }),
       ])
       expect(await invoke<unknown[]>(harness, "chapter.list", {})).toEqual([])
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it.each(["corrected", "full-write", "repeat", "vary"] as const)("recovers or stops failed draft edits (%s)", async (mode) => {
+    const draftPath = "工作草稿/第1章.md"
+    const base = `${composeDraft}\n\n“都起来。”\n\n一屋子人起得参差不齐。`
+    const after = base.replace("都起来。", "慢慢起来。")
+    const staleOps = [
+      { oldText: "广播响了三遍。", newText: "这处不能被部分写入。" },
+      { oldText: "“起来。”\n\n一屋子人起得参差不齐。", newText: "“慢慢起来。”\n\n一屋子人起得参差不齐。" },
+    ]
+    let step = 0
+    let editing = false
+    const edit = (ops = staleOps, baseDigest: string | undefined = digest(base)) => toolRequest("edit_file", { path: draftPath, baseDigest, ops })
+    const model = createPreciseModel({
+      classifier: () => ({ draft: "write" }),
+      reply: ({ context, materials }) => {
+        if (!editing) return composeText({ synopsis: composeSynopsis, outline: composeOutline, draft: base })
+        switch (step++) {
+          case 0: return toolRequest("read_file", { path: draftPath })
+          case 1:
+            expect(context).toContain(`"baseDigest":"${digest(base)}","draftVersionId":`)
+            return edit(staleOps, "stale-digest")
+          case 2:
+            expect(context).toContain('"code":"base_digest_mismatch"')
+            return edit()
+          case 3:
+            expect(context).toContain('"code":"old_text_not_found"')
+            expect(context).toContain('"failedOpIndex":1,"matchCount":0')
+            expect(context).toContain('"draftLabel":"v1"')
+            expect(context).toContain("都起来。")
+            expect(context).toContain('"appliedCount":0')
+            expect(context).toContain('"read":{"name":"read_file"')
+            expect(context).toContain('"fullWrite":{"name":"write_file"')
+            expect(materials?.latestDraftMarkdown).not.toContain("这处不能被部分写入")
+            return mode === "corrected" ? toolRequest("read_file", { path: draftPath })
+              : mode === "vary" ? edit([{ oldText: "没有这句话", newText: "改成这样" }])
+                : toolRequest("edit_file", { ops: staleOps, path: draftPath })
+          case 4:
+            if (mode === "corrected") return edit([{ oldText: "“都起来。”", newText: "“慢慢起来。”" }])
+            if (mode === "vary") return edit([{ oldText: "还是找不到", newText: "改成这样" }])
+            expect(context).toContain('"code":"edit_retry_blocked"')
+            return mode === "full-write" ? toolRequest("write_file", { path: draftPath, content: after })
+              : toolRequest("edit_file", { path: draftPath, baseDigest: "different-digest", ops: staleOps })
+          case 5:
+            if (mode === "vary") {
+              expect(context).toContain('"code":"edit_retry_blocked"')
+              return edit([{ oldText: "新的错误锚点", newText: "改成这样" }])
+            }
+            expect(context).toContain(mode === "corrected" ? '"status":"draft_edited"' : '"status":"draft_written"')
+            return "已调整原文。"
+          default: throw new Error("The failed edit loop should have stopped")
+        }
+      },
+    })
+    const harness = await openChapterHarness("Draft patch recovery", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const initial = await send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      const firstVersion = initial.appendedDraft!
+      const revisions = harness.container.getCurrentRuntime()!.createChapterRevisionService()
+      editing = true
+      const patched = await send(harness, { message: "把草稿这句改柔和一点", proceedMode: "precise", noProgressGuardEnabled: false })
+      const versions = (await revisions.listDraftVersions(firstVersion.revisionTaskId)).versions.filter((version) => version.source !== "baseline")
+      const stop = mode === "repeat" || mode === "vary"
+      expect(versions.map((version) => version.body)).toEqual(stop ? [base] : [base, after])
+      expect(patched.messages.at(-1)?.content).toContain(stop ? "已停止重试" : "已调整原文")
+      expect(patched.autoContinue).toBeUndefined()
+      expect(step).toBe(mode === "repeat" ? 5 : 6)
+      if (stop) expect(patched.appendedDraft).toBeUndefined()
+      else expect(patched.appendedDraft?.draftVersionId).toBe(versions.at(-1)?.versionId)
     } finally {
       await closeHarness(harness)
     }

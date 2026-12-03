@@ -28,6 +28,22 @@
 
 【write_draft】追加**当前焦点章**完整草稿版本。body 为小说正文；可选 heading（不含「第N章」前缀）。根据本轮授权和所需材料决定何时写草稿。已有可用规划可直接复用；缺少必要材料时先读取或按授权补齐。宿主会追加草稿版本，不覆盖历史。整章新写或重写按本轮开放的工具选择，可用 `write_file`、本工具或 `chapter_workflow`。已有草稿的局部修订可用 `edit_file` 或 `edit_draft`。若目标正文超过 1200 字或曾因工具 JSON 截断失败，优先用 `mode=chunk`，每块约 800–1200 字，`chunkIndex` 从 0 递增，累计达到本轮字数范围后再设 `done=true`；heading 仅第一块可带。若提交的整稿不足下限，宿主可把它作为第 0 块暂存。收到暂存回执后，按回执指定序号续写，body 只写新增正文，不重交前文；只有 `draft_written` 表示完整稿已保存。原生调用时把 `action`/`body`/`mode`/`chunkIndex`/`done` 放在顶层字段，不要再套一层 `arguments` JSON 字符串。草稿的写作与回读方法见按需加载的 `outline-to-draft` 技能。不要再用 `<compose-draft>` 标签交付。
 
+## edit-file-guide
+
+精确修改本轮目录允许编辑的章节材料。用 `read_file` 返回的 `content` 逐字选取最短的唯一锚点，并传回同一份 `baseDigest`。勿从旧稿、标题或历史对话复制原文。操作按顺序匹配，任一失败则整批不写。失败时按回执的 `recovery` 纠正锚点或更换获准的工具，勿重发同一补丁。
+
+## chapter-patch-recovery
+
+先按回执的 `read` 核对当前材料，从 `content` 逐字复制一个短而唯一的锚点，附上新读到的 `baseDigest`。零命中可参考 `nearbyText` 中的原文，多处命中则加入相邻原文消歧。后续操作须以本批前序替换后的文本为准。本批没有写入，不要照抄失败的 `oldText` 或只更换工具名重试。
+
+## chapter-patch-alternative
+
+如果局部替换仍不合适，且作者授权整份写入，可用回执的 `fullWrite`，基于刚读到的完整材料只做所需改动。没有该选项或无法确定正确原文时，说明阻塞并结束当前操作。版本化草稿要用草稿写入工具保存，命令行直接写同名文件不会生成草稿版本。
+
+## chapter-patch-read-without-file-tool
+
+先核对本轮提供的当前章节材料或通过已开放的读取入口取回原文。不要以旧对话、旧版本或显示标题替代正文。
+
 ## edit-draft-guide
 
 【edit_draft】在已有的焦点章草稿上做局部修订，写改方法见 `outline-to-draft` 技能。`ops` 为 1–20 对 `oldText` / `newText`。`oldText` 须在当前草稿正文逐字唯一命中，删除时 `newText` 为空字符串。可选 `heading` 改草稿标题，可选 `baseDigest` 校验底稿。宿主追加版本并保留历史稿。无现稿或获准整章重写时使用本轮开放的整稿工具。

@@ -193,8 +193,10 @@ import {
   shouldStopTodoWriteLoop,
 } from "./synopsis-discuss-guards.js"
 import { normalizeThinkingDisplayText } from "./synopsis-thinking-text.js"
-import { applySearchReplace } from "./markdown-search-replace.js"
+import { applySearchReplace, ChapterPatchError } from "./markdown-search-replace.js"
 import {
+  chapterPatchFailureResult,
+  chapterPatchIdentity,
   executeSynopsisTool,
   isSynopsisToolAvailable,
   DESCRIBE_REQUIRED_MESSAGE,
@@ -4025,6 +4027,14 @@ export class SynopsisConversationService {
     let verifiedOutlinePatch: string | undefined
     const flushedPlanning: DiscussFlushedPlanning = {}
     let unavailableChapterToolAttempts = 0
+    // Bound failed patches per target and turn, independently of the optional general idle guard.
+    const patchRetryStates = new Map<string, {
+      failures: Map<string, { requestBase: string | undefined; actualBase: string | undefined; code: unknown }>
+      attempts: number
+      blocked: number
+      lastFailure: string
+      actualBase?: string | undefined
+    }>()
     const discussionOnlyScope = input.writeScope !== undefined && Object.keys(input.writeScope).length === 0
     let composeTodoCalls = 0
     let rejectedTodoCalls = 0
@@ -4448,7 +4458,7 @@ export class SynopsisConversationService {
     }
     let planningPaths = input.planningPaths
     const draftPath = `工作草稿/第${String(input.chapterSequence)}章.md`
-    function withChapterFiles(callbacks: SynopsisWorkflowToolCallbacks): SynopsisWorkflowToolCallbacks {
+    const withChapterFiles = (callbacks: SynopsisWorkflowToolCallbacks): SynopsisWorkflowToolCallbacks => {
       if (!focusedMaterialTurn || planningPaths === undefined) return callbacks
       return {
         ...callbacks,
@@ -4460,16 +4470,17 @@ export class SynopsisConversationService {
             : callbacks.editDraft !== undefined ? "edit" : "read" },
         ],
         readChapterFile: async ({ kind }) => {
-          const content = kind === "synopsis" ? currentSynopsisMarkdown()
-            : kind === "outline" ? currentOutlineMarkdown()
-              : await readDraftBody()
+          if (kind === "draft") {
+            const draft = await this.readLatestEditableDraft(input.projectId, input.chapterSequence)
+            if (draft === undefined) return { content: "", exists: false }
+            return { content: draft.body, exists: true, baseDigest: digest(draft.body), draftVersionId: draft.versionId, draftLabel: draft.label }
+          }
+          const content = kind === "synopsis" ? currentSynopsisMarkdown() : currentOutlineMarkdown()
           const exists = content.length > 0
           return { content, exists, ...(exists ? { baseDigest: digest(content) } : {}) }
         },
       }
     }
-    const readDraftBody = async () => (await this.readLatestEditableDraft(input.projectId, input.chapterSequence))?.body ?? ""
-
     if (originalWorkContext) {
       runtimeLog("info", "synopsis-conversation", "original_work_reference.capability", {
         projectId: input.projectId,
@@ -5455,7 +5466,18 @@ export class SynopsisConversationService {
           const visibleMessages = toVisibleDiscussContextMessages(
             await this.dependencies.conversation.listDiscussContextMessages(input.sessionId),
           )
-          const toolResult = await executeSynopsisTool({
+          const patch = chapterPatchIdentity(toolRequest, visibleToolCallbacks)
+          const retry = patch === undefined ? undefined : patchRetryStates.get(patch.target)
+          const previous = patch === undefined ? undefined : retry?.failures.get(patch.operation)
+          const repeated = previous !== undefined && patch !== undefined
+            && (previous.code === "base_digest_mismatch"
+              ? patch.baseDigest === previous.requestBase
+              : previous.actualBase === undefined || previous.actualBase === retry?.actualBase)
+          const patchBlocked = toolAvailable && retry !== undefined && (repeated || retry.attempts >= 3)
+          const toolResult = patchBlocked ? chapterPatchFailureResult(toolRequest, input, visibleToolCallbacks, {
+            code: "edit_retry_blocked",
+            message: `${renderRuntimePrompt("discuss-repairs", "chapter-patch-retry-blocked", {}, undefined, true)} 最近一次失败：${retry.lastFailure}`,
+          }) : await executeSynopsisTool({
             request: toolRequest,
             context: {
               projectId: input.projectId,
@@ -5488,6 +5510,34 @@ export class SynopsisConversationService {
             },
           })
           const toolFailed = toolResult.status === "error"
+          if (patch !== undefined && toolResult.code !== "describe_required" && toolResult.code !== "tool_unavailable") {
+            if (!toolFailed) {
+              patchRetryStates.delete(patch.target)
+            } else if (patchBlocked) {
+              retry.blocked += 1
+            } else {
+              const state = retry ?? { attempts: 0, blocked: 0, lastFailure: "", actualBase: undefined, failures: new Map() }
+              const actualBase = typeof toolResult.baseDigest === "string" ? toolResult.baseDigest : undefined
+              state.attempts += 1
+              state.lastFailure = typeof toolResult.message === "string" ? toolResult.message : "章节局部编辑失败。"
+              state.actualBase = actualBase
+              state.failures.set(patch.operation, { requestBase: patch.baseDigest, actualBase, code: toolResult.code })
+              patchRetryStates.set(patch.target, state)
+            }
+          }
+          const resolvedKind = visibleToolCallbacks.chapterFiles?.find((file) => file.path === toolResult.path)?.kind
+          if (toolResult.status === "file_read" && resolvedKind !== undefined) {
+            const baseline = toolResult.result as { baseDigest?: string }
+            const state = patchRetryStates.get(resolvedKind)
+            if (state?.actualBase !== undefined && baseline.baseDigest !== state.actualBase) {
+              // Reading the same body cannot reset the limit.
+              patchRetryStates.delete(resolvedKind)
+            }
+          } else if (!toolFailed) {
+            if (toolResult.status === "draft_written") patchRetryStates.delete("draft")
+            else if (toolResult.status === "synopsis_written") patchRetryStates.delete("synopsis")
+            else if (toolResult.status === "outline_written") patchRetryStates.delete("outline")
+          }
           if (toolResult.status === "skill_loaded" && toolResult.skillId === "outline-to-draft") draftSkillLoaded = true
           synopsisConversationStreamHub.upsertToolRun(input.projectId, {
             runId: toolRunId,
@@ -5639,6 +5689,9 @@ export class SynopsisConversationService {
           }
           // The next model round must see the result it is expected to act on.
           storedContext = [...await this.dependencies.conversation.listDiscussContextMessages(input.sessionId)]
+          if (patchBlocked && retry.blocked >= 2) {
+            return await stopDiscussLoop(`同一章节材料反复编辑失败，已停止重试。本次补丁未执行。最后一次失败：${retry.lastFailure}`)
+          }
           if (toolResult.code === "tool_unavailable" && unavailableChapterTool) {
             unavailableChapterToolAttempts += 1
             await noteDiscussBlock("chapter_tool_unavailable", renderRuntimePrompt("discuss-repairs", "chapter-tool-unavailable", {
@@ -5681,8 +5734,10 @@ export class SynopsisConversationService {
           } else if (!toolFailed && toolRequest.action === "invoke") {
             await recordStepOutcome(`tool:${toolRequest.name}:describe_no_progress`)
           }
-          await recordStepOutcome(`tool:${toolRequest.name}:${toolRequest.action}`,
-            toolFailed ? toolErrorMessage || "工具执行失败" : undefined)
+          if (patch === undefined || !toolFailed || toolResult.code === "describe_required") {
+            await recordStepOutcome(`tool:${toolRequest.name}:${toolRequest.action}`,
+              toolFailed ? toolErrorMessage || "工具执行失败" : undefined)
+          }
           if (!toolFailed && toolRequest.name === "todo_write" && toolRequest.action === "invoke") {
             await recordStepOutcome("todo_required")
             if (discussTodosAreSettled(synopsisConversationStreamHub.peek(input.projectId, input.sessionId).todos)) {
@@ -7289,12 +7344,18 @@ export class SynopsisConversationService {
     const revisions = this.dependencies.revisions
     if (revisions === undefined) throw new SynopsisInvalidStateError("草稿修订能力不可用")
     const latest = await this.readLatestEditableDraft(input.projectId, input.chapterSequence)
-    if (latest === undefined) throw new SynopsisInvalidStateError("当前章还没有可编辑的草稿，请先写入工作稿。")
-    if (input.baseDigest !== undefined && digest(latest.body) !== input.baseDigest) {
-      throw new SynopsisInvalidStateError("草稿已变化（baseDigest 不匹配），请基于最新草稿重抄 oldText。")
+    if (latest === undefined) {
+      throw new ChapterPatchError("当前章还没有可编辑的草稿。", { code: "edit_base_missing" })
+    }
+    const base = { baseDigest: digest(latest.body), draftVersionId: latest.versionId, draftLabel: latest.label }
+    if (input.baseDigest !== undefined && base.baseDigest !== input.baseDigest) {
+      throw new ChapterPatchError("草稿已变化（baseDigest 不匹配）。", { ...base, code: "base_digest_mismatch" })
     }
     const applied = applySearchReplace(latest.body, input.ops)
-    if (!applied.ok) throw new SynopsisInvalidStateError(applied.reason)
+    if (!applied.ok) {
+      const { ok: _ok, reason, ...details } = applied
+      throw new ChapterPatchError(reason, { ...base, ...details })
+    }
     const heading = input.heading?.trim()
       ? normalizeChapterHeading(input.heading.trim().replace(/^第[零一二三四五六七八九十百千\d]+章\s*/u, "").trim() || input.heading.trim())
       : latest.heading
@@ -9481,11 +9542,18 @@ function applyPlanningToolPatch(
   baseDigest: string | undefined,
   label: string,
 ): string {
-  if (baseDigest !== undefined && baseDigest !== digest(base)) {
-    throw new SynopsisInvalidStateError(`${label}已变化，请基于当前版本重新编辑。`)
+  if (base.trim().length === 0) {
+    throw new ChapterPatchError(`${label}为空或不存在。`, { code: "edit_base_missing" })
+  }
+  const currentDigest = digest(base)
+  if (baseDigest !== undefined && baseDigest !== currentDigest) {
+    throw new ChapterPatchError(`${label}已变化（baseDigest 不匹配）。`, { code: "base_digest_mismatch", baseDigest: currentDigest })
   }
   const applied = applySearchReplace(base, ops)
-  if (!applied.ok) throw new SynopsisInvalidStateError(`${label}局部修改失败：${applied.reason}`)
+  if (!applied.ok) {
+    const { ok: _ok, reason, ...details } = applied
+    throw new ChapterPatchError(`${label}局部修改失败：${reason}`, { baseDigest: currentDigest, ...details })
+  }
   return applied.content
 }
 

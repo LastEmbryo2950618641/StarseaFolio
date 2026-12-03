@@ -29,6 +29,20 @@ describe("applySearchReplace", () => {
     expect(result.reason).toContain("不唯一")
   })
 
+  it("returns actual nearby prose without guessing which text to replace", () => {
+    const actual = "“都起来。”\n\n一屋子人起得参差不齐。\n\n他指了指门口。"
+    const result = applySearchReplace(actual, [{
+      oldText: "“起来。”\n\n一屋子人起得参差不齐。\n\n“按印。”", newText: "替换后的段落",
+    }])
+    expect(result).toMatchObject({ ok: false, code: "old_text_not_found", failedOpIndex: 0, matchCount: 0, nearbyText: [actual] })
+  })
+
+  it("rejects overlapping matches as ambiguous", () => {
+    expect(applySearchReplace("哈哈哈", [{ oldText: "哈哈", newText: "笑" }])).toMatchObject({
+      ok: false, code: "old_text_not_unique", failedOpIndex: 0, matchCount: 2,
+    })
+  })
+
   it("applies ops in order atomically on success", () => {
     const result = applySearchReplace("A\nB\nC\n", [
       { oldText: "A", newText: "A1" },

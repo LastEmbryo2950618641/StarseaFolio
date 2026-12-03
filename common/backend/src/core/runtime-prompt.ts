@@ -71,11 +71,21 @@ export function renderRuntimePrompt(
   section: string,
   values: Readonly<Record<string, string | number>> = {},
   packageRoot: string = defaultPromptRoot(),
+  allowBundledSectionFallback = false,
 ): string {
   if (!/^[a-z][a-z0-9-]*$/u.test(file)) throw new Error(`Invalid runtime prompt name: ${file}`)
-  const path = shouldUseOverride(packageRoot)
-    ? promptOverrideResolver?.runtimePath(file) ?? join(packageRoot, runtimeDirectory, `${file}.md`)
-    : join(packageRoot, runtimeDirectory, `${file}.md`)
+  const bundledPath = join(packageRoot, runtimeDirectory, `${file}.md`)
+  const path = shouldUseOverride(packageRoot) ? promptOverrideResolver?.runtimePath(file) ?? bundledPath : bundledPath
+  const template = readRuntimePromptSections(path).get(section)
+    || (allowBundledSectionFallback && path !== bundledPath ? readRuntimePromptSections(bundledPath).get(section) : undefined)
+  if (!template) throw new Error(`Missing runtime prompt section: ${file}/${section}`)
+  return template.replace(/\{\{([a-zA-Z][a-zA-Z0-9_]*)\}\}/gu, (_, name: string) => {
+    if (!Object.hasOwn(values, name)) throw new Error(`Missing runtime prompt value: ${file}/${section}/${name}`)
+    return String(values[name])
+  })
+}
+
+function readRuntimePromptSections(path: string): Map<string, string> {
   const { mtimeMs, size } = statSync(path)
   let cached = promptFiles.get(path)
   if (cached?.modifiedAt !== mtimeMs || cached.size !== size) {
@@ -85,16 +95,11 @@ export function renderRuntimePrompt(
     for (const [index, heading] of headings.entries()) {
       const name = heading[1]
       if (name === undefined) continue
-      if (sections.has(name)) throw new Error(`Duplicate runtime prompt section: ${file}/${name}`)
+      if (sections.has(name)) throw new Error(`Duplicate runtime prompt section: ${path}/${name}`)
       sections.set(name, markdown.slice(heading.index + heading[0].length, headings[index + 1]?.index).trim())
     }
     cached = { modifiedAt: mtimeMs, size, sections }
     promptFiles.set(path, cached)
   }
-  const template = cached.sections.get(section)
-  if (!template) throw new Error(`Missing runtime prompt section: ${file}/${section}`)
-  return template.replace(/\{\{([a-zA-Z][a-zA-Z0-9_]*)\}\}/gu, (_, name: string) => {
-    if (!Object.hasOwn(values, name)) throw new Error(`Missing runtime prompt value: ${file}/${section}/${name}`)
-    return String(values[name])
-  })
+  return cached.sections
 }

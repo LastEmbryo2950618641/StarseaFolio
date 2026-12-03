@@ -7,7 +7,9 @@ import type {
 } from "@starseafolio/contracts"
 import { characterUpdateSchema, conversationArchiveQuerySchema, type CharacterUpdate } from "@starseafolio/contracts"
 import { listPlatformSkills, resolveSkillDefinition } from "@starseafolio/prompt-contracts"
+import { digest } from "../../core/index.js"
 import { renderRuntimePrompt } from "../../core/runtime-prompt.js"
+import { ChapterPatchError, normalizeNewlines } from "./markdown-search-replace.js"
 import type { AIModelPort } from "../turns/ports/ai-model-port.js"
 import type { SynopsisBashResult } from "./synopsis-host-bash.js"
 
@@ -203,6 +205,8 @@ export type SynopsisWorkflowToolCallbacks = Readonly<{
   readChapterFile?: (input: SynopsisToolContext & { kind: SynopsisChapterFile["kind"] }) => Promise<{
     content: string
     baseDigest?: string
+    draftVersionId?: string
+    draftLabel?: string
     exists: boolean
   }>
   updateCharacter?: (input: SynopsisToolContext & { update: CharacterUpdate }) => Promise<{ relativePath: string; content: string }>
@@ -247,6 +251,31 @@ export type SynopsisToolRequest = Readonly<{
   action: "describe" | "invoke"
   arguments?: string | undefined
 }>
+export function chapterPatchIdentity(request: SynopsisToolRequest, callbacks: SynopsisWorkflowToolCallbacks) {
+  if (request.action !== "invoke") return undefined
+  const { name } = request
+  if (name !== "edit_file" && name !== "edit_draft" && name !== "write_synopsis" && name !== "write_outline") return undefined
+  let args: Record<string, unknown> = {}
+  try {
+    args = parseArguments(request.arguments, name === "edit_file" ? ["path", "baseDigest", "ops"]
+      : name === "edit_draft" ? ["heading", "baseDigest", "ops"] : ["mode", "markdown", "baseDigest", "ops"])
+  } catch {
+    // Preserve the executor's validation error; invalid JSON is also eligible for the retry guard.
+  }
+  if ((name === "write_synopsis" || name === "write_outline") && args.mode !== "patch") return undefined
+  const path = typeof args.path === "string" ? args.path : undefined
+  const kind = name === "edit_file" ? callbacks.chapterFiles?.find((file) => file.path === path)?.kind
+    : name === "edit_draft" ? "draft" : name === "write_synopsis" ? "synopsis" : "outline"
+  let operation = digest(request.arguments ?? "")
+  try {
+    const ops = requiredDraftEditOps(args.ops).map(({ oldText, newText }) => [normalizeNewlines(oldText), normalizeNewlines(newText)])
+    operation = digest([args.heading ?? null, ops])
+  } catch {
+    // Invalid operations are keyed by their raw input until the model corrects the arguments.
+  }
+  return { target: kind ?? path ?? name, path, operation, baseDigest: typeof args.baseDigest === "string" ? args.baseDigest.trim() : undefined }
+}
+
 export type SynopsisDraftReference = Readonly<{
   revisionTaskId: string
   draftVersionId: string
@@ -278,7 +307,7 @@ const descriptions = {
       ops: "必填。最多 20 条 {oldText,newText} 精确替换，按顺序应用，oldText 必须唯一匹配。",
       baseDigest: "可选。使用 read_file 返回的 baseDigest，确保基于同一版本修改。",
     },
-    writingGuide: "精确修改允许编辑的当前章文件。先读取最新内容并逐字复制待替换的原文。可直接调用。",
+    writingGuide: renderRuntimePrompt("discuss-tools", "edit-file-guide", {}, undefined, true),
   },
   character_update: {
     parameters: {
@@ -743,6 +772,38 @@ async function invokeChapterFileTool(
   return { status: result.chunk !== undefined && !result.chunk.done ? "draft_chunk_accepted" : "draft_written", result }
 }
 
+export function chapterPatchFailureResult(
+  request: SynopsisToolRequest,
+  context: Pick<SynopsisToolContext, "chapterSequence">,
+  callbacks: SynopsisWorkflowToolCallbacks,
+  failure: { code: string; message: string },
+  details?: Omit<ChapterPatchError["details"], "code">,
+): Record<string, unknown> {
+  const patch = chapterPatchIdentity(request, callbacks)
+  const file = patch?.path !== undefined
+    ? callbacks.chapterFiles?.find((entry) => entry.path === patch.path)
+    : callbacks.chapterFiles?.find((entry) => entry.kind === patch?.target)
+  const read = file !== undefined && chapterFilesForTool("read_file", callbacks).includes(file)
+    ? { name: "read_file", arguments: { path: file.path } }
+    : undefined
+  const fullWrite = file !== undefined && chapterFilesForTool("write_file", callbacks).includes(file)
+    ? { name: "write_file", arguments: { path: file.path }, contentParameter: "content" }
+    : undefined
+  return {
+    protocol, name: request.name, action: request.action, chapterSequence: context.chapterSequence,
+    ...(patch?.path === undefined && file === undefined ? {} : { path: patch?.path ?? file?.path }),
+    status: "error", ...failure, ...details, appliedCount: 0,
+    recovery: {
+      ...(read === undefined ? {} : { read }),
+      ...(fullWrite === undefined ? {} : { fullWrite }),
+      instructions: [
+        renderRuntimePrompt("discuss-tools", read === undefined ? "chapter-patch-read-without-file-tool" : "chapter-patch-recovery", {}, undefined, true),
+        renderRuntimePrompt("discuss-tools", "chapter-patch-alternative", {}, undefined, true),
+      ].join("\n"),
+    },
+  }
+}
+
 export async function executeSynopsisTool(input: Readonly<{
   request: SynopsisToolRequest
   context: SynopsisToolContext
@@ -1013,6 +1074,13 @@ export async function executeSynopsisTool(input: Readonly<{
   } catch (error) {
     context.signal?.throwIfAborted()
     const errorMessage = error instanceof Error ? error.message : String(error)
+    if (error instanceof ChapterPatchError) {
+      const { code, ...details } = error.details
+      return chapterPatchFailureResult(request, context, callbacks, { code, message: errorMessage }, details)
+    }
+    if (chapterPatchIdentity(request, callbacks) !== undefined) {
+      return chapterPatchFailureResult(request, context, callbacks, { code: "tool_failed", message: errorMessage })
+    }
     if (request.name === "original_work_download"
       && /只能下载本次原作搜索返回|没有可核对的作品简介|书籍详情与搜索候选不匹配/iu.test(errorMessage)) {
       return { ...envelope, status: "reference_candidate_rejected", code: "candidate_not_verified", message: errorMessage }
