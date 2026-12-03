@@ -18,7 +18,7 @@ title: 03 去AI味与写作声音
 
 供正文草稿、正式推演和修订正文时参考。按作品定位、人物声口和场景取用写法，并核对明确的剧情与设定要求。
 
-> **去 AI 味 / 对话 / 人味 / 情绪演出 / 句式节奏**：写稿与改稿时直接遵循本系统提示词中的对应材料；这些材料保留了 vendor 来源（`resources/vendor/chinese-webnovel-skills/`，[tance-mang/chinese-webnovel-skills](https://github.com/tance-mang/chinese-webnovel-skills) MIT）。
+> 去 AI 味的通用措辞和描写规则集中在当轮《去AI味.md》。本文件补充正文标点、叙事逻辑、人物声口、对白与情绪写法。原版 deslop 作为参考留在文档的独立段落，来源为 [tance-mang/chinese-webnovel-skills](https://github.com/tance-mang/chinese-webnovel-skills)（MIT）。
 > **本文件专责**：StarseaFolio 交付约束、场景功能与读者体验、叙事连续性，以及平台特有规则（共体、标签、计数等）。
 > 另参考（未全文 vendor）：[zenstory-ai/oh-story-claudecode](https://github.com/zenstory-ai/oh-story-claudecode)、[op7418/Humanizer-zh](https://github.com/op7418/Humanizer-zh)、[LifelongLazyLearner/qu-ai-wei](https://github.com/LifelongLazyLearner/qu-ai-wei)、[LAY-lgtm/novel-writing-framework](https://github.com/LAY-lgtm/novel-writing-framework)。无许可证仓库不纳入。
 
@@ -32,7 +32,7 @@ title: 03 去AI味与写作声音
 4. **音量与语气**：按声口和听者的处境写实际效果，避免反复使用同样的音量反差。
 5. **人物心理**：按视点和叙事距离选择直接写心理或用行为呈现，让读者明白这份情绪和当场选择的关系。
 6. **重复式收束**：避免用对仗或重复句式（如「他知道… / 也知道…」）替代真实结尾。按本章任务与作品笔风选择收束，不限定为一个动作或一条信息。
-7. **破折号癖**：叙述层少用 ——；能用句逗就别用。
+7. **破折号癖**：叙述层能用句逗就不用破折号，通常一章至多一次。
 8. **空话升华**：禁止命运齿轮、空气凝固、时间静止、未来可期、意义深远。
 9. **推理一次讲透**：避免借角色长段复述读者已知的推导。按人物掌握的信息和现场需要安排证据、对话、判断与行动。
 10. **标签勿漂移**：本章已定义的编号/职衔/规则名（类型码 vs 个体号、职位 vs 人名等）禁止混指；新含义须用新标签或当场改口并留下物证。
@@ -65,7 +65,7 @@ title: 03 去AI味与写作声音
 ### 要求
 
 - 句长与节奏随语气和场景变化。排比、对仗或长短句都可按声口和叙事需要选用。
-- 简体网文标点：对话用弯双引号“”；省略号用……；正文不用【】，不用「」『』作主引号。
+- 简体网文标点：并列词用顿号，句号留给完整句。对白用弯双引号“”，嵌套用弯单引号‘’。省略号用……。正文不用【】（角色实际看到的系统弹窗例外），不用「」『』作主引号。正文和标题的装饰符号删掉，场间可留空行。
 - 去味 = 改外壳与节奏，**不得**为顺口补写新事实、新因果、新经历。
 
 ## 2. 逻辑与连贯（落笔前核对）
@@ -132,6 +132,7 @@ title: 03 去AI味与写作声音
 
 ---
 
+<!-- phase:deslop-reference -->
 <!-- source:vendor/chinese-webnovel-skills/skills/deslop.md -->
 > 来源：tance-mang/chinese-webnovel-skills（MIT）。StarseaFolio 原样纳入平台规则；除摘除 YAML frontmatter 外不改正文。
 
@@ -196,6 +197,7 @@ AI 写的网文常有通病：太工整、爱排比、空洞抒情、翻译腔�
 - 改之前想先**量化定位**"AI 味多重、扣分在哪几句" → 用 `aidetect`（AI 味指数 + 八项指标 + 定位清单，见 `references/ai-detector.md`），按它的优先级下刀更快。
 - 本技能治**表面**（修辞/标点/符号/重复/极端词）。若表面改干净了还"像 AI/像说明书"，那是**深层缺人味**——用 `human` 技能加失控感（非理性行为/情绪不完整/不闭环/私货），见 `references/human-texture.md`。
 <!-- /source:vendor/chinese-webnovel-skills/skills/deslop.md -->
+<!-- /phase:deslop-reference -->
 
 ---
 

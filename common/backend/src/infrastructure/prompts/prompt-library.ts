@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { dirname, join, resolve } from "node:path"
+import { CHAPTER_INGESTION_PROMPT_DOC, INGESTION_STAGE_PROMPT_DOCS } from "@starseafolio/prompt-contracts"
 
 /**
  * 全局提示词库。
@@ -28,22 +29,12 @@ export const RETIRED_LIBRARY_PATHS = [
 ] as const
 
 const COMPOSE_RESOURCE = "resources/v1/prompt-docs/stages/02-compose.md"
-const LEGACY_COMPOSE_DOCS = [
-  ["02-梗概阶段.md", "resources/v1/prompt-docs/stages/02-synopsis.md", "skill:user-to-synopsis"],
-  ["03-草稿阶段.md", "resources/v1/prompt-docs/stages/03-draft.md", "skill:outline-to-draft"],
-  ["细纲阶段.md", "resources/v1/prompt-docs/stages/02-synopsis.md", "skill:synopsis-to-outline"],
-] as const
 
 // This released default also appeared in flat libraries whose manifest still recorded the prior default.
 const PREVIOUS_BEFORE_USER_DEFAULT = "1d98c92bd9a8ba8478a001e00b4ee9124370ba1ec9ada0e7efb2f8e8c9980bde" as const
 
 function isKnownBeforeUserDefault(libraryPath: string, digest: string): boolean {
   return libraryPath === "基础规则/消息前后/01-用户消息前.md" && digest === PREVIOUS_BEFORE_USER_DEFAULT
-}
-
-function addedMarkdownLines(markdown: string, baseline: string): string {
-  const baselineLines = new Set(normalizeMarkdown(baseline).split("\n").map((line) => line.trim()))
-  return normalizeMarkdown(markdown).split("\n").filter((line) => line.trim() === "" || !baselineLines.has(line.trim())).join("\n").trim()
 }
 
 const SEED_MANIFEST_VERSION = 1
@@ -161,7 +152,10 @@ export function createPromptLibraryEntries(promptPackageRoot: string): readonly 
     { resourcePath: "resources/v1/prompt-docs/dynamic/02-after-user-message.md", libraryPath: "基础规则/消息前后/02-用户消息后.md", legacyLibraryPath: "基础规则/消息前后/用户消息后/02-用户消息后.md", workspaceMirrors: [] },
     { resourcePath: "resources/v1/prompt-docs/stages/01-new-chapter.md", libraryPath: "基础规则/阶段提示词/01-新章节阶段.md", workspaceMirrors: [] },
     { resourcePath: COMPOSE_RESOURCE, libraryPath: "基础规则/阶段提示词/02-构思阶段.md", workspaceMirrors: [] },
-    { resourcePath: "resources/v1/prompt-docs/stages/04-ingestion.md", libraryPath: "基础规则/阶段提示词/04-章节入库阶段.md", workspaceMirrors: [] },
+    { resourcePath: CHAPTER_INGESTION_PROMPT_DOC, libraryPath: "基础规则/阶段提示词/04-章节入库阶段.md", workspaceMirrors: [] },
+    ...INGESTION_STAGE_PROMPT_DOCS.map(({ resourcePath, workspaceFileName }) => ({
+      resourcePath, libraryPath: `基础规则/阶段提示词/${workspaceFileName}`, workspaceMirrors: [],
+    })),
   ]
 }
 
@@ -231,13 +225,6 @@ export class PromptLibraryService {
         const target = join(this.libraryRoot, entry.libraryPath)
         const bundledDigest = seedDigest(markdown)
         const current = await readTextIfPresent(target)
-        if (current === undefined && entry.resourcePath === COMPOSE_RESOURCE) {
-          const merged = await this.migrateComposeMarkdown(markdown, seeds)
-          await writeTextAtomically(target, merged)
-          seeds.set(key, bundledDigest)
-          changed = true
-          continue
-        }
         if (current === undefined) {
           const legacyPath = entry.legacyLibraryPath
           const legacy = legacyPath === undefined ? undefined : await readTextIfPresent(join(this.libraryRoot, legacyPath))
@@ -305,35 +292,6 @@ export class PromptLibraryService {
         }
       }
     })
-  }
-
-  private async migrateComposeMarkdown(markdown: string, seeds: ReadonlyMap<string, string>): Promise<string> {
-    let merged = markdown
-    const blocks = /<!-- ((?:phase|skill):[\w-]+) -->([\s\S]*?)<!-- \/\1 -->/gu
-    const activeMarkers = new Set(Array.from(markdown.matchAll(blocks), (match) => match[1]))
-    for (const [name, resourcePath, fallbackMarker] of LEGACY_COMPOSE_DOCS) {
-      const key = `基础规则/阶段提示词/${name}`
-      const legacy = await readTextIfPresent(join(this.libraryRoot, key))
-      if (legacy === undefined) continue
-      const baseline = await this.readBundled(resourcePath)
-      const legacyDigest = seedDigest(legacy)
-      if (legacyDigest === seeds.get(key) || legacyDigest === seedDigest(baseline)) continue
-      if (name === "细纲阶段.md" && legacyDigest === "e9a8009755ad0c00a7206c787a5fb374a5feda973ae73283613a6ec7b1d9c95d") continue
-      const originalBlocks = new Map(Array.from(baseline.matchAll(blocks), (match) => [match[1], match[2]]))
-      const legacyBlocks = [...normalizeMarkdown(legacy).matchAll(blocks)]
-      const additions = legacyBlocks.length === 0
-        ? [[fallbackMarker, addedMarkdownLines(legacy, originalBlocks.get(fallbackMarker) ?? baseline)] as const]
-        : legacyBlocks.flatMap(([, marker, body]) => marker === undefined || body === undefined
-          ? []
-          : [[marker, addedMarkdownLines(body, originalBlocks.get(marker) ?? "")] as const])
-      // Keep author additions with their own stage without reintroducing the superseded template. The source files stay on disk.
-      for (const [marker, content] of additions) {
-        if (!activeMarkers.has(marker) || content.length === 0) continue
-        const closing = `<!-- /${marker} -->`
-        merged = merged.replace(closing, () => `### 迁移自 ${name}\n\n${content}\n\n${closing}`)
-      }
-    }
-    return normalizeMarkdown(merged)
   }
 
   public async readOverride(resourcePath: string): Promise<string | undefined> {

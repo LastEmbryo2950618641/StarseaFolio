@@ -26,12 +26,15 @@ import type {
   ContextCompressionResult,
   DiscussTurnClassification,
   DiscussTurnClassificationInput,
+  DraftStyleEditSkillId,
   DraftStyleReviewInput,
   DraftStyleReviewResult,
+  IngestionSkillSession,
   ModelExecutionOptions,
   PhaseModelExecution,
   PromptResourcePort,
 } from "../../../application/index.js"
+import { draftStyleEditSkillIds, prepareIngestionPhase } from "../../../application/turns/ports/ai-model-port.js"
 import { ModelContextAppender, type UserMessageBrackets } from "../../../application/index.js"
 import {
   DISCUSS_PROVIDER_TOOLS,
@@ -70,11 +73,16 @@ export type DeepSeekCompletionInput = Readonly<{
   reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
   onPartial?: (partial: Readonly<{ reasoningDelta?: string; contentDelta?: string }>) => void
   tools?: readonly unknown[]
+  toolChoice?: "auto" | "none"
 }>
 
 export type DeepSeekMessage = Readonly<{
-  role: "system" | "user" | "assistant"
+  role: "system" | "user" | "assistant" | "tool"
   content: string
+  toolCalls?: readonly (DeepSeekToolCall & { id: string })[]
+  toolCallId?: string
+  reasoningContent?: string
+  providerItems?: readonly Record<string, unknown>[]
 }>
 
 type PromptSnapshot = Readonly<{
@@ -83,7 +91,7 @@ type PromptSnapshot = Readonly<{
   messageDigests: readonly string[]
 }>
 
-type DeepSeekToolCall = Readonly<{ name: string; arguments: string }>
+type DeepSeekToolCall = Readonly<{ id?: string; name: string; arguments: string }>
 
 export type DeepSeekCompletionResponse = Readonly<{
   content: string | null
@@ -93,6 +101,7 @@ export type DeepSeekCompletionResponse = Readonly<{
   responseId?: string
   messageFieldNames?: readonly string[]
   toolCalls?: readonly DeepSeekToolCall[]
+  providerItems?: readonly Record<string, unknown>[]
   usage?: unknown
 }>
 
@@ -135,7 +144,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     )).join("\n\n")
     const [fixedRules, ingestion] = await Promise.all([
       this.prompts.loadTurnSystemRules(),
-      input.businessStage === "ingestion" ? this.prompts.loadChapterIngestion?.() : undefined,
+      input.businessStage === "ingestion" ? this.prompts.loadChapterIngestion() : undefined,
     ])
     const messages: DeepSeekMessage[] = [
       { role: "system", content: fixedRules.text },
@@ -243,44 +252,81 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     const startedAt = Date.now()
     const timeout = AbortSignal.timeout(this.config.timeoutMs)
     const signal = input.signal === undefined ? timeout : AbortSignal.any([timeout, input.signal])
-    const response = await client.complete({
-      model: this.config.model,
-      messages: [
-        { role: "system", content: input.instructions },
-        { role: "user", content: JSON.stringify({ synopsis: input.synopsis, outline: input.outline, draft: input.draft, wordCount: input.wordCount }) },
-      ],
-      thinking: { type: "disabled" },
-      ...(this.config.jsonModeEnabled ? { responseFormat: { type: "json_object" as const } } : {}),
-      signal,
-      maxTokens: 4_096,
-    })
-    signal.throwIfAborted()
     const invalid = () => new Error("模型未返回完整、有效的文风审核结果。")
-    if (["length", "max_output_tokens", "content_filter", "refusal"].includes(response.finishReason ?? "")
-      || (response.toolCalls?.length ?? 0) > 0) throw invalid()
-    let value: unknown
-    try {
-      value = JSON.parse((response.content ?? "").trim().replace(/^```(?:json)?\s*|\s*```$/giu, ""))
-    } catch {
-      throw invalid()
+    const availableSkills = input.readOnly === true || input.loadEditSkills === undefined ? [] : draftStyleEditSkillIds
+    const materials = { synopsis: input.synopsis, outline: input.outline, draft: input.draft, wordCount: input.wordCount }
+    const messages: DeepSeekMessage[] = [
+      { role: "system", content: input.instructions },
+      { role: "user", content: JSON.stringify({ ...materials, readOnly: input.readOnly,
+        ...(availableSkills.length === 0 ? {} : { availableEditSkills: availableSkills }),
+      }) },
+    ]
+    const usages: ReturnType<typeof readUsage>[] = []
+    const completeReview = async () => {
+      signal.throwIfAborted()
+      const response = await client.complete({
+        model: this.config.model,
+        messages: [...messages],
+        thinking: { type: "disabled" },
+        ...(this.config.jsonModeEnabled ? { responseFormat: { type: "json_object" as const } } : {}),
+        signal,
+        maxTokens: 4_096,
+      })
+      signal.throwIfAborted()
+      if (["length", "max_output_tokens", "content_filter", "refusal"].includes(response.finishReason ?? "")
+        || (response.toolCalls?.length ?? 0) > 0) throw invalid()
+      usages.push(readUsage(response.usage))
+      try {
+        return asRecord(JSON.parse((response.content ?? "").trim().replace(/^```(?:json)?\s*|\s*```$/giu, "")))
+      } catch {
+        throw invalid()
+      }
     }
-    const { verdict, issues, ops = [] } = asRecord(value)
-    if ((verdict !== "pass" && verdict !== "revise") || !Array.isArray(issues) || issues.length > 5
-      || issues.some((issue) => typeof issue !== "string" || issue.trim().length === 0 || issue.length > 200)
-      || (verdict === "pass" ? issues.length !== 0 : issues.length === 0)) {
-      throw invalid()
+    const validIssues = (issues: unknown): issues is string[] => Array.isArray(issues) && issues.length <= 5
+      && issues.every((issue: unknown) => typeof issue === "string" && issue.trim().length > 0 && issue.length <= 200)
+    let value = await completeReview()
+    if (value.loadSkills !== undefined) {
+      const { loadSkills, issues } = value
+      if (input.loadEditSkills === undefined || availableSkills.length === 0 || !Array.isArray(loadSkills)
+        || loadSkills.length === 0 || loadSkills.length > availableSkills.length
+        || !loadSkills.every((id: unknown): id is DraftStyleEditSkillId => availableSkills.some((skillId) => skillId === id))
+        || !validIssues(issues) || issues.length === 0 || value.verdict !== undefined || value.ops !== undefined) throw invalid()
+      const skillReceipts = await input.loadEditSkills([...new Set(loadSkills)])
+      messages.push(
+        { role: "assistant", content: JSON.stringify({ loadSkills, issues }) },
+        { role: "user", content: JSON.stringify({ skillReceipts, availableEditSkills: [] }) },
+      )
+      value = await completeReview()
+      if (value.loadSkills !== undefined) throw invalid()
     }
+    const { verdict, issues, ops = [] } = value
+    if ((verdict !== "pass" && verdict !== "revise") || !validIssues(issues)
+      || (verdict === "pass" ? issues.length !== 0 : issues.length === 0)) throw invalid()
     if (!Array.isArray(ops) || ops.length > 12 || (verdict === "pass" && ops.length > 0)) throw invalid()
-    const replacements = ops.map((op) => {
+    const replacements = (input.readOnly === true ? [] : ops).map((op) => {
       const { oldText, newText } = asRecord(op)
       if (typeof oldText !== "string" || oldText.trim().length === 0 || typeof newText !== "string") throw invalid()
       return { oldText, newText }
     })
+    const totalUsage = (field: "inputTokens" | "outputTokens" | "cacheHitInputTokens" | "cacheMissInputTokens") =>
+      usages.reduce<number | undefined>((sum, usage) => {
+        const amount = usage[field]
+        return amount === undefined ? sum : (sum ?? 0) + amount
+      }, undefined)
+    const cacheHitInputTokens = totalUsage("cacheHitInputTokens")
+    const cacheMissInputTokens = totalUsage("cacheMissInputTokens")
     return {
       verdict,
-      issues: issues.map((issue: string) => issue.replace(/\s+/gu, " ").trim()),
+      issues: issues.map((issue) => issue.replace(/\s+/gu, " ").trim()),
       ops: replacements,
-      usage: { ...readUsage(response.usage), modelCalls: 1, latencyMs: Math.max(0, Date.now() - startedAt) },
+      usage: {
+        inputTokens: totalUsage("inputTokens") ?? 0,
+        outputTokens: totalUsage("outputTokens") ?? 0,
+        ...(cacheHitInputTokens === undefined ? {} : { cacheHitInputTokens }),
+        ...(cacheMissInputTokens === undefined ? {} : { cacheMissInputTokens }),
+        lastRequestInputTokens: usages.at(-1)?.inputTokens ?? 0,
+        modelCalls: usages.length, latencyMs: Math.max(0, Date.now() - startedAt),
+      },
     }
   }
 
@@ -297,16 +343,20 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     })
     const input = asRecord(request.input)
     const workflow = readString(input.workflow)
+    const textOutput = options?.outputMode === "text"
+    const isIngestion = !textOutput && workflow === "revision"
+    const ingestion = isIngestion && options?.phasePrompt === undefined
+      ? await prepareIngestionPhase(this.prompts, request.phase)
+      : undefined
     const [baseRules, phasePrompt, client] = await Promise.all([
       request.phase === "synopsis_discuss"
         ? this.prompts.loadSynopsisDiscussSystemRules({ includeProseRules: options?.includeProseRules === true })
         : this.prompts.loadTurnSystemRules({ phase: request.phase, ...(workflow === undefined ? {} : { workflow }) }),
-      options?.phasePrompt === undefined
-        ? this.prompts.loadPhase(request.phase)
-        : Promise.resolve(options.phasePrompt),
+      options?.phasePrompt ?? ingestion?.prompt ?? this.prompts.loadPhase(request.phase),
       this.clientPromise,
     ])
-    const textOutput = options?.outputMode === "text"
+    const ingestionSkill = isIngestion ? options?.ingestionSkill ?? ingestion?.skill : undefined
+    const tool = ingestionSkill === undefined ? undefined : ingestionLoadSkillTool(ingestionSkill)
     const protocolMessage = renderRuntimePrompt("provider-protocol", textOutput ? "text-phase-protocol" : "phase-protocol", {
       version: PROTOCOL_VERSION,
       phase: request.phase,
@@ -341,6 +391,11 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       ...normalizeContextMessages(options?.contextMessages ?? [], request.turnId, currentAuthor !== undefined),
       ...exchange.map(({ role, content }) => ({ role, content })),
     ]
+    if (ingestionSkill?.receipt !== undefined) {
+      messages.push({ role: "user", content: renderRuntimePrompt("provider-protocol", "ingestion-skill-result", {
+        receipt: JSON.stringify(ingestionSkill.receipt),
+      }) })
+    }
     const promptSnapshot = createPromptSnapshot(request.phase, messages)
     const continuityKey = options?.contextChainId ?? request.taskId
     const previousPrompt = this.previousPromptByChain.get(continuityKey)
@@ -370,15 +425,23 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     let graphReferenceRepairUsed = false
     const schemaRepairs: string[] = []
 
-    for (let repairAttempt = 0; repairAttempt <= this.config.maxSchemaRepairAttempts + 1; repairAttempt += 1) {
+    let modelCalls = 0
+    let skillRoundUsed = ingestionSkill?.receipt !== undefined
+    let repairAttempt = 0
+    let awaitingSkillContinuation = false
+    while (repairAttempt <= this.config.maxSchemaRepairAttempts + 1) {
       options?.signal?.throwIfAborted()
-      if (repairAttempt >= request.remainingBudget.remainingCalls
+      if (modelCalls >= request.remainingBudget.remainingCalls
         || Date.now() >= request.remainingBudget.deadlineAtMs
         || Date.now() >= (request.remainingBudget.modelRequestDeadlineAtMs ?? Infinity)) {
         lastError ??= new Error("Model execution budget exhausted before a valid phase result was received")
         break
       }
-      if (repairAttempt > 0) options?.onSchemaRepair?.()
+      if (repairAttempt > 0 && !awaitingSkillContinuation) options?.onSchemaRepair?.()
+      awaitingSkillContinuation = false
+      const canOfferSkill = tool !== undefined && !skillRoundUsed
+        && modelCalls + 1 < request.remainingBudget.remainingCalls
+      const hasNativeSkillResult = messages.some((message) => message.role === "tool")
       const requestStartedAtMs = Date.now()
       const timeoutMs = Math.min(
         this.config.timeoutMs,
@@ -402,6 +465,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         ...(textOutput ? { tools: options?.discussToolNames === undefined
           ? DISCUSS_PROVIDER_TOOLS.filter(({ function: tool }) => !["read_file", "write_file", "edit_file"].includes(tool.name))
           : DISCUSS_PROVIDER_TOOLS.filter(({ function: tool }) => options.discussToolNames!.includes(tool.name)) } : {}),
+        ...(canOfferSkill ? { tools: [tool] } : hasNativeSkillResult ? { tools: [tool], toolChoice: "none" as const } : {}),
       }
       runtimeLog("debug", "deepseek-model", "completion.requested", {
         taskId: request.taskId,
@@ -418,6 +482,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         maxTokens: completionInput.maxTokens,
       })
       const response = await this.completeWithRetry(client, completionInput)
+      modelCalls += 1
       const usage = readUsage(response.usage)
       if (request.phase === "synopsis_discuss" && response.usage != null) {
         runtimeLog("info", "deepseek-model", "completion.usage", {
@@ -571,7 +636,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
               },
             },
             usage: {
-              modelCalls: repairAttempt + 1,
+              modelCalls,
               inputTokens: totalInputTokens,
               ...(lastRequestInputTokens === undefined ? {} : { lastRequestInputTokens }),
               outputTokens: totalOutputTokens,
@@ -584,8 +649,27 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
             },
           }
         }
-        if (response.finishReason === "length") {
-          throw new SyntaxError("Provider stopped at the output token limit before completing a bounded phase result")
+        if (response.finishReason === "length" || response.finishReason === "content_filter") {
+          throw new SyntaxError("Provider stopped before completing a bounded phase result")
+        }
+        if (response.toolCalls?.length) {
+          if (!canOfferSkill || ingestionSkill === undefined) throw new Error("No native tool is available for this phase result")
+          const calls = response.toolCalls.map((call, index) => ({ ...call, id: call.id ?? `ingestion_skill_${index}` }))
+          const results: DeepSeekMessage[] = []
+          for (const call of calls) {
+            const receipt = await executeIngestionSkill(ingestionSkill, call, options?.signal)
+            results.push({ role: "tool", toolCallId: call.id, content: JSON.stringify(receipt) })
+          }
+          messages.push({
+            role: "assistant",
+            content: response.content ?? "",
+            toolCalls: calls,
+            ...(reasoningContent === undefined ? {} : { reasoningContent }),
+            ...(response.providerItems === undefined ? {} : { providerItems: response.providerItems }),
+          }, ...results)
+          skillRoundUsed = true
+          awaitingSkillContinuation = true
+          continue
         }
         const selectedOutput = selectModelOutput(response, request.phase)
         lastRawResponse = selectedOutput.raw
@@ -663,7 +747,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
             },
           },
           usage: {
-            modelCalls: repairAttempt + 1,
+            modelCalls,
             inputTokens: totalInputTokens,
             ...(lastRequestInputTokens === undefined ? {} : { lastRequestInputTokens }),
             outputTokens: totalOutputTokens,
@@ -690,7 +774,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
             || dedicatedGraphReferenceRepair))
           || textToolJsonRepair
         )
-          && repairAttempt + 1 < request.remainingBudget.remainingCalls
+          && modelCalls < request.remainingBudget.remainingCalls
           && Date.now() < request.remainingBudget.deadlineAtMs
           && Date.now() < (request.remainingBudget.modelRequestDeadlineAtMs ?? Infinity)
           && options?.signal?.aborted !== true
@@ -731,6 +815,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
           ].join("\n"),
         }
         messages.push(repairMessage)
+        repairAttempt += 1
       }
     }
     runtimeLog("error", "deepseek-model", "execution.failed", {
@@ -770,7 +855,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
           const offeredNames = new Set(responseTools.map((tool) => tool.name))
           const body = {
             model: input.model,
-            input: input.messages.map((message) => ({ role: message.role, content: message.content })),
+            input: toOpenAiResponsesInput(input.messages),
             ...(input.responseFormat === undefined ? {} : { text: { format: input.responseFormat } }),
             ...(input.maxTokens === undefined ? {} : { max_output_tokens: input.maxTokens }),
             ...(input.thinking?.type === "enabled"
@@ -778,8 +863,8 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
               : input.thinking?.type === "disabled"
                 ? { reasoning: { effort: "none" as const } }
                 : {}),
-            ...(responseTools.length === 0 ? {} : { tools: responseTools, tool_choice: "auto" as const }),
-          } as OpenAI.Responses.ResponseCreateParamsNonStreaming
+            ...(responseTools.length === 0 ? {} : { tools: responseTools, tool_choice: input.toolChoice ?? "auto" }),
+          } as unknown as OpenAI.Responses.ResponseCreateParamsNonStreaming
           const requestOptions = input.signal === undefined ? undefined : { signal: input.signal }
           if (input.onPartial !== undefined) {
             const stream = await client.responses.create({ ...body, stream: true }, requestOptions)
@@ -810,12 +895,12 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         // Node OpenAI SDK has no Python-style extra_body; DeepSeek expects `thinking` at the top level.
         const requestBody = {
           model: input.model,
-          messages: [...input.messages],
+          messages: input.messages.map(toChatCompletionMessage),
           ...(input.responseFormat === undefined ? {} : { response_format: input.responseFormat }),
           ...(input.maxTokens === undefined ? {} : { max_tokens: input.maxTokens }),
           ...(input.thinking === undefined ? {} : { thinking: input.thinking }),
           ...(input.reasoningEffort === undefined ? {} : { reasoning_effort: input.reasoningEffort }),
-          ...(input.tools === undefined ? {} : { tools: [...input.tools], tool_choice: "auto" }),
+          ...(input.tools === undefined ? {} : { tools: [...input.tools], tool_choice: input.toolChoice ?? "auto" }),
         }
         if (input.onPartial !== undefined) {
           const stream = await client.chat.completions.create(
@@ -855,6 +940,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
                 const index = typeof call.index === "number" ? call.index : 0
                 const current = toolCalls.get(index)
                 toolCalls.set(index, {
+                  ...((readString(call.id) ?? current?.id) === undefined ? {} : { id: (readString(call.id) ?? current?.id)! }),
                   name: (current?.name ?? "") + (readString(fn.name) ?? ""),
                   arguments: (current?.arguments ?? "") + (readString(fn.arguments) ?? ""),
                 })
@@ -884,7 +970,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         const message = asRecord(response.choices[0]?.message)
         const reasoningContent = nonEmptyReasoning(readString(message.reasoning_content))
         const toolCalls = response.choices[0]?.message.tool_calls?.flatMap((call) => (
-          call.type === "function" ? [{ name: call.function.name, arguments: call.function.arguments }] : []
+          call.type === "function" ? [{ id: call.id, name: call.function.name, arguments: call.function.arguments }] : []
         ))
         return {
           content: response.choices[0]?.message.content ?? null,
@@ -925,6 +1011,50 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
   }
 }
 
+function ingestionLoadSkillTool(skill: IngestionSkillSession) {
+  return {
+    type: "function",
+    function: {
+      name: "load_skill",
+      description: renderRuntimePrompt("provider-protocol", "ingestion-skill-tool"),
+      parameters: {
+        type: "object",
+        properties: { skillId: { type: "string", enum: [skill.id] } },
+        required: ["skillId"],
+        additionalProperties: false,
+      },
+    },
+  }
+}
+
+async function executeIngestionSkill(skill: IngestionSkillSession, call: DeepSeekToolCall, signal?: AbortSignal) {
+  signal?.throwIfAborted()
+  let args: Record<string, unknown>
+  try {
+    args = asRecord(JSON.parse(call.arguments))
+  } catch {
+    return { status: "error", code: "invalid_skill_arguments", skillId: skill.id, message: "参数需要是 JSON 对象。" }
+  }
+  if (call.name !== "load_skill" || args.skillId !== skill.id || Object.keys(args).length !== 1) {
+    return { status: "error", code: "skill_not_available", skillId: skill.id, message: "只可加载当前子阶段提供的 Skill。" }
+  }
+  if (skill.receipt !== undefined) return { status: "skill_already_loaded", skillId: skill.id }
+  try {
+    const loaded = await skill.load()
+    signal?.throwIfAborted()
+    if (loaded.skillId !== skill.id || !loaded.includeReferences || loaded.text.trim().length === 0) {
+      throw new Error("Missing ingestion skill body or references")
+    }
+    const receipt = { status: "skill_loaded" as const, skillId: skill.id, digest: loaded.digest, text: loaded.text }
+    skill.receipt = receipt
+    return receipt
+  } catch (error) {
+    signal?.throwIfAborted()
+    runtimeLog("warn", "deepseek-model", "ingestion.skill_load_failed", { skillId: skill.id, error: errorDetails(error) })
+    return { status: "error", code: "skill_load_failed", skillId: skill.id, message: "暂无法读取 Skill。请根据当前输入和输出契约完成本阶段。" }
+  }
+}
+
 function parseNativeReadArguments(raw: string): readonly unknown[] {
   let value: unknown
   try {
@@ -937,6 +1067,30 @@ function parseNativeReadArguments(raw: string): readonly unknown[] {
     throw new Error("request_read arguments must contain only a non-empty reads array")
   }
   return args.reads
+}
+
+function toChatCompletionMessage(message: DeepSeekMessage) {
+  if (message.role === "tool") return { role: "tool", tool_call_id: message.toolCallId, content: message.content }
+  if (message.toolCalls === undefined) return { role: message.role, content: message.content }
+  return {
+    role: "assistant",
+    content: message.content || null,
+    ...(message.reasoningContent === undefined ? {} : { reasoning_content: message.reasoningContent }),
+    tool_calls: message.toolCalls.map(({ id, name, arguments: args }) => ({
+      id, type: "function", function: { name, arguments: args },
+    })),
+  }
+}
+
+function toOpenAiResponsesInput(messages: readonly DeepSeekMessage[]): Record<string, unknown>[] {
+  return messages.flatMap((message): Record<string, unknown>[] => {
+    if (message.role === "tool") {
+      return [{ type: "function_call_output", call_id: message.toolCallId, output: message.content }]
+    }
+    if (message.providerItems !== undefined) return [...message.providerItems]
+    if (message.toolCalls === undefined) return [{ role: message.role, content: message.content }]
+    return message.toolCalls.map(({ id, name, arguments: args }) => ({ type: "function_call", call_id: id, name, arguments: args }))
+  })
 }
 
 function toOpenAiResponsesTools(tools: DeepSeekCompletionInput["tools"]): Array<{
@@ -989,7 +1143,8 @@ function readResponsesCompletion(
       }
       const args = readString(item.arguments)
       if (args === undefined) throw new SyntaxError(`OpenAI Responses ${name} call has no arguments`)
-      return [{ name, arguments: args }]
+      const id = readString(item.call_id)
+      return [{ ...(id === undefined ? {} : { id }), name, arguments: args }]
     })
     : []
   const outputText = readString(response.output_text) ?? output.flatMap((item) => (
@@ -1002,7 +1157,7 @@ function readResponsesCompletion(
     ...(finishReason === undefined ? {} : { finishReason }),
     ...(responseId === undefined ? {} : { responseId }),
     messageFieldNames: Object.keys(response),
-    ...(toolCalls.length === 0 ? {} : { toolCalls }),
+    ...(toolCalls.length === 0 ? {} : { toolCalls, providerItems: output }),
     ...(reasoningContent === undefined ? {} : { reasoningContent, reasoningKind: "provider_summary" }),
     ...(usage === undefined ? {} : { usage }),
   }

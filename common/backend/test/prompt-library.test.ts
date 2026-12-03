@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
+import { INGESTION_STAGE_PROMPT_DOCS } from "@starseafolio/prompt-contracts"
 
 import { NodeWorkspaceAdapter } from "../src/infrastructure/filesystem/node-workspace-adapter.js"
 import { NodePromptResourceAdapter } from "../src/infrastructure/prompts/node-prompt-resource-adapter.js"
@@ -48,7 +49,7 @@ describe("prompt library", () => {
   it("seeds the fixed system/stage/dynamic prompt documents once", async () => {
     const library = await temporaryLibrary()
     await library.ensureSeeded()
-    expect(library.entries).toHaveLength(10)
+    expect(library.entries).toHaveLength(18)
     expect(library.entries.some((entry) => entry.libraryPath === "基础规则/系统提示词/06-讨论技能索引.md")).toBe(false)
     expect(library.entries.some((entry) => entry.libraryPath === "基础规则/系统提示词/03-去AI味与写作声音.md")).toBe(true)
     expect(library.entries.some((entry) => entry.libraryPath === "基础规则/阶段提示词/02-构思阶段.md")).toBe(true)
@@ -58,6 +59,15 @@ describe("prompt library", () => {
     const byPath = new Map(files.map((file) => [file.relativePath, file.markdown]))
     expect(byPath.has("提示词/基础规则/系统提示词/03-去AI味与写作声音.md")).toBe(true)
     expect(byPath.has("提示词/基础规则/阶段提示词/02-构思阶段.md")).toBe(true)
+    const ingestion = byPath.get("提示词/基础规则/阶段提示词/04-章节入库阶段.md")
+    expect(ingestion).toContain("# 章节入库阶段")
+    expect(ingestion).not.toMatch(/<!-- phase:|ingestion-settings-extraction/u)
+    expect(INGESTION_STAGE_PROMPT_DOCS).toHaveLength(8)
+    for (const doc of INGESTION_STAGE_PROMPT_DOCS) {
+      const path = `提示词/基础规则/阶段提示词/${doc.workspaceFileName}`
+      expect(byPath.get(path)).toBe(await bundledMarkdown(doc))
+      expect(library.resolveWorkspacePath(path)?.entry.resourcePath).toBe(doc.resourcePath)
+    }
     expect(byPath.has("提示词/基础规则/消息前后/02-用户消息后.md")).toBe(true)
   })
 
@@ -87,6 +97,23 @@ describe("prompt library", () => {
       .toContain("CUSTOM-BASE-RULES")
   })
 
+  it("keeps the new-chapter document focused on discussion and loads technical phases independently", async () => {
+    const library = await temporaryLibrary()
+    await library.ensureSeeded()
+    const prompts = new NodePromptResourceAdapter(packageRoot, library)
+    const document = await library.readEffective("resources/v1/prompt-docs/stages/01-new-chapter.md")
+    expect(document).not.toContain("<!-- phase:")
+    const discussion = await prompts.loadNewChapterDiscussion()
+    expect(discussion.text).toContain("本阶段只和作者对齐本章要承接什么、推进什么，以及哪些要求还待确认")
+    for (const phase of ["interpret", "rule_assembly", "source_retrieval", "emergence_planning", "emergence_review"] as const) {
+      const path = `resources/v1/phases/${phase.replaceAll("_", "-")}.md`
+      const prompt = await prompts.loadPhase(phase)
+      expect(prompt.ref).toContain(path)
+      expect(prompt.text.trim()).toBe((await bundledMarkdown({ resourcePath: path })).trim())
+      expect(discussion.text).not.toContain(`# ${phase}`)
+    }
+  })
+
   it("applies markerless saved Markdown immediately and keeps the subphase protocol independent", async () => {
     const library = await temporaryLibrary()
     await library.ensureSeeded()
@@ -102,10 +129,36 @@ describe("prompt library", () => {
     expect((await prompts.loadNewChapterDiscussion()).text).toBe("新章专用\n")
     expect((await prompts.loadComposePrompt()).text).toBe("构思专用\n")
     expect((await prompts.loadChapterIngestion()).text).toBe("入库专用\n")
+    await library.write("基础规则/阶段提示词/04-章节入库阶段.md", [
+      "入库专用", "<!-- phase:settings-extraction -->", "旧版详细技术正文", "<!-- /phase:settings-extraction -->",
+    ].join("\n"))
+    const editedPath = "基础规则/阶段提示词/07-准备修订与证据.md"
+    await library.write(editedPath, [
+      "这个业务阶段共有的作者要求",
+      "<!-- phase:interpret -->", "职责覆写：解释本次入库范围。", "Skill ID：`ingestion-interpret`。", "<!-- /phase:interpret -->",
+      "<!-- phase:rule-assembly -->", "同阶段另一内部步骤正文", "<!-- /phase:rule-assembly -->",
+    ].join("\n"))
+    const selected = await prompts.loadChapterIngestion("interpret")
+    expect((await prompts.loadChapterIngestion()).text).toBe("入库专用\n")
+    expect(selected.text).toContain("职责覆写：解释本次入库范围。")
+    expect(selected.text).toContain("入库专用")
+    expect(selected.text).toContain("这个业务阶段共有的作者要求")
+    expect(selected.text).not.toContain("同阶段另一内部步骤正文")
+    const sibling = await prompts.loadChapterIngestion("rule_assembly")
+    expect(sibling.text).toContain("同阶段另一内部步骤正文")
+    expect(sibling.text).not.toContain("职责覆写：解释本次入库范围。")
+    expect((await prompts.loadChapterIngestion("source_retrieval")).text).toContain("`ingestion-source-retrieval`")
+    const other = await prompts.loadChapterIngestion("settings_extraction")
+    expect(other.text).toContain("从确认稿提取可复用设定")
+    expect(other.text).not.toMatch(/旧版详细技术正文|这个业务阶段共有的作者要求/u)
+    const mirrors = await library.buildWorkspaceMirrorFiles()
+    expect(mirrors.find((file) => file.relativePath === `提示词/${editedPath}`)?.markdown)
+      .toContain("职责覆写：解释本次入库范围。")
     expect((await prompts.loadPhase("interpret", "ingestion")).text).not.toContain("新章专用")
     expect((await prompts.loadPhase("revision_review", "ingestion")).text).toContain("revision_review")
-    expect((await prompts.loadDefaultPromptPack("settings_extraction")).text).toContain("设定集修订规则")
-    expect((await prompts.loadOutlineToDraftGuide()).text).toContain("草稿")
+    expect((await prompts.loadDefaultPromptPack("settings_extraction")).text).not.toContain("设定集修订规则")
+    expect((await prompts.loadSkill("ingestion-settings-extraction", { includeReferences: true })).text).toContain("一主题一文件优先")
+    expect((await prompts.loadSkill("outline-to-draft")).text).toContain("草稿")
     await library.write("基础规则/消息前后/02-用户消息后.md", "保存后的第二版\n")
     expect((await prompts.loadUserMessageBrackets({ phase: "interpret" })).after).toBe("保存后的第二版\n")
   })
@@ -118,12 +171,19 @@ describe("prompt library", () => {
     const discuss = await prompts.loadDefaultPromptPack("synopsis_discuss")
     expect(compose.text).toContain("<review-draft-style/>")
     expect((await prompts.loadComposePrompt()).text).not.toMatch(/review-draft-style|## 完整构思|## 直接编辑|## 只读终审/u)
-    expect((await prompts.loadComposePrompt("edit")).text).toContain("保留范围外文字")
+    expect((await prompts.loadComposePrompt("edit")).text).toContain("只读写本轮任务所需的材料")
     const review = (await prompts.loadComposePrompt("review")).text
-    expect(review).toContain("宿主另行装载文风审核技能")
+    expect(review).toContain("独立去 AI 味审核使用同一份草稿")
     expect(review).not.toContain("<review-draft-style/>")
     expect(compose.text + discuss.text).not.toMatch(/开始推演|批量推演|start_turn|chapterDraftProposal|contentMarkdown|开书冷启动/u)
-    expect((await prompts.loadOutlineToDraftGuide()).text).toContain("上一章结尾或相关已发布章节段落")
+    const composeDraftSkill = (await prompts.loadSkill("outline-to-draft")).text
+    expect(composeDraftSkill).toContain("【skill:outline-to-draft】")
+    expect(composeDraftSkill).toContain("上一章结尾或相关已发布章节段落")
+    const formalDraftPack = (await prompts.loadDefaultPromptPack("draft")).text
+    expect(formalDraftPack).toContain("【prompt:formal-draft-writing】")
+    expect(formalDraftPack).toContain("上一章结尾或相关已发布章节段落")
+    expect(formalDraftPack).toContain("`artifact.contentMarkdown`")
+    expect(formalDraftPack).not.toMatch(/【skill:outline-to-draft】|chapterDraftProposal|write_draft|latestDraftMarkdown|finalSelfReview|synopsis_discuss/u)
     expect((await prompts.loadPrompt("book-cold-start")).text).toContain("作品风格的 8 个小节")
 
     const formalDraft = await prompts.loadPhase("draft", "compose")
@@ -176,9 +236,6 @@ describe("prompt library", () => {
       contentHandling: "",
       webnovelProseLogic: "",
       plotSynopsisGuide: "",
-      userToSynopsisGuide: "",
-      synopsisToOutlineGuide: "",
-      outlineToDraftGuide: "",
       settingsQueryGuide: "",
       settingsRevisionGuide: "",
       discussCreationDeskWorkflow: "",
@@ -192,16 +249,20 @@ describe("prompt library", () => {
       stagingCharacters: "",
       stagingWorld: "",
       stagingPromoteIndex: "",
-      promptLibraryFiles: [
-        { relativePath: "提示词/基础规则/系统提示词/01-世界与基础规则.md", markdown: "# 规则\n" },
-        { relativePath: "提示词/基础规则/阶段提示词/02-构思阶段.md", markdown: "# 构思阶段\n" },
-        { relativePath: "提示词/基础规则/消息前后/01-用户消息前.md", markdown: "# 消息前\n" },
-      ],
+      promptLibraryFiles: await library.buildWorkspaceMirrorFiles(),
     })
     const adapter = new NodeWorkspaceAdapter()
-    expect(await adapter.readMarkdown(root, "提示词/基础规则/系统提示词/01-世界与基础规则.md")).toBe("# 规则\n")
-    expect(await adapter.readMarkdown(root, "提示词/基础规则/阶段提示词/02-构思阶段.md")).toBe("# 构思阶段\n")
-    expect(await readdir(join(root, "提示词/基础规则/消息前后"))).toEqual(["01-用户消息前.md"])
+    const stageDirectory = "提示词/基础规则/阶段提示词"
+    expect(await readdir(join(root, stageDirectory))).toEqual([
+      "01-新章节阶段.md", "02-构思阶段.md", "04-章节入库阶段.md",
+      ...INGESTION_STAGE_PROMPT_DOCS.map(({ workspaceFileName }) => workspaceFileName),
+    ])
+    for (const doc of INGESTION_STAGE_PROMPT_DOCS) {
+      expect(await adapter.readMarkdown(root, `${stageDirectory}/${doc.workspaceFileName}`)).toBe(await bundledMarkdown(doc))
+    }
+    expect((await readdir(join(root, "提示词/基础规则/消息前后"))).sort()).toEqual([
+      "01-用户消息前-旧版.md", "01-用户消息前.md", "02-用户消息后.md",
+    ])
     expect(await adapter.readMarkdown(root, "提示词/用户规则/消息前后/用户消息后-规则.md")).toBe("自定义消息后规则\n")
     await expect(readdir(oldUser)).rejects.toMatchObject({ code: "ENOENT" })
   })
@@ -245,38 +306,16 @@ describe("prompt library", () => {
     expect((await readSeedManifest(library)).seeds[targetPath]).toBe(seedDigest(bundled))
   })
 
-  it("keeps migrated author rules in their respective sections without restoring the old defaults", async () => {
+  it("seeds compose from the current document even when retired stage files exist", async () => {
     const library = await temporaryLibrary()
     const directory = join(library.libraryRoot, "基础规则/阶段提示词")
     await mkdir(directory, { recursive: true })
-    await writeFile(join(directory, "02-梗概阶段.md"), "我的旧梗概规则\n")
-    await writeFile(join(directory, "细纲阶段.md"), "我的旧细纲规则\n")
-    const draft = await bundledMarkdown({ resourcePath: "resources/v1/prompt-docs/stages/03-draft.md" })
-    const oldDraft = draft.replace("<!-- /skill:outline-to-draft -->", "我的旧草稿规则\n\n<!-- /skill:outline-to-draft -->")
-    await writeFile(join(directory, "03-草稿阶段.md"), oldDraft)
+    await writeFile(join(directory, "02-梗概阶段.md"), "旧梗概规则\n")
+    await writeFile(join(directory, "细纲阶段.md"), "旧细纲规则\n")
+    await writeFile(join(directory, "03-草稿阶段.md"), "旧草稿规则\n")
     await library.ensureSeeded()
-    await library.ensureSeeded()
-    const adapter = new NodePromptResourceAdapter(packageRoot, library)
-    expect((await adapter.loadComposePrompt()).text).not.toMatch(/我的旧|迁移自/u)
-    expect((await adapter.loadDefaultPromptPack("synopsis_discuss")).text).not.toMatch(/我的旧|迁移自/u)
-    expect((await adapter.loadUserToSynopsisGuide()).text).toContain("我的旧梗概规则")
-    expect((await adapter.loadSynopsisToOutlineGuide()).text).toContain("我的旧细纲规则")
-    const draftGuide = (await adapter.loadOutlineToDraftGuide()).text
-    expect(draftGuide).toContain("### 迁移自 03-草稿阶段.md\n\n我的旧草稿规则\n")
-    expect(draftGuide).toContain("再按人物、伏笔和事件线补读前几章")
-    expect(draftGuide).not.toMatch(/我的旧梗概规则|我的旧细纲规则/u)
-    expect(await readFile(join(directory, "03-草稿阶段.md"), "utf8")).toBe(oldDraft)
-  })
-
-  it("keeps a markerless legacy draft out of ordinary discussion", async () => {
-    const library = await temporaryLibrary()
-    const directory = join(library.libraryRoot, "基础规则/阶段提示词")
-    await mkdir(directory, { recursive: true })
-    await writeFile(join(directory, "03-草稿阶段.md"), "无标记的草稿偏好\n")
-    await library.ensureSeeded()
-    const adapter = new NodePromptResourceAdapter(packageRoot, library)
-    expect((await adapter.loadComposePrompt()).text).not.toContain("无标记的草稿偏好")
-    expect((await adapter.loadOutlineToDraftGuide()).text).toContain("无标记的草稿偏好")
+    const compose = await bundledMarkdown({ resourcePath: "resources/v1/prompt-docs/stages/02-compose.md" })
+    expect(await readFile(join(directory, "02-构思阶段.md"), "utf8")).toBe(compose)
   })
 
   it("serializes concurrent seeding without leaving temp files", async () => {

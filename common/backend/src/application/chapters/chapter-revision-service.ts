@@ -26,7 +26,7 @@ import {
 } from "../../core/index.js"
 import { buildSourceUnitExactKeys } from "../retrieval/index.js"
 import { renderRuntimePrompt } from "../../core/runtime-prompt.js"
-import type { AIModelPort, PromptResourcePort } from "../turns/ports/ai-model-port.js"
+import { prepareIngestionPhase, type AIModelPort, type PromptResourcePort } from "../turns/ports/ai-model-port.js"
 import { revisionReviewArtifactSchema } from "@starseafolio/prompt-contracts"
 import type { ProjectIdAllocatorPort } from "../ids/index.js"
 import type { InternalProjectStore, InternalStorePort, WorkspacePort } from "../workspace/index.js"
@@ -640,14 +640,7 @@ export class ChapterRevisionService {
     const currentContent = current === undefined ? "" : await this.dependencies.internalStore.readDocument(current.contentRef)
     const proposedContent = await this.dependencies.internalStore.readDocument(revision.contentRef)
     const nowMs = this.dependencies.now()
-    const technicalPrompt = await this.dependencies.prompts.loadPhase("revision_review")
-    const ingestionPrompt = await this.dependencies.prompts.loadChapterIngestion?.()
-    const phaseText = ingestionPrompt === undefined
-      ? technicalPrompt.text
-      : `${ingestionPrompt.text.trim()}\n\n${technicalPrompt.text.trim()}\n`
-    const phasePrompt = phaseText === technicalPrompt.text
-      ? technicalPrompt
-      : { ...technicalPrompt, text: phaseText, digest: digest(phaseText) }
+    const { prompt: phasePrompt, skill } = await prepareIngestionPhase(this.dependencies.prompts, "revision_review")
     await this.dependencies.revisions.updateState({
       revisionTaskId: revision.revisionTaskId,
       status: "reviewing",
@@ -695,6 +688,7 @@ export class ChapterRevisionService {
     try {
       const execution = await model.execute(request, {
         phasePrompt,
+        ...(skill === undefined ? {} : { ingestionSkill: skill }),
         contextMessages: [{
           messageId: this.dependencies.createId(),
           sequence: 0,

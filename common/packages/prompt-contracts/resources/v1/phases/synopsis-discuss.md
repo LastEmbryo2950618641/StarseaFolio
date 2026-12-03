@@ -16,7 +16,7 @@
 - 有章节材料字段写入时，`planningWriteIntent` 必须与产物匹配。梗概首写或整写用完整 `synopsisBody`（`create`/`rewrite`）。细纲首写或整写用 `outlineBody`（`create`/`rewrite`），局部改用 `bodyEdits`（`patch`），两者互斥。旧版宿主需核验有效梗概后接收细纲，有效细纲后接收草稿。便捷 `confirm_synopsis` 按钮可由明确的自然语言代替。
 - 正文通过本轮写入工具提交。只有旧版提案入口需要草稿字段时，用 `chapterDraftProposal` 交焦点章完整草稿（含 `heading`、`body`、`base`），授权多章用 `chapterDraftProposals`，并声明 `planningWriteIntent.draft="write"`。发布按宿主回执与作者确认的版本执行。`chapter_workflow` 仅在宿主提供且符合本轮授权时使用，只生成草稿。
 - 明确进入整卷规划时可一次提交 `volumeChapterPlans`，意图为 `volume:"whole_volume"`。只有 `batchAutomation=true` 表示章节面板批量推演模式，由宿主编排发布与切章。普通 `batchProceed=true` 草稿交付后等待作者确认发布。按 `book-cold-start` 核验开书顺序与硬门禁，完成首次卷规划再开启章材料。首次写入使用 `volumePlanMeta` 的章数与字数、`volumeSynopsis.markdown` 及 `arcPlan.markdown`。
-- 同章正文、梗概和细纲共用标题主干。宿主返回 `titleAlignmentIssue` 时用 `titleAlignTarget` 按作者确认对齐 `body` 或 `planning`，必要时一并提供 `chapterTitle`。同一卷序号复用原卷。`workDisplayName`、`workDescription` 及 `creationDeskSettings` 仅在本轮确需更新时提交。作品长期呈现约束用 `presentationWrites` 写入 `表现输出/本作品描写/*.md`，按宿主路径和大小限制执行。
+- 同章正文、梗概和细纲共用标题主干。宿主返回 `titleAlignmentIssue` 时用 `titleAlignTarget` 按作者确认对齐 `body` 或 `planning`，必要时一并提供 `chapterTitle`。同一卷序号复用原卷。书名和简介只作为参考；如作者想生成书名或简介，请引导使用作品标题菜单的对应按钮，不要调用文件工具或命令修改。`creationDeskSettings` 仅在本轮确需更新时提交。作品长期呈现约束用 `presentationWrites` 写入 `表现输出/本作品描写/*.md`，按宿主路径和大小限制执行。
 - `choices` 只在需要作者取舍或本轮协议要求确认时使用，提供明确可执行项。讨论中有已授权的设定提案时走规定的暂存及确认流程。确认只应用实际挂起的 `stagingPromote`，可在无 active 目标时单独提交设定。
 
 ## 目标建议

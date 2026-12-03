@@ -132,7 +132,7 @@ import { parseComposeStagingPromote } from "./compose-staging-promote.js"
 import { composeVolumePlanArtifactFromText } from "./compose-volume-plan.js"
 import { parseComposeWritingSettings } from "./compose-writing-settings.js"
 import { buildComposeWorkStylePrompt, composeWorkStyleArtifactFromText } from "./compose-work-style.js"
-import { extractBlock, parseCreativeSetupOutput, parseDiscussChoices, parseWorkMetadataTags } from "./creative-setup-output.js"
+import { extractBlock, parseCreativeSetupOutput, parseDiscussChoices } from "./creative-setup-output.js"
 import { retainDiscussWrites, restoreDiscussWrites, type PendingDiscussWrites } from "./discuss-pending-artifact.js"
 import { describeDiscussWrites, formatDiscussBlockNote } from "./discuss-block-note.js"
 import {
@@ -320,9 +320,7 @@ export type SynopsisConversationServiceDependencies = SynopsisWorkflowToolCallba
   webResearch?: WebResearchPort
   readProjectSettings?: () => Promise<ProjectSettings>
   readDisplayName?: () => Promise<string>
-  renameDisplayName?: (displayName: string) => Promise<string>
   readWorkDescription?: () => Promise<string>
-  saveWorkDescription?: (description: string) => Promise<string>
   readTurnMonitor?: () => Promise<Readonly<{
     taskId: string
     status: string
@@ -968,7 +966,6 @@ export class SynopsisConversationService {
         if (!canPublish) throw new SynopsisInvalidStateError("当前模式不能通过讨论确认发布。")
         return await publish(input.publishDraftVersionId)
       }
-      let setupMetadata: { workDisplayName?: string; workDescription?: string } = {}
       if (workStyleGateReadyAtStart) {
         const gateReply = await new CreativeSetupCoordinator({
           repository: this.dependencies.creativeSetup,
@@ -1005,7 +1002,6 @@ export class SynopsisConversationService {
                 ? {}
                 : { noProgressGuardLimit: input.noProgressGuardLimit }),
             })
-            setupMetadata = await this.applyWorkMetadata(result)
             return result
           },
         })
@@ -1025,7 +1021,6 @@ export class SynopsisConversationService {
           synopsisConversationStreamHub.clear(input.projectId)
           return { session: await this.withVolumeLifecycle(input.workspaceRootRef, session), messages: [...await this.dependencies.conversation.listMessagesForProject(input.projectId)],
             awaitingSetupInput: { questionId: gateReply.questionId, scope: gateReply.scope, field: gateReply.field },
-            ...setupMetadata,
             ...(usage === undefined ? {} : { usage }) }
         }
       }
@@ -2588,6 +2583,8 @@ export class SynopsisConversationService {
           outline: outlineMarkdownAfterWrites,
           assistantContent,
           callBudgetAvailable: remainingCallsAfterRouting === undefined || reserveStyleReviewCall,
+          allowEditSkillFollowUp: remainingCallsAfterRouting === undefined
+            || (reserveStyleReviewCall && (assist.callsRemainingAfterHandoff ?? 0) > 0),
           ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
           ...(input.signal === undefined ? {} : { signal: input.signal }),
           ...(input.deadlineMs === undefined ? {} : { deadlineAtMs: routeStartedAt + input.deadlineMs }),
@@ -2775,7 +2772,6 @@ export class SynopsisConversationService {
           )
         }
       }
-      const { workDisplayName, workDescription } = await this.applyWorkMetadata(assist)
       if (volumePlanningGateWasReady && writeScope !== undefined && appliedFocusSequence === undefined) {
         const writes = [
           ["synopsis", "梗概", writeScope.synopsis !== undefined, wroteSynopsisBody],
@@ -2843,9 +2839,9 @@ export class SynopsisConversationService {
           })
         }
       }
-      let pendingStagingPromotes = assist.stagingPromote === undefined
-        ? []
-        : [await this.dependencies.stagingPromote.createFromArtifact({
+      const stagingPromote = assist.stagingPromote === undefined
+        ? undefined
+        : await this.dependencies.stagingPromote.createFromArtifact({
             projectId: input.projectId,
             sessionId: session.sessionId,
             sourceMessageId: assistantMessageId,
@@ -2854,7 +2850,8 @@ export class SynopsisConversationService {
               ? {}
               : { goalProposals: assist.stagingPromote.goalProposals }),
             ...(assist.stagingPromote.reason === undefined ? {} : { reason: assist.stagingPromote.reason }),
-          })]
+          })
+      let pendingStagingPromotes = stagingPromote === undefined ? [] : [stagingPromote]
       const { shouldAutoApproveStagingPromote } = await import("./discuss-write-permission.js")
       // full permission (default): apply like Cursor/Codex Agent. settings_write_confirm: wait for 确认落盘.
       if (shouldAutoApproveStagingPromote(writePermissionMode) && pendingStagingPromotes.length > 0) {
@@ -2952,8 +2949,6 @@ export class SynopsisConversationService {
           : { pendingStagingPromotes: [...pendingStagingPromotes] }),
         ...(budgetAdvisory === undefined ? {} : { budgetAdvisory }),
         ...(usage === undefined ? {} : { usage }),
-        ...(workDisplayName === undefined ? {} : { workDisplayName }),
-        ...(workDescription === undefined ? {} : { workDescription }),
         ...(Object.keys(creationDeskSettings).length === 0 ? {} : { creationDeskSettings }),
         ...(rejectedCreationDeskRulePaths.length === 0 ? {} : { rejectedCreationDeskRulePaths }),
         ...(draftApply.appended === undefined ? {} : { appendedDraft: draftApply.appended }),
@@ -2997,6 +2992,7 @@ export class SynopsisConversationService {
     assistantContent: string
     readOnly?: true
     callBudgetAvailable: boolean
+    allowEditSkillFollowUp?: boolean
     presentation?: SynopsisToolContext["presentation"]
     deadlineAtMs?: number
     signal?: AbortSignal
@@ -3064,6 +3060,27 @@ export class SynopsisConversationService {
             maximum: input.presentation.maximumWordCount,
           }),
         },
+        readOnly: input.readOnly === true,
+        ...(input.readOnly !== true && input.allowEditSkillFollowUp === true ? {
+          loadEditSkills: async (ids) => Promise.all(ids.map(async (skillId) => {
+            signal.throwIfAborted()
+            const skillRun = start("load_skill", { skillId, draftVersionId: input.draftVersionId })
+            try {
+              const loaded = await this.dependencies.prompts.loadSkill(skillId)
+              signal.throwIfAborted()
+              if (loaded.text.trim().length === 0) throw new Error("写改技能内容为空")
+              synopsisConversationStreamHub.upsertToolRun(input.projectId, {
+                ...skillRun, status: "completed", resultSummary: `已加载写改技能 ${skillId}。`,
+              }, this.dependencies.now())
+              return { skillId, text: loaded.text }
+            } catch (error) {
+              synopsisConversationStreamHub.upsertToolRun(input.projectId, {
+                ...skillRun, status: "failed", resultSummary: `未能加载写改技能 ${skillId}。`,
+              }, this.dependencies.now())
+              throw error
+            }
+          })),
+        } : {}),
         signal,
       })
       if (cancelled()) throw new SynopsisSendCancelledError()
@@ -3647,8 +3664,6 @@ export class SynopsisConversationService {
     chapterTitle?: string
     titleAlignTarget?: "body" | "planning"
     volumeFolderName?: string
-    workDisplayName?: string
-    workDescription?: string
     synopsisBody?: string
     planningWriteIntent?: SynopsisDiscussArtifact["planningWriteIntent"]
     outlineBody?: string
@@ -3668,6 +3683,7 @@ export class SynopsisConversationService {
     continueTurn?: boolean
     autoContinueBlocked?: boolean
     requestDraftStyleReview?: true
+    callsRemainingAfterHandoff?: number
     choices?: SynopsisConversationSendResult["messages"][number]["choices"]
     goalProposals?: readonly Readonly<{ payload: GoalProposalPayload; reason?: string }>[]
     stagingDelta?: Readonly<{
@@ -3700,8 +3716,6 @@ export class SynopsisConversationService {
     availableNovelSubcategoryRulePaths?: readonly string[]
     budgetAdvisory?: SynopsisConversationBudgetAdvisory
     }>> {
-    const currentWorkDisplayName = await this.dependencies.readDisplayName?.()
-    const currentWorkDescription = await this.dependencies.readWorkDescription?.()
     const fullCompose = input.businessStage === "compose" && input.volumePlanning?.ready === true
       && input.allowChapterWorkflowTools === true
     const composeMode = input.readOnlyCompose === true ? "review"
@@ -3719,22 +3733,9 @@ export class SynopsisConversationService {
         : input.userMessage
     const independentMaterials = fullCompose || input.directMaterialEdit === true
     const focusedMaterialTurn = independentMaterials || input.readOnlyCompose === true
-    // Only a round authorized to write prose should receive its guide upfront.
-    // Legacy tool-driven rounds can still attach it when an authorized draft tool is requested.
-    const shouldAttachDraftGuide = input.writeScope?.draft === "write" && input.readOnlyCompose !== true
-    // 按动作提供的提示只拼进本轮 phasePrompt，不反复写入会话历史。
-    const stagePrompts = await Promise.all(resolveDiscussStagePromptIds({
-      workStyleGateActive: input.workStyleGate !== undefined,
-      creativeSetupActive: input.creativeSetup !== undefined,
-      useMissingMaterialGuides: !focusedMaterialTurn && input.businessStage !== "new-chapter"
-        && (input.writeScope === undefined || input.writeScope.advance === true),
-      writeScope: input.writeScope,
-      synopsisMarkdown: input.synopsisMarkdown,
-      outlineMarkdown: input.outlineMarkdown,
-    }).map((promptId) => this.dependencies.prompts.loadPrompt(promptId)))
-    const stagePromptAppendix = stagePrompts.length === 0
+    const coldStartPrompt = input.workStyleGate === undefined
       ? undefined
-      : ["# 本轮阶段提示词", ...stagePrompts.map((prompt) => prompt.text)].join("\n\n")
+      : await this.dependencies.prompts.loadPrompt("book-cold-start")
     const intentAppendix = chapterNarrativeIntentPhaseAppendix(input.chapterIntent, "synopsis_discuss")
     const presentationAppendix = chapterPresentationPhaseAppendix(input.presentation, "synopsis_discuss")
     const workStyleGateAppendix = input.workStyleGate === undefined
@@ -3759,7 +3760,7 @@ export class SynopsisConversationService {
       workStyleGateAppendix,
       volumePlanningAppendix,
       input.creativeSetup === undefined ? undefined : buildCreativeSetupPrompt(input.creativeSetup),
-      stagePromptAppendix,
+      coldStartPrompt?.text,
     ]
       .filter((part): part is string => part !== undefined)
     const phasePrompt = appendix.length === 0
@@ -3773,8 +3774,7 @@ export class SynopsisConversationService {
     const defaultPromptPack = input.businessStage === "new-chapter"
       ? undefined
       : await this.dependencies.prompts.loadDefaultPromptPack("synopsis_discuss")
-    let discussionDraftGuide: Readonly<{ text: string }> | undefined
-    let outlineToDraftGuideLoaded = false
+    let draftSkillLoaded = false
     const turnMonitor = this.dependencies.readTurnMonitor === undefined
       ? undefined
       : await this.dependencies.readTurnMonitor()
@@ -3903,11 +3903,6 @@ export class SynopsisConversationService {
       })
     }
     await compactOlderHistory()
-    const draftGuideHostNotice = renderRuntimePrompt("discuss-repairs", "draft-guide-host-notice")
-    if (shouldAttachDraftGuide) {
-      discussionDraftGuide = await this.dependencies.prompts.loadOutlineToDraftGuide()
-      outlineToDraftGuideLoaded = true
-    }
     // Persist shared guidance for auditing. Active phase instructions are composed per request.
     if (storedContext.length === 0) {
       await this.dependencies.conversation.appendDiscussContextMessages({
@@ -3939,6 +3934,7 @@ export class SynopsisConversationService {
       })
       storedContext = [...await this.dependencies.conversation.listDiscussContextMessages(input.sessionId)]
     }
+    const contextSequenceBeforeTurn = storedContext.at(-1)?.sequence ?? -1
     const skipBootstrap = storedDigests.bootstrap === bootstrapDigest
     let readEvidence: TurnReadEvidence[] = skipBootstrap
       ? []
@@ -4035,6 +4031,10 @@ export class SynopsisConversationService {
     const composeTodoCallLimit = 3
     let archiveResults: ReturnType<typeof toVisibleDiscussContextMessages> = []
     const repairHints: string[] = []
+    const [currentWorkDisplayName, currentWorkDescription] = await Promise.all([
+      this.dependencies.readDisplayName?.(),
+      this.dependencies.readWorkDescription?.(),
+    ])
     const originalWorkContext = detectsOriginalWorkContext({
       userMessage: input.userMessage,
       heading: input.heading,
@@ -4201,11 +4201,6 @@ export class SynopsisConversationService {
       : {
           ...(this.dependencies.updateCharacter === undefined ? {} : { updateCharacter: this.dependencies.updateCharacter }),
           renameChapter: async (request) => this.executeRenameChapterTool(request),
-          ...(this.dependencies.renameDisplayName === undefined && this.dependencies.saveWorkDescription === undefined
-            ? {}
-            : {
-                updateWorkMetadata: async (request) => this.executeUpdateWorkMetadataTool(request),
-              }),
           ...(this.dependencies.revisions === undefined
             || (input.writeScope !== undefined
               && input.writeScope.draft !== "write"
@@ -4642,10 +4637,10 @@ export class SynopsisConversationService {
           || /^---\s*\ntitle: (?:构思阶段|新章节阶段|梗概阶段|草稿阶段)\s*\n---/u.test(text)) return false
         if (text.startsWith("【skill-pack:synopsis_discuss】")) return false
         if (text.startsWith("【prompt-pack:synopsis_discuss】")) return text === defaultPromptPack?.text
-        if (isDiscussDraftGuide(text)) return message.content === discussionDraftGuide?.text
-        if (text.startsWith("【宿主已注入 outline-to-draft】")) return false
-        // An older compose prompt still instructs the model to call a now-retired skill ID.
-        return !text.includes("skillId=outline-to-draft") || message.content === basePhasePrompt.text
+        if (isLegacyDiscussWritingPrompt(text)) return false
+        // Keep successful skill receipts for audit, but keep their full text in the invoking turn only.
+        if (isDiscussSkillReceipt(text)) return message.sequence > contextSequenceBeforeTurn
+        return true
       })
       const contextMessages = [
         fixedRules ?? {
@@ -4656,15 +4651,6 @@ export class SynopsisConversationService {
           content: systemRules.text,
         },
         ...activeHistory,
-        ...(discussionDraftGuide === undefined || activeHistory.some((message) => message.content === discussionDraftGuide?.text)
-          ? []
-          : [{
-              messageId: this.dependencies.createId(),
-              sequence: storedContext.length,
-              role: "system" as const,
-              kind: "phase_instruction" as const,
-              content: discussionDraftGuide.text,
-            }]),
         {
           messageId: this.dependencies.createId(),
           sequence: storedContext.length,
@@ -4809,11 +4795,10 @@ export class SynopsisConversationService {
           createMessageId: () => this.dependencies.createId(),
           options: {
             authorMessage,
-            includeProseRules: outlineToDraftGuideLoaded,
+            includeProseRules: draftSkillLoaded,
             ...(visibleToolCallbacks.chapterFiles === undefined ? {} : {
               discussToolNames: DISCUSS_PROVIDER_TOOL_NAMES.filter((name) => name === "request_read"
-                || (!["write_synopsis", "write_outline", "write_draft", "edit_draft"].includes(name)
-                  && isSynopsisToolAvailable(name, visibleToolCallbacks))),
+                || isSynopsisToolAvailable(name, visibleToolCallbacks)),
             }),
             phasePrompt: (() => {
                const textToolFormat = [
@@ -4838,7 +4823,7 @@ export class SynopsisConversationService {
                 return { ...phasePrompt, text, digest: digest(text) }
               }
               if (creativeSetupText) {
-                const text = `【创作设定访谈输出格式】\ncollecting 状态先用一两句自然语言说明当前要确认的问题、推荐理由或选项差异，空一行后再用 <creative-choices> 和 </creative-choices> 包住两个或以上互不重复的选项，每项单独一行且以 - 开头。\n主角 awaiting_write 状态可以补充人物字段，只把字段名与值的 JSON 放在 <creative-character-json> 和 </creative-character-json> 之间；字段名任意但必须符合人物字段 schema。\n卷 awaiting_write 状态用普通文本简短确认。若需要更新作品名或简介，在选项和人物块之外分别使用 <work-title>...</work-title> 或 <work-description>...</work-description>。不要输出 JSON 响应封套或三段构思标签。\n\n${phasePrompt.text.replace(/^输出 JSON：顶层含[^\n]*\n?/mu, "").trimEnd()}`
+                const text = `【创作设定访谈输出格式】\ncollecting 状态先用一两句自然语言说明当前要确认的问题、推荐理由或选项差异，空一行后再用 <creative-choices> 和 </creative-choices> 包住两个或以上互不重复的选项，每项单独一行且以 - 开头。\n主角 awaiting_write 状态可以补充人物字段，只把字段名与值的 JSON 放在 <creative-character-json> 和 </creative-character-json> 之间；字段名任意但必须符合人物字段 schema。\n卷 awaiting_write 状态用普通文本简短确认。不要输出 JSON 响应封套或三段构思标签。\n\n${phasePrompt.text.replace(/^输出 JSON：顶层含[^\n]*\n?/mu, "").trimEnd()}`
                 return { ...phasePrompt, text, digest: digest(text) }
               }
               if (workStyleText) {
@@ -4846,7 +4831,7 @@ export class SynopsisConversationService {
                 return { ...phasePrompt, text, digest: digest(text) }
               }
               if (input.discussTrigger === "turn_handoff") {
-                const text = `${input.userMessage}\n\n用普通文本给出交接分析。可用 <handoff-outline> 和 </handoff-outline> 提交卷大纲 Markdown。需要更新作品名或简介时，分别使用 <work-title> 或 <work-description> 闭合标签。不要返回 JSON 封套。`
+                const text = `${input.userMessage}\n\n用普通文本给出交接分析。可用 <handoff-outline> 和 </handoff-outline> 提交卷大纲 Markdown。不要返回 JSON 封套。`
                 return { ...phasePrompt, text, digest: digest(text) }
               }
               if (firstVolumeText) {
@@ -4880,8 +4865,7 @@ export class SynopsisConversationService {
                  const hasDraft = typeof input.latestDraftMarkdown === "string" && input.latestDraftMarkdown.trim().length > 0
                  const text = hasDraft
                    ? [
-                       "本轮仅获准修订当前章草稿。已有草稿：先 `load_skill`（skillId=edit-draft；上下文已有「# 已有草稿局部修订」或【skill:edit-draft】则跳过），按该指南做去 AI 味提醒与写前自检，再调用 edit_draft（先 describe 再 invoke；ops 为 1–20 对 oldText/newText，oldText 须在当前草稿正文唯一命中）。",
-                       "改稿须想起并应用系统提示词《去 AI 味与写作声音》；invoke 前在思考通道自检声口与接缝。",
+                       "本轮仅获准修订当前章草稿。局部修订用 edit_draft（先 describe 再 invoke）。",
                        "不要调用 write_synopsis/write_outline；整章重写才用 write_draft 或 chapter_workflow。",
                        "需要资料时调用原生读取工具；不要输出 JSON 封套。",
                      ].join("\n")
@@ -4889,14 +4873,16 @@ export class SynopsisConversationService {
                        "本轮仅获准写当前章草稿，但尚未有可编辑草稿。请调用 write_draft（body 为完整正文，可选 heading）或 chapter_workflow 生成。",
                        "不要调用 write_synopsis/write_outline。需要资料时调用原生读取工具；不要输出 JSON 封套。",
                      ].join("\n")
-                 return { ...phasePrompt, text, digest: digest(text) }
+                 const guidance = `${text}\n\n${phasePrompt.text}`
+                 return { ...phasePrompt, text: guidance, digest: digest(guidance) }
                }
                if (!independentMaterials && isOutlinePatchScope(input.writeScope)) {
                  const text = [
                    "本轮仅获准局部修订细纲。请调用 write_outline（先 describe 再 invoke；mode=patch；ops 为 1–20 对 oldText/newText，oldText 须在当前细纲唯一命中；可选 baseDigest）。",
                    "不要输出 compose 标签或整篇细纲；需要资料时调用原生读取工具；不要输出 JSON 封套。",
                  ].join("\n")
-                 return { ...phasePrompt, text, digest: digest(text) }
+                 const guidance = `${text}\n\n${phasePrompt.text}`
+                 return { ...phasePrompt, text: guidance, digest: digest(guidance) }
                }
                if (input.writeScope !== undefined && isVolumeComposeScope(input.writeScope)) {
                  const blocks = [
@@ -4921,14 +4907,13 @@ export class SynopsisConversationService {
                 ? "用纯文本提交终审结论，限本轮开放的读取工具。"
                 : independentMaterials
                 ? [
-                    "用 read_file 读取、write_file 整写、edit_file 局部修改。工作草稿路径对应版本化正文，参数不含章标题。",
-                    "每次只提交一个文件工具请求，可直接调用原生函数或使用 <tool-request> 文本块。其他资料用原生 request_read。",
-                    ...(input.writeScope?.draft === undefined ? [] : ["局部改草稿时参考 edit-draft 技能的写前与写后自检。"]),
+                    "按目录读取当前材料。可用普通文件工具（write_file / edit_file）按路径整写或局部编辑，也可用目录中对应材料的专用工具。依据本轮授权、改动范围和技能说明选择。同一处改动只提交一次。普通草稿文件路径对应版本化正文，参数不含章标题。",
+                    "每次只提交一个工具请求，可直接调用原生函数或使用 <tool-request> 文本块。其他资料用原生 request_read。",
                     ...(titleAuthorized ? ["本轮授权改章名时可调用 rename_chapter。"] : []),
                   ].join("\n")
                 : sections.length === 0
                 ? [
-                    "用普通文本回复讨论。构思正文须通过 write_synopsis / write_outline / write_draft 工具落盘。需要资料时调用原生读取工具。局部改已有草稿：先 load_skill(edit-draft)，再 edit_draft。",
+                    "用普通文本回复讨论。构思正文须通过 write_synopsis / write_outline / write_draft 工具落盘。需要资料时调用原生读取工具。已有草稿的局部修订用 edit_draft。",
                     textToolFormat,
                   ].join("\n")
                 : [sections.length === 3
@@ -4941,11 +4926,11 @@ export class SynopsisConversationService {
                       ? ["本轮同时获准改章名：请先单独调用 rename_chapter（title 不含「第N章」前缀），不要只嘴改。"]
                       : []),
                     ...(sections.length === 1 && sections[0] === "draft"
-                      ? ["若当前章已有草稿且只需局部改：先 load_skill(edit-draft)，再单独调用 edit_draft；按该指南做去 AI 味提醒与自检。"]
+                      ? ["若当前章已有草稿且只需局部改，单独调用 edit_draft。"]
                       : []),
                   ].join("\n")
               const phaseGuidance = phasePrompt.text.replace(/^输出 JSON：顶层含[^\n]*\n?/mu, "").trimEnd()
-              const text = `【本轮讨论输出协议】\n${protocol}\n如需根据用户要求更新作品名或简介，调用 update_work_metadata 工具（title/description）。${titleAuthorized && sections.length === 0 ? "本轮获准改章名时必须调用 rename_chapter。" : ""}如需提供备选方向，可用 <creative-choices> 和 </creative-choices> 包住至少两个选项，每行以 - 开头。如需本轮结束后自动继续下一轮，另起一行写 <continue-turn/>。不要输出 JSON 响应封套。最终回复只写给作者的简短说明及当前阶段协议要求的标记，稿件正文放在本轮授权的写入或编辑工具参数里。\n\n${phaseGuidance}`
+              const text = `【本轮讨论输出协议】\n${protocol}\n${titleAuthorized && sections.length === 0 ? "本轮获准改章名时必须调用 rename_chapter。" : ""}如需提供备选方向，可用 <creative-choices> 和 </creative-choices> 包住至少两个选项，每行以 - 开头。如需本轮结束后自动继续下一轮，另起一行写 <continue-turn/>。不要输出 JSON 响应封套。最终回复只写给作者的简短说明及当前阶段协议要求的标记，稿件正文放在本轮授权的写入或编辑工具参数里。\n\n${phaseGuidance}`
               return { ...phasePrompt, text, digest: digest(text) }
             })(),
             outputMode: "text",
@@ -5021,13 +5006,12 @@ export class SynopsisConversationService {
             const parsed = parseDiscussChoices(rawText)
             execution = { ...execution, result: { ...execution.result, artifact: { ...parsed, finalSelfReview: "已解析刷新选项。" } } }
           } else if (input.discussTrigger === "turn_handoff") {
-            const { prose, ...metadata } = parseWorkMetadataTags(rawText)
+            const prose = stripWorkMetadataTags(rawText)
             const start = "<handoff-outline>"
             const end = "</handoff-outline>"
             const outline = prose.includes(start) || prose.includes(end) ? extractBlock(prose, start, end) : undefined
             const assistantMessage = (outline === undefined ? prose : `${outline.before}\n${outline.after}`).trim()
             execution = { ...execution, result: { ...execution.result, artifact: {
-              ...metadata,
               assistantMessage: assistantMessage || "已完成章节交接分析。",
               finalSelfReview: "已解析章节交接文本。",
               ...(continueTurn ? { continueTurn: true } : {}),
@@ -5089,7 +5073,7 @@ export class SynopsisConversationService {
               : (() => {
                   const { text: withoutTitle, chapterTitle, volumeFolderName } = parseComposeHostTags(withoutGoals)
                   const { text: withoutIntent, intent } = extractComposeIntentMarker(withoutTitle)
-                  const { prose, ...metadata } = parseWorkMetadataTags(withoutIntent)
+                  const prose = stripWorkMetadataTags(withoutIntent)
                   const markerIntent = intent === undefined ? undefined : {
                     ...(intent.synopsis === undefined ? {} : { synopsis: intent.synopsis }),
                     ...(intent.outline === "create" || intent.outline === "rewrite" || intent.outline === "patch"
@@ -5106,7 +5090,6 @@ export class SynopsisConversationService {
                     assistantMessage: prose.trim() || "已完成讨论。",
                     finalSelfReview: "讨论文本已解析。",
                     ...(planningWriteIntent === undefined ? {} : { planningWriteIntent }),
-                    ...metadata,
                     ...(chapterTitle === undefined ? {} : { chapterTitle }),
                     ...(volumeFolderName === undefined ? {} : { volumeFolderName }),
                   }
@@ -5333,8 +5316,6 @@ export class SynopsisConversationService {
           throw new SynopsisInvalidStateError("主角/卷规划问答未获得有效标签选项或人物字段，已停止；用户确认和已有内容均保留")
         }
         return { content: creativeOutput.assistantMessage,
-          ...(creativeOutput.workDisplayName === undefined ? {} : { workDisplayName: creativeOutput.workDisplayName }),
-          ...(creativeOutput.workDescription === undefined ? {} : { workDescription: creativeOutput.workDescription }),
           ...(creativeOutput.choices === undefined ? {} : { choices: [...creativeOutput.choices] }),
           ...(creativeOutput.protagonistSupplementMarkdown === undefined ? {} : { protagonistSupplementMarkdown: creativeOutput.protagonistSupplementMarkdown }),
           ...(creativeOutput.protagonistSupplementFields === undefined ? {} : { protagonistSupplementFields: creativeOutput.protagonistSupplementFields }) }
@@ -5419,20 +5400,6 @@ export class SynopsisConversationService {
         const toolAvailable = isSynopsisToolAvailable(toolRequest.name, visibleToolCallbacks)
         const targetsFileDraft = (toolRequest.name === "write_file" || toolRequest.name === "edit_file")
           && toolRequest.action === "invoke" && parseToolFilePath(toolRequest.arguments) === draftPath
-        if (toolAvailable && (toolRequest.name === "chapter_workflow" || toolRequest.name === "write_draft"
-          || (toolRequest.name === "write_file" && targetsFileDraft && visibleToolCallbacks.writeDraft !== undefined))
-          && toolRequest.action === "invoke"
-          && !outlineToDraftGuideLoaded) {
-          discussionDraftGuide = await this.dependencies.prompts.loadOutlineToDraftGuide()
-          outlineToDraftGuideLoaded = true
-          await noteDiscussBlock(
-            "draft_guide_required",
-            `${draftGuideHostNotice}${renderRuntimePrompt("discuss-repairs", "draft-guide-for-tool")}`,
-            { source: toolArtifact.data },
-          )
-          attempt += 1
-          continue
-        }
         const unavailableChapterTool = !toolAvailable && isChapterMaterialTool(toolRequest.name)
         const retainWritesAcrossTool = !toolAvailable || toolRequest.name === "todo_write"
           || toolRequest.name === "read_file" || toolRequest.name === "write_file" || toolRequest.name === "edit_file"
@@ -5505,6 +5472,7 @@ export class SynopsisConversationService {
             callbacks: visibleToolCallbacks,
             allowPublish: false,
             visibleMessages,
+            contextSequenceBeforeTurn,
             listDrafts: async () => {
               const revisions = this.dependencies.revisions
               if (revisions === undefined) return []
@@ -5520,6 +5488,7 @@ export class SynopsisConversationService {
             },
           })
           const toolFailed = toolResult.status === "error"
+          if (toolResult.status === "skill_loaded" && toolResult.skillId === "outline-to-draft") draftSkillLoaded = true
           synopsisConversationStreamHub.upsertToolRun(input.projectId, {
             runId: toolRunId,
             name: toolRequest.name,
@@ -5848,25 +5817,6 @@ export class SynopsisConversationService {
           attempt += 1
           continue
         }
-        const hasDraftProposal = artifact.data.chapterDraftProposal !== undefined
-          || (artifact.data.chapterDraftProposals?.length ?? 0) > 0
-        if ((artifact.data.planningWriteIntent?.draft === "write" || hasDraftProposal)
-          && !outlineToDraftGuideLoaded) {
-          discussionDraftGuide = await this.dependencies.prompts.loadOutlineToDraftGuide()
-          outlineToDraftGuideLoaded = true
-          pendingWrites = retainDiscussWrites({
-            ...artifact.data,
-            chapterDraftProposal: undefined,
-            chapterDraftProposals: undefined,
-          })
-          await noteDiscussBlock(
-            "draft_guide_required",
-            `${draftGuideHostNotice}${renderRuntimePrompt("discuss-repairs", "draft-guide-for-proposal")}`,
-            { held: true },
-          )
-          attempt += 1
-          continue
-        }
         const draftLengthIssues = discussDraftProposalLengthIssues(artifact.data, input.chapterSequence, input.presentation)
         if (draftLengthIssues.length > 0) {
           const message = draftLengthIssues.join("；")
@@ -6187,7 +6137,7 @@ export class SynopsisConversationService {
         return finalizeDiscussReturn(input.projectId, latestBudgetAdvisory, {
           content: finalAssistantMessage,
           ...(autoContinueBlocked ? { autoContinueBlocked: true } : {}),
-          ...(requestDraftStyleReview ? { requestDraftStyleReview: true as const } : {}),
+          ...(requestDraftStyleReview ? { requestDraftStyleReview: true as const, callsRemainingAfterHandoff: remainingCalls } : {}),
           availableProseStylePaths,
           availableDescriptionRulePaths,
           availableNovelMajorCategoryRulePaths,
@@ -6200,12 +6150,6 @@ export class SynopsisConversationService {
           ...(artifact.data.volumeFolderName === undefined
             ? {}
             : { volumeFolderName: artifact.data.volumeFolderName }),
-          ...(artifact.data.workDisplayName === undefined
-            ? {}
-            : { workDisplayName: artifact.data.workDisplayName }),
-          ...(artifact.data.workDescription === undefined
-            ? {}
-            : { workDescription: artifact.data.workDescription }),
           ...(artifact.data.synopsisBody === undefined ? {} : { synopsisBody: artifact.data.synopsisBody }),
           ...((artifact.data.planningWriteIntent === undefined && !latestToolDraftUnchanged)
             ? {}
@@ -6385,12 +6329,6 @@ export class SynopsisConversationService {
             ...(artifact.data.volumeFolderName === undefined
               ? {}
               : { volumeFolderName: artifact.data.volumeFolderName }),
-            ...(artifact.data.workDisplayName === undefined
-              ? {}
-              : { workDisplayName: artifact.data.workDisplayName }),
-            ...(artifact.data.workDescription === undefined
-              ? {}
-              : { workDescription: artifact.data.workDescription }),
             ...(artifact.data.synopsisBody === undefined ? {} : { synopsisBody: artifact.data.synopsisBody }),
             ...(artifact.data.planningWriteIntent === undefined
               ? {} : { planningWriteIntent: artifact.data.planningWriteIntent }),
@@ -7018,7 +6956,6 @@ export class SynopsisConversationService {
       volumePlanning: volumePlanningContext,
       ...(input.chapterIntent === undefined ? {} : { chapterIntent: input.chapterIntent }),
     })
-    await this.applyWorkMetadata(assist)
     const assistantMessageId = this.dependencies.createId()
     if (assist.stagingDelta !== undefined) {
       await this.applyStagingDelta({
@@ -7074,19 +7011,6 @@ export class SynopsisConversationService {
       chapterSequence: input.brief.chapterSequence + 1,
       focusKind: "plot_synopsis",
     })
-  }
-
-  private async applyWorkMetadata(
-    metadata: Readonly<{ workDisplayName?: string; workDescription?: string }>,
-  ): Promise<{ workDisplayName?: string; workDescription?: string }> {
-    const result: { workDisplayName?: string; workDescription?: string } = {}
-    if (metadata.workDisplayName?.trim() && this.dependencies.renameDisplayName !== undefined) {
-      result.workDisplayName = await this.dependencies.renameDisplayName(metadata.workDisplayName.trim())
-    }
-    if (metadata.workDescription !== undefined && this.dependencies.saveWorkDescription !== undefined) {
-      result.workDescription = await this.dependencies.saveWorkDescription(metadata.workDescription)
-    }
-    return result
   }
 
   private async executeRenameChapterTool(input: SynopsisToolContext & { title: string }): Promise<{
@@ -7170,28 +7094,6 @@ export class SynopsisConversationService {
       synopsisPath,
       notices,
     }
-  }
-
-  private async executeUpdateWorkMetadataTool(input: SynopsisToolContext & {
-    title?: string
-    description?: string
-  }): Promise<{ workDisplayName?: string; workDescription?: string }> {
-    if (input.title === undefined && input.description === undefined) {
-      throw new SynopsisInvalidStateError("须提供 title 或 description 至少一个")
-    }
-    if (input.description !== undefined && input.description.trim().length > 300) {
-      throw new SynopsisInvalidStateError("作品简介最多 300 字")
-    }
-    if (input.title !== undefined && this.dependencies.renameDisplayName === undefined) {
-      throw new SynopsisInvalidStateError("作品改名能力不可用")
-    }
-    if (input.description !== undefined && this.dependencies.saveWorkDescription === undefined) {
-      throw new SynopsisInvalidStateError("作品简介写入能力不可用")
-    }
-    return this.applyWorkMetadata({
-      ...(input.title === undefined ? {} : { workDisplayName: input.title }),
-      ...(input.description === undefined ? {} : { workDescription: input.description }),
-    })
   }
 
   /**
@@ -8521,6 +8423,7 @@ function summarizeSynopsisToolRunResult(result: Record<string, unknown>): string
     }
     return status
   }
+  if (status === "skill_already_loaded") return `复用本轮已加载的 Skill：${typeof result.skillId === "string" ? result.skillId : ""}`
   if (status === "skill_loaded") {
     const skillId = typeof result.skillId === "string" && result.skillId.trim().length > 0
       ? result.skillId.trim()
@@ -8557,6 +8460,12 @@ function truncateToolRunSummary(text: string): string {
   const normalized = text.replaceAll("\r\n", "\n").trim()
   if (normalized.length <= 1_200) return normalized
   return `${normalized.slice(0, 1_199)}…`
+}
+
+/** Discussion and handoff text cannot carry work title/description metadata. */
+function stripWorkMetadataTags(text: string): string {
+  return text.replace(/<work-title>[\s\S]*?<\/work-title>/gu, "")
+    .replace(/<work-description>[\s\S]*?<\/work-description>/gu, "")
 }
 
 /** Schema / phase-contract failures that the discuss loop can still recover from. */
@@ -8863,13 +8772,12 @@ function finalizeDiscussReturn(
     content: string
     autoContinueBlocked?: boolean
     requestDraftStyleReview?: true
+    callsRemainingAfterHandoff?: number
     appendedDraft?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
     reasoningContent?: string
     chapterTitle?: string
     titleAlignTarget?: "body" | "planning"
     volumeFolderName?: string
-    workDisplayName?: string
-    workDescription?: string
     synopsisBody?: string
     planningWriteIntent?: SynopsisDiscussArtifact["planningWriteIntent"]
     outlineBody?: string
@@ -8926,8 +8834,6 @@ function finalizeDiscussReturn(
   chapterTitle?: string
   titleAlignTarget?: "body" | "planning"
   volumeFolderName?: string
-  workDisplayName?: string
-  workDescription?: string
   synopsisBody?: string
   planningWriteIntent?: SynopsisDiscussArtifact["planningWriteIntent"]
   outlineBody?: string
@@ -9595,38 +9501,20 @@ function hasPlanningContent(markdown: string, synopsis: boolean): boolean {
   return body.length > 0
 }
 
-/**
- * 讨论默认包提供工作流和梗概细纲共同指南。
- * 冷启动、梗概和细纲提示按本轮动作挂到 phasePrompt。
- * 正文草稿指南单独装配。
- */
-function resolveDiscussStagePromptIds(input: Readonly<{
-  workStyleGateActive: boolean
-  creativeSetupActive: boolean
-  useMissingMaterialGuides: boolean
-  writeScope: DiscussTurnWriteScope | undefined
-  synopsisMarkdown: string
-  outlineMarkdown: string
-}>): readonly string[] {
-  const synopsisReady = hasPlanningContent(input.synopsisMarkdown, true)
-  const outlineReady = hasPlanningContent(input.outlineMarkdown, false)
-  // 创意设定问答生成轮的梗概/细纲是刻意留空的，不能据此判定“材料缺失”。
-  const materialsTrustworthy = input.useMissingMaterialGuides && !input.creativeSetupActive && !input.workStyleGateActive
-  const ids: string[] = []
-  if (input.workStyleGateActive) ids.push("book-cold-start")
-  if (input.writeScope?.synopsis !== undefined || (materialsTrustworthy && !synopsisReady)) {
-    ids.push("user-to-synopsis")
-  }
-  if (input.writeScope?.outline !== undefined || (materialsTrustworthy && synopsisReady && !outlineReady)) {
-    ids.push("synopsis-to-outline")
-  }
-  return ids
+/** Superseded host-injected guides in persisted discussion history. */
+function isLegacyDiscussWritingPrompt(text: string): boolean {
+  return /^(?:【prompt:(?:user-to-synopsis|synopsis-to-outline|outline-to-draft)】|【宿主已注入 outline-to-draft】|# 用户要求 \+ 梗概 \+ 细纲 → 正文草稿)/u.test(text)
+    || text.startsWith('{"protocol":"discuss-gate-v1","gate":"draft_guide_required"')
 }
 
-function isDiscussDraftGuide(content: string | undefined): boolean {
-  const text = content?.trimStart()
-  return text?.startsWith("【prompt:outline-to-draft】") === true
-    || text?.startsWith("# 用户要求 + 梗概 + 细纲 → 正文草稿") === true
+function isDiscussSkillReceipt(text: string): boolean {
+  if (!text.startsWith("{") || !text.includes('"protocol":"synopsis-skills-v1"')) return false
+  try {
+    const receipt = JSON.parse(text) as Record<string, unknown>
+    return receipt.protocol === "synopsis-skills-v1" && receipt.status === "skill_loaded"
+  } catch {
+    return false
+  }
 }
 
 /** Legacy confirmation metadata only; prerequisite content, not this phrase, controls writes. */

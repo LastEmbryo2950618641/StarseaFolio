@@ -48,6 +48,11 @@ const BASE_RULES_PREFIX = "世界推演规则/基础规则"
 const PROMPT_LIBRARY_ROOT = "提示词"
 const BOOK_COVER_PATH_PATTERN = /^\.worldseed\/cover\.(?:png|jpg|jpeg|webp|gif|bmp)$/iu
 const FOLIO_HOST_ROOT = ".folio"
+export const WORK_INTRODUCTION_PATH = "设定集/作品简介.md"
+
+export function isWorkIntroductionPath(path: string): boolean {
+  return normalizeWorkspacePath(path).toLowerCase() === WORK_INTRODUCTION_PATH
+}
 
 /** Global prompt library mirrors live under `提示词/` and are editable but not deletable. */
 export function isPromptLibraryPath(path: string): boolean {

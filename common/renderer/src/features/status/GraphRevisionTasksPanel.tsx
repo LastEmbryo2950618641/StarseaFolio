@@ -1,6 +1,6 @@
 import { startTransition, useEffect, useRef, useState } from "react"
 import { AlertCircle, Check, CheckCircle2, Circle, Loader2, Play, RefreshCw, RotateCcw, X } from "lucide-react"
-import type { ChapterReviewRevisionPayload, GraphRevisionTask, ResettableRuntimeMetricId } from "@starseafolio/contracts"
+import { CHAPTER_INGESTION_STAGES, type ChapterReviewRevisionPayload, type GraphRevisionTask, type ResettableRuntimeMetricId } from "@starseafolio/contracts"
 import { invokeBackend, type OpenProject, type PhaseRunSnapshot, type TaskSnapshot } from "../../api/client.js"
 import { ExpandableErrorAlert } from "../../components/ExpandableErrorAlert.js"
 import { UiTooltip } from "../../components/UiTooltip.js"
@@ -76,25 +76,20 @@ function graphRevisionTasksEqual(
   }
   return true
 }
-const phaseLabels: Record<string, string> = {
-  settings_extraction: "抽取并写入设定",
-  work_style_revision: "风格抽取与融合",
-  interpret: "理解章节修订", rule_assembly: "装配规则", source_retrieval: "检索资料",
-  emergence_planning: "规划内容", emergence_review: "审查内容", dependency_audit: "分析依赖与影响",
-  graph_governance: "准备修订与证据", graph_structure_plan: "生成图变更",
-  graph_capacity_rewrite: "重构局部结构", graph_spacetime_settlement: "结算时空与历史",
-  graph_retrieval_design: "更新查询索引", graph_governance_review: "独立审核与查询验证",
-  settlement_review: "审核结算", frontier_settlement: "更新推演前沿", commit_review: "校验并提交",
-}
+const ingestionStagesByPhase = new Map<string, (typeof CHAPTER_INGESTION_STAGES)[number]>(
+  CHAPTER_INGESTION_STAGES.map((stage) => [stage.phase, stage]),
+)
 
-const stageMemberPhases: Record<string, readonly string[]> = {
-  graph_governance: ["graph_governance", "interpret", "rule_assembly", "source_retrieval", "emergence_planning", "emergence_review"],
-  graph_structure_plan: ["graph_structure_plan", "graph_capacity_rewrite", "graph_spacetime_settlement", "graph_retrieval_design"],
-  graph_governance_review: ["graph_governance_review", "settlement_review"],
+const phaseLabels: Record<string, string> = {
+  interpret: "理解章节修订", rule_assembly: "装配规则", source_retrieval: "检索资料",
+  emergence_planning: "规划内容", emergence_review: "审查内容",
+  graph_capacity_rewrite: "重构局部结构", graph_spacetime_settlement: "结算时空与历史",
+  graph_retrieval_design: "更新查询索引", settlement_review: "审核结算",
+  ...Object.fromEntries(CHAPTER_INGESTION_STAGES.map(({ phase, label }) => [phase, label])),
 }
 
 function selectStageRun(stagePhase: string, runs: readonly PhaseRunSnapshot[] | undefined): PhaseRunSnapshot | undefined {
-  const names = new Set(stageMemberPhases[stagePhase] ?? [stagePhase])
+  const names = new Set<string>(ingestionStagesByPhase.get(stagePhase)?.phases ?? [stagePhase])
   const matched = (runs ?? []).filter((run) => names.has(run.phase))
   const own = [...matched].reverse().find((run) => run.phase === stagePhase && run.result !== undefined)
   if (own !== undefined) return own

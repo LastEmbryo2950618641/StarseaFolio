@@ -29,9 +29,15 @@ const provider = createServer(async (req, res) => {
     const input = JSON.parse(raw)
     assert.equal(input.model, "local-test-model")
     assert.notEqual(input.stream, true)
+    const prompt = input.messages.map(({ content }) => content).join("\n")
+    const descriptionRequested = providerCalls >= 1
+    const missingRequestedValue = providerCalls === 2
+    assert.ok(prompt.includes("【skill:work-metadata】"))
+    assert.ok(prompt.includes(`"target":"${descriptionRequested ? "description" : "displayName"}"`))
+    assert.ok(prompt.includes(missingRequestedValue ? "刷新后的简介。" : "最初的简介。"))
     providerCalls += 1
     res.end(JSON.stringify({ id: "local-test", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify({
-      outcome: "continue", artifact: { displayName: "本机配置验证成功", alternatives: [], finalSelfReview: "已验证本地测试接口" },
+      outcome: "continue", artifact: { displayName: descriptionRequested ? "不该覆盖的书名" : "本机配置验证成功", ...(missingRequestedValue ? {} : { description: "刷新后的简介。" }), finalSelfReview: "已验证本地测试接口" },
       requestedReads: [], citedReadIds: [], unresolvedDependencies: [], reason: "本地验证", selfReview: "本地验证",
     }) }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 10 } }))
   } catch (error) { res.statusCode = 500; res.end(JSON.stringify({ error: { message: error.message } })) }
@@ -61,6 +67,7 @@ const executablePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, chromium.exe
 const browser = await chromium.launch({ executablePath, headless: true })
 try {
   await rpc("project.create", { projectId, workspaceRootRef: workspace, displayName: "配置链路隔离测试" })
+  await rpc("project.rename", { projectId, workspaceRootRef: workspace, displayName: "配置链路隔离测试", description: "最初的简介。" })
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
   const requests = []
   const errors = []
@@ -91,9 +98,10 @@ try {
   const field = (name) => dialog.locator("label.model-field").filter({ hasText: name }).locator("input")
   await field("配置名称").fill("本地测试接口")
   await field("Base URL").fill(providerUrl)
-  await field("输入兼容服务支持的模型名称").fill("local-test-model")
+  await dialog.getByPlaceholder("输入或选择模型", { exact: true }).fill("local-test-model")
   await dialog.locator(".secret-input input").fill("local-test-key")
-  await dialog.locator("label.model-field").filter({ hasText: "API 协议" }).locator("select").selectOption("openai_chat_completions")
+  await dialog.getByTestId("model-protocol-family").selectOption("openai")
+  await dialog.getByTestId("model-openai-wire-style").selectOption("chat_completions")
   await dialog.getByRole("button", { name: "保存更改", exact: true }).click()
   await dialog.waitFor({ state: "detached" })
   const metadataSave = requests.find((request) => request.method === "model.profiles.save")
@@ -104,25 +112,41 @@ try {
   await page.getByRole("dialog", { name: "书籍操作", exact: true }).getByRole("button", { name: "打开", exact: true }).click()
   await page.getByTestId("model-config-trigger").click()
   await dialog.locator(".settings-option-row").nth(1).click()
-  assert.equal(await dialog.locator(".secret-input input").inputValue(), "")
-  assert.equal(await dialog.locator(".secret-input input").getAttribute("placeholder"), "已保存（重新输入可替换）")
+  assert.equal(await dialog.locator(".secret-input input").inputValue(), "********")
+  assert.equal(await dialog.locator(".secret-input input").getAttribute("type"), "password")
   await dialog.getByRole("button", { name: "返回模型配置列表", exact: true }).click()
   await dialog.getByRole("button", { name: "返回创作界面", exact: true }).click()
-  const result = await page.evaluate(async ({ projectId, workspaceRootRef }) => {
+  await page.evaluate(async () => {
     const config = await window.worldseed.readModelProfiles()
     const profile = config.profiles.find((item) => item.id === config.activeProfileId)
     const { apiKey, hasApiKey, ...model } = profile
     if (!hasApiKey || apiKey !== "") throw new Error("Invalid persisted credential state")
     const catalog = await window.worldseed.listModels({ baseUrl: model.baseUrl, credentialRef: model.credentialRef, apiKey: "" })
     if (catalog.models[0]?.id !== "local-test-model") throw new Error("Catalog did not use saved credentials")
-    return window.worldseed.invoke({ protocolVersion: "worldseed.v1", requestId: crypto.randomUUID(), method: "project.suggestDisplayName",
-      payload: { projectId, workspaceRootRef, model } })
-  }, { projectId, workspaceRootRef: alias })
-  assert.equal(result.ok, true, result.error?.message)
-  assert.equal(result.data.displayName, "本机配置验证成功")
-  assert.equal(providerCalls, 1)
+  })
+  await page.getByTestId("work-name-control").locator(".work-name-trigger").click()
+  await page.getByTestId("work-name-description").filter({ hasText: "最初的简介。" }).waitFor()
+  assert.equal(providerCalls, 0)
+  await page.getByTestId("work-name-refresh").click()
+  await page.getByTestId("work-name-current-title").filter({ hasText: "本机配置验证成功" }).waitFor()
+  assert.equal(await page.getByTestId("work-name-description").textContent(), "最初的简介。")
+  await page.getByTestId("work-description-refresh").click()
+  await page.getByTestId("work-name-description").filter({ hasText: "刷新后的简介。" }).waitFor()
+  assert.equal(await page.getByTestId("work-name-current-title").textContent(), "本机配置验证成功")
+  assert.deepEqual(await rpc("project.metadata.read", { projectId, workspaceRootRef: workspace }),
+    { displayName: "本机配置验证成功", description: "刷新后的简介。" })
+  assert.equal(providerCalls, 2)
+  await page.getByTestId("work-description-refresh").click()
+  await page.getByTestId("work-name-control").getByRole("alert").filter({ hasText: "未返回书籍简介" }).waitFor()
+  assert.equal(await page.getByTestId("work-name-current-title").textContent(), "本机配置验证成功")
+  assert.equal(await page.getByTestId("work-name-description").textContent(), "刷新后的简介。")
+  assert.deepEqual(await rpc("project.metadata.read", { projectId, workspaceRootRef: workspace }),
+    { displayName: "本机配置验证成功", description: "刷新后的简介。" })
+  assert.equal(providerCalls, 3)
+  assert.deepEqual(requests.filter(({ method }) => method === "project.refreshWorkMetadata").map(({ payload }) => payload.target),
+    ["displayName", "description", "description"])
   assert.deepEqual(errors, [])
-  console.log("PASS: mobile DOM save, reload persistence, empty-key catalog and selected-model generation through real HTTP backend. Local mock provider only; no user data or paid model calls.")
+  console.log("PASS: mobile model credentials, read-only menu open, single-field AI refreshes, and unchanged fields after a missing result. Local mock provider only.")
 } finally {
   await browser.close()
   await backend.transport.close()

@@ -27,10 +27,12 @@ describe("externalized runtime prompts", () => {
     }
   })
 
-  it("keeps the outline-to-draft host notice byte-identical", () => {
-    expect(renderRuntimePrompt("discuss-repairs", "draft-guide-host-notice")).toBe(
-      "【宿主已注入 outline-to-draft】正文草稿指南已在本轮上下文（见同轮「# 用户要求 + 梗概 + 细纲 → 正文草稿」）。禁止再调 load_skill(outline-to-draft)；禁止因工具列表无 load_skill 而用英文空转或改走捷径。直接按该指南全文走思维链后提交 chapterDraftProposal。",
-    )
+  it.each(["host-notice", "for-tool", "for-proposal"])("retires the implicit draft guide repair %s", (suffix) => {
+    const section = `draft-guide-${suffix}`
+    expect(() => renderRuntimePrompt("discuss-repairs", section))
+      .toThrow(`Missing runtime prompt section: discuss-repairs/${section}`)
+    const servicePath = resolve(process.cwd(), "common/backend/src/application/chapters/synopsis-conversation-service.ts")
+    expect(readFileSync(servicePath, "utf8")).not.toContain(section)
   })
 
   it("keeps the title alignment remediation byte-identical", () => {

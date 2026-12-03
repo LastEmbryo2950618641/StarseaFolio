@@ -12,7 +12,7 @@ import {
   runtimeMetricsSnapshotSchema,
   type ClientResponse,
 } from "@starseafolio/contracts"
-import { listPlatformSkills } from "@starseafolio/prompt-contracts"
+import { listWorkspaceSkills } from "@starseafolio/prompt-contracts"
 import { afterEach, describe, expect, it } from "vitest"
 
 import {
@@ -268,8 +268,10 @@ describe("backend utility runtime", () => {
     const listed = await request("workspace.list")
     expect(listed.ok).toBe(true)
     const inventory = (listed.ok ? listed.data as { inventory: { path: string }[] } : undefined)?.inventory ?? []
-    const skills = listPlatformSkills()
-    expect(skills.map(({ id }) => id)).toEqual(["edit-draft", "draft-style-review"])
+    const skills = listWorkspaceSkills()
+    expect(skills.map(({ id }) => id)).toEqual([
+      "user-to-synopsis", "synopsis-to-outline", "outline-to-draft", "draft-style-review", "work-metadata",
+    ])
     expect(inventory.filter(({ path }) => path === "技能" || path.startsWith("技能/"))).toEqual([
       { path: "技能", kind: "directory" },
       ...skills.map(({ id, name }) => ({ path: `技能/${id}.md`, kind: "file", displayName: name })),
@@ -280,7 +282,7 @@ describe("backend utility runtime", () => {
         ok: true, data: { relativePath, content: expect.stringContaining(`【skill:${id}】`) },
       })
     }
-    for (const id of ["webnovel-deslop", "settings-query", "book-cold-start", "outline-to-draft", "missing"]) {
+    for (const id of ["webnovel-deslop", "settings-query", "book-cold-start", "formal-draft-writing", "edit-draft", "missing"]) {
       expect(await request("workspace.read", { relativePath: `技能/${id}.md` })).toMatchObject({ ok: false })
     }
     const relativePath = "技能/draft-style-review.md"

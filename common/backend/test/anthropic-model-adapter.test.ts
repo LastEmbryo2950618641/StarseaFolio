@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url"
 import { defaultDeepSeekRuntimeConfig } from "@starseafolio/config"
 import { PROTOCOL_VERSION, type PhaseRequestEnvelope } from "@starseafolio/contracts"
 import { describe, expect, it } from "vitest"
+import { prepareIngestionPhase } from "../src/application/turns/ports/ai-model-port.js"
 
 import {
   AnthropicMessagesModelAdapter,
@@ -129,6 +130,59 @@ describe("AnthropicMessagesModelAdapter", () => {
     }])
     expect(execution.result.requestedReads[0]?.requestId).toMatch(/^[0-9a-f-]{36}$/i)
     if (stream) expect(partial.join("")).toBe("我先核对资料。")
+  })
+
+  it.each([false, true])("returns a native ingestion Skill error and still delivers the phase (stream=%s)", async (stream) => {
+    const base = createRequest()
+    const request = { ...base, input: { ...base.input as object, workflow: "revision" } }
+    const fake = await new FakeAiModelAdapter().execute(request)
+    const prompts = new NodePromptResourceAdapter(promptRoot)
+    const { prompt, skill } = await prepareIngestionPhase(prompts, request.phase)
+    const id = "toolu_skill"
+    const toolUse = { type: "tool_use", id, name: "load_skill", input: { skillId: skill!.id } }
+    const final = { outcome: fake.result.outcome, artifact: fake.result.artifact,
+      requestedReads: [], citedReadIds: [], unresolvedDependencies: [], reason: fake.result.reason, selfReview: fake.result.selfReview }
+    const thinking = { type: "thinking", thinking: "需要核对细则。", signature: "signed-thought" }
+    const rawRequests: Record<string, unknown>[] = []
+    const adapter = new AnthropicMessagesModelAdapter({
+      ...defaultDeepSeekRuntimeConfig, apiProtocol: "anthropic_messages", baseUrl: "https://api.anthropic.com",
+      model: "claude-sonnet-4-5", maxAttempts: 1, maxSchemaRepairAttempts: 0, thinkingModeEnabled: true, reasoningEffort: "high",
+    }, { getSecret: () => Promise.resolve("test-key") }, prompts, async (_url, init) => {
+      rawRequests.push(JSON.parse(init?.body ?? "{}"))
+      const first = rawRequests.length === 1
+      const text = JSON.stringify(final)
+      if (!stream) return Response.json({ id: `msg_${rawRequests.length}`, stop_reason: first ? "tool_use" : "end_turn",
+        usage: { input_tokens: 10, output_tokens: 4 }, content: first ? [thinking, toolUse] : [{ type: "text", text }] })
+      const events = [
+        { type: "message_start", message: { id: `msg_${rawRequests.length}`, usage: { input_tokens: 10 } } },
+        ...(first ? [
+          { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+          { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: thinking.thinking } },
+          { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: thinking.signature } },
+          { type: "content_block_start", index: 1, content_block: { ...toolUse, input: {} } },
+          { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: JSON.stringify(toolUse.input) } },
+        ] : [
+          { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+          { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+        ]),
+        { type: "message_delta", delta: { stop_reason: first ? "tool_use" : "end_turn" }, usage: { output_tokens: 4 } },
+        { type: "message_stop" },
+      ]
+      return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+        { headers: { "content-type": "text/event-stream" } })
+    })
+    const execution = await adapter.execute(request, { phasePrompt: prompt,
+      ingestionSkill: { ...skill!, load: async () => { throw new Error("guide unavailable") } },
+      ...(stream ? { onPartial: () => undefined } : {}) })
+    expect(execution.result.outcome).toBe(fake.result.outcome)
+    expect(execution.usage).toMatchObject({ modelCalls: 2, inputTokens: 20, outputTokens: 8 })
+    expect(rawRequests[0]?.tools).toMatchObject([{ name: "load_skill",
+      input_schema: { properties: { skillId: { enum: [skill!.id] } } } }])
+    const messages = rawRequests[1]?.messages as Array<{ role: string; content: unknown }>
+    expect(messages.at(-2)).toEqual({ role: "assistant", content: [thinking, toolUse] })
+    expect(messages.at(-1)).toEqual({ role: "user", content: [{ type: "tool_result", tool_use_id: id, is_error: true,
+      content: expect.stringContaining("skill_load_failed") }] })
+    for (const wire of rawRequests) expect(JSON.stringify(wire)).toContain("沿用作者已确认提交的正文版本和范围")
   })
 
   it("createModelFromSelection routes anthropic_messages to Anthropic adapter", () => {

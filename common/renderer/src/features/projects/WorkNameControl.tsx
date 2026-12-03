@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { ChevronDown, History, PencilLine, RefreshCw } from "lucide-react"
 
 import type { DesktopModelProfile, OpenProject } from "../../api/client.js"
+import type { ProjectRefreshWorkMetadataResult } from "@starseafolio/contracts"
 import { invokeBackend } from "../../api/client.js"
 import { rememberWorkName, readWorkNameHistory } from "./work-name-history.js"
 
@@ -10,7 +11,7 @@ type Props = Readonly<{
   statusLabel: string
   running: boolean
   model?: DesktopModelProfile
-  onRenamed(displayName: string, description?: string): void
+  onRenamed(displayName?: string, description?: string): void
 }>
 
 export function WorkNameControl({ project, statusLabel, running, model, onRenamed }: Props): React.JSX.Element {
@@ -24,8 +25,14 @@ export function WorkNameControl({ project, statusLabel, running, model, onRename
   const [descriptionDraft, setDescriptionDraft] = useState(project.description ?? "")
   const [editingDescription, setEditingDescription] = useState(false)
   const [history, setHistory] = useState<readonly string[]>(() => readWorkNameHistory(project.projectId))
-  const [busy, setBusy] = useState<"load" | "refresh" | "save">()
+  const [busy, setBusy] = useState<"load" | "refresh-title" | "refresh-description" | "save">()
+  const requestVersionRef = useRef(0)
   const [error, setError] = useState<string>()
+
+  useEffect(() => {
+    requestVersionRef.current += 1
+    setBusy(undefined)
+  }, [project.projectId, project.workspaceRootRef])
 
   useEffect(() => {
     setDraft(project.displayName)
@@ -41,23 +48,29 @@ export function WorkNameControl({ project, statusLabel, running, model, onRename
   }, [project.projectId, project.description])
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      requestVersionRef.current += 1
+      setBusy(undefined)
+      return
+    }
     let active = true
+    const projectId = project.projectId
+    const requestVersion = ++requestVersionRef.current
     setBusy("load")
     void invokeBackend<{ displayName: string; description: string }>("project.metadata.read", {
       projectId: project.projectId,
       workspaceRootRef: project.workspaceRootRef,
     }).then((metadata) => {
-      if (!active) return
+      if (!active || projectId !== project.projectId || requestVersion !== requestVersionRef.current) return
       setDescription(metadata.description)
       setDescriptionDraft(metadata.description)
       onRenamedRef.current(metadata.displayName, metadata.description)
     }).catch((cause: unknown) => {
-      if (active) setError(cause instanceof Error ? cause.message : String(cause))
+      if (active && requestVersion === requestVersionRef.current) setError(cause instanceof Error ? cause.message : String(cause))
     }).finally(() => {
-      if (active) setBusy(undefined)
+      if (active && requestVersion === requestVersionRef.current) setBusy(undefined)
     })
-    return () => { active = false }
+    return () => { active = false; requestVersionRef.current += 1 }
   }, [open, project.projectId, project.workspaceRootRef])
 
   useEffect(() => {
@@ -79,40 +92,46 @@ export function WorkNameControl({ project, statusLabel, running, model, onRename
       setEditing(false)
       return
     }
+    const projectId = project.projectId
+    const requestVersion = ++requestVersionRef.current
     setBusy("save")
     setError(undefined)
     try {
       const renamed = await invokeBackend<OpenProject>("project.rename", {
-        projectId: project.projectId,
+        projectId,
         workspaceRootRef: project.workspaceRootRef,
         displayName: trimmed,
         ...(nextDescription === undefined ? {} : { description: nextDescription }),
       })
-      setHistory(rememberWorkName(project.projectId, renamed.displayName))
+      if (projectId !== project.projectId || requestVersion !== requestVersionRef.current) return
+      setHistory(rememberWorkName(projectId, renamed.displayName))
       setDescription(renamed.description ?? description)
       setDescriptionDraft(renamed.description ?? description)
-      onRenamed(renamed.displayName, renamed.description)
+      onRenamedRef.current(renamed.displayName, nextDescription === undefined ? undefined : renamed.description)
       setEditing(false)
       setEditingDescription(false)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      if (requestVersion === requestVersionRef.current) setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setBusy(undefined)
+      if (requestVersion === requestVersionRef.current) setBusy(undefined)
     }
   }
 
-  const refreshGenerate = async (): Promise<void> => {
+  const refreshMetadata = async (target: "displayName" | "description"): Promise<void> => {
     if (model === undefined) {
-      setError("模型配置尚未加载完成，请稍候再生成标题")
+      setError("模型配置尚未加载完成，请稍候再生成")
       return
     }
-    setBusy("refresh")
+    const projectId = project.projectId
+    const requestVersion = ++requestVersionRef.current
+    setBusy(target === "displayName" ? "refresh-title" : "refresh-description")
     setError(undefined)
     try {
-      const suggested = await invokeBackend<{ displayName: string; description: string; alternatives?: readonly string[] }>("project.suggestDisplayName", {
-        projectId: project.projectId,
+      const result = await invokeBackend<ProjectRefreshWorkMetadataResult>("project.refreshWorkMetadata", {
+        projectId,
         workspaceRootRef: project.workspaceRootRef,
-        historyNames: readWorkNameHistory(project.projectId),
+        target,
+        ...(target === "displayName" ? { historyNames: readWorkNameHistory(projectId) } : {}),
         model: {
           baseUrl: model.baseUrl,
           model: model.model,
@@ -126,12 +145,20 @@ export function WorkNameControl({ project, statusLabel, running, model, onRename
           serviceTier: model.serviceTier,
         },
       })
-      setDraft(suggested.displayName)
-      setBusy(undefined)
-      await applyName(suggested.displayName, suggested.description)
+      if (projectId !== project.projectId || requestVersion !== requestVersionRef.current) return
+      if (result.target === "displayName") {
+        setDraft(result.displayName)
+        onRenamedRef.current(result.displayName)
+        setHistory(rememberWorkName(projectId, result.displayName))
+      } else {
+        setDescription(result.description)
+        setDescriptionDraft(result.description)
+        onRenamedRef.current(undefined, result.description)
+      }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
-      setBusy(undefined)
+      if (requestVersion === requestVersionRef.current) setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      if (requestVersion === requestVersionRef.current) setBusy(undefined)
     }
   }
 
@@ -150,8 +177,8 @@ export function WorkNameControl({ project, statusLabel, running, model, onRename
     </button>
     {open ? <div className="work-name-menu" role="menu">
       <div className="work-name-menu-actions">
-        <button type="button" disabled={busy !== undefined} data-testid="work-name-refresh" onClick={() => { void refreshGenerate() }}>
-          <RefreshCw size={13} className={busy === "refresh" ? "work-name-spin" : undefined} />
+        <button type="button" disabled={busy !== undefined} data-testid="work-name-refresh" aria-label="AI生成标题" title="AI生成标题" onClick={() => { void refreshMetadata("displayName") }}>
+          <RefreshCw size={13} className={busy === "refresh-title" ? "work-name-spin" : undefined} />
           AI生成标题
         </button>
         <button type="button" disabled={busy !== undefined} data-testid="work-name-edit" onClick={() => {
@@ -180,10 +207,15 @@ export function WorkNameControl({ project, statusLabel, running, model, onRename
         <strong className="work-name-current-title" data-testid="work-name-current-title">{project.displayName}</strong>
         <div className="work-name-description-heading">
           <span>书籍简介</span>
-          <button type="button" aria-label="编辑书籍简介" disabled={busy !== undefined} onClick={() => {
+          <div className="work-name-description-actions">
+            <button type="button" aria-label="AI刷新书籍简介" title="AI刷新书籍简介" disabled={busy !== undefined} data-testid="work-description-refresh" onClick={() => { void refreshMetadata("description") }}>
+              <RefreshCw size={12} className={busy === "refresh-description" ? "work-name-spin" : undefined} />
+            </button>
+            <button type="button" aria-label="编辑书籍简介" title="编辑书籍简介" disabled={busy !== undefined} onClick={() => {
             setDescriptionDraft(description)
             setEditingDescription((current) => !current)
           }}><PencilLine size={12} /></button>
+          </div>
         </div>
         {editingDescription ? <form className="work-name-description-form" onSubmit={(event) => {
           event.preventDefault()
@@ -192,7 +224,7 @@ export function WorkNameControl({ project, statusLabel, running, model, onRename
           <textarea aria-label="书籍简介" value={descriptionDraft} maxLength={300} rows={5}
             disabled={busy !== undefined} onChange={(event) => { setDescriptionDraft(event.target.value) }} />
           <div><small>{descriptionDraft.length}/300</small><button type="submit" disabled={busy !== undefined}>保存简介</button></div>
-        </form> : <p className="work-name-description" data-testid="work-name-description">{description || "暂无简介，AI 会根据构思与剧情补充。"}</p>}
+        </form> : <p className="work-name-description" data-testid="work-name-description">{description || "暂无简介"}</p>}
       </section>
       {history.filter((entry) => entry !== project.displayName).length === 0 ? null : <><p className="work-name-empty"><History size={12} />历史标题</p><ul className="work-name-history">
         {history.filter((entry) => entry !== project.displayName).map((entry) => <li key={entry}>

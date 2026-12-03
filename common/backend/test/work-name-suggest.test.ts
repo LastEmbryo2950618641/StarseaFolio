@@ -10,6 +10,7 @@ describe("sanitizeSuggestedWorkName", () => {
     expect(sanitizeSuggestedWorkName("新建作品", [])).toBeUndefined()
     expect(sanitizeSuggestedWorkName("待命名", [])).toBeUndefined()
     expect(sanitizeSuggestedWorkName("潮声纪", ["潮声纪"])).toBeUndefined()
+    expect(sanitizeSuggestedWorkName("123", [])).toBeUndefined()
   })
 
   it("strips book-title brackets", () => {

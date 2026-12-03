@@ -14,11 +14,7 @@
 
 ## rename-chapter-guide
 
-【rename_chapter】重命名**当前焦点章**标题（不是作品名）。title 为不含「第N章」前缀的短标题。宿主会立刻重命名梗概/细纲文件名，并在已有正式正文时同步改名；章节面板与文件树随后显示新标题。不要用 bash 改文件名，不要只在 assistantMessage 声称已改却不调用本工具。改整部作品名请用 update_work_metadata。
-
-## update-work-metadata-guide
-
-【update_work_metadata】更新整部作品的显示名（title）和/或简介（description，最多 300 字）。至少提供其一。这不是章名；章名用 rename_chapter。用户要求起书名、改书名或改简介时必须调用本工具；不要只嘴改，也不要用 bash 改项目配置。
+【rename_chapter】重命名**当前焦点章**标题（不是作品名）。title 为不含「第N章」前缀的短标题。宿主会立刻重命名梗概/细纲文件名，并在已有正式正文时同步改名；章节面板与文件树随后显示新标题。不要用 bash 改文件名，不要只在 assistantMessage 声称已改却不调用本工具。书名和简介只读；如作者想生成书名或简介，请引导使用作品标题菜单的对应按钮，不要用文件工具或命令改写。
 
 ## write-synopsis-guide
 
@@ -30,11 +26,11 @@
 
 ## write-draft-guide
 
-【write_draft】追加**当前焦点章**完整草稿版本。body 为小说正文；可选 heading（不含「第N章」前缀）。根据本轮授权和所需材料决定何时写草稿。已有可用规划可直接复用；缺少必要材料时先读取或按授权补齐。宿主会追加草稿版本，不覆盖历史。整章新写／重写走本工具或 chapter_workflow；已有草稿的局部改用 edit_draft。若目标正文超过 1200 字或曾因工具 JSON 截断失败，优先用 `mode=chunk`，每块约 800–1200 字，`chunkIndex` 从 0 递增，累计达到本轮字数范围后再设 `done=true`；heading 仅第一块可带。若提交的整稿不足下限，宿主可把它作为第 0 块暂存。收到暂存回执后，按回执指定序号续写，body 只写新增正文，不重交前文；只有 `draft_written` 表示完整稿已保存。原生调用时把 `action`/`body`/`mode`/`chunkIndex`/`done` 放在顶层字段，不要再套一层 `arguments` JSON 字符串。直接遵循宿主提供的 `outline-to-draft` 正文草稿指南，不用 `load_skill` 请求该指南。不要再用 `<compose-draft>` 标签交付。
+【write_draft】追加**当前焦点章**完整草稿版本。body 为小说正文；可选 heading（不含「第N章」前缀）。根据本轮授权和所需材料决定何时写草稿。已有可用规划可直接复用；缺少必要材料时先读取或按授权补齐。宿主会追加草稿版本，不覆盖历史。整章新写或重写按本轮开放的工具选择，可用 `write_file`、本工具或 `chapter_workflow`。已有草稿的局部修订可用 `edit_file` 或 `edit_draft`。若目标正文超过 1200 字或曾因工具 JSON 截断失败，优先用 `mode=chunk`，每块约 800–1200 字，`chunkIndex` 从 0 递增，累计达到本轮字数范围后再设 `done=true`；heading 仅第一块可带。若提交的整稿不足下限，宿主可把它作为第 0 块暂存。收到暂存回执后，按回执指定序号续写，body 只写新增正文，不重交前文；只有 `draft_written` 表示完整稿已保存。原生调用时把 `action`/`body`/`mode`/`chunkIndex`/`done` 放在顶层字段，不要再套一层 `arguments` JSON 字符串。草稿的写作与回读方法见按需加载的 `outline-to-draft` 技能。不要再用 `<compose-draft>` 标签交付。
 
 ## edit-draft-guide
 
-【edit_draft】在**已有**当前焦点章草稿上做局部修订。**调用前先 `load_skill`（`skillId=edit-draft`）**；上下文已有「# 已有草稿局部修订」或「【skill:edit-draft】」视为已加载，勿重复 load。指南含去 AI 味提醒与写前自检：改稿须想起并应用系统提示词《去 AI 味与写作声音》，invoke 前在思考通道做完自检。ops 为 1–20 对 exact search/replace（oldText 必须在当前草稿正文中唯一命中；删除时 newText 为空字符串）。可选 heading 改草稿标题；可选 baseDigest 与当前草稿正文 digest 对齐防冲突。宿主会追加新草稿版本，不覆盖历史版本。没有草稿时不要调用本工具：先用 write_draft 或 chapter_workflow 生成。整章重写也优先 write_draft / chapter_workflow，不要硬凑大量 patch。
+【edit_draft】在已有的焦点章草稿上做局部修订，写改方法见 `outline-to-draft` 技能。`ops` 为 1–20 对 `oldText` / `newText`。`oldText` 须在当前草稿正文逐字唯一命中，删除时 `newText` 为空字符串。可选 `heading` 改草稿标题，可选 `baseDigest` 校验底稿。宿主追加版本并保留历史稿。无现稿或获准整章重写时使用本轮开放的整稿工具。
 
 ## chapter-workflow-guide
 
@@ -62,7 +58,7 @@
 
 ## load-skill-guide
 
-【load_skill】仅用于按需加载 `edit-draft` 和 `draft-style-review`。**局部改已有草稿**：调用 `edit_draft` 前须先加载 `edit-draft`（已有「# 已有草稿局部修订」或「【skill:edit-draft】」则跳过）。`draft-style-review` 用于草稿笔风审查。创作工作流、阶段指南与《去 AI 味与写作声音》由宿主提供，直接遵循，不用本工具请求。这两项技能直接提供指南正文，无须开启 `includeReferences`。描写场面卡不在本工具：用 request_read + sourceKinds:["rule"] 读 表现输出/描写规则/。
+【load_skill】`describe` 查看技能目录和参数，`invoke` 指定 `skillId` 读取对应技能的 Markdown 正文。本轮已有同一技能的成功回执时直接复用。只讨论剧情、读取资料或复用有效材料时无需加载写改技能。描写场面卡仍通过 `request_read`（`sourceKinds: ["rule"]`）按需读取。
 
 ## conversation-archive-guide
 
@@ -92,14 +88,6 @@
 
 用户要求改章名、换章节标题，或需要让章节面板立刻显示新标题时。
 
-## update-work-metadata-definition
-
-更新作品显示名（书名）和/或作品简介。
-
-## update-work-metadata-scenario
-
-用户要求起名、改书名、改作品简介，或新建作品需给出正式作品名时。
-
 ## write-synopsis-definition
 
 写入当前焦点章完整梗概 Markdown，或用 mode=patch 局部修订，供宿主校验后落盘。
@@ -122,7 +110,7 @@
 
 ## write-draft-scenario
 
-本轮获准新写或重写整章草稿，且所需的章节材料已准备好时。已有草稿局部修订用 edit_draft。
+本轮获准新写或重写整章草稿，且所需的章节材料已准备好时。只改局部时，根据本轮开放的工具选择 `edit_file` 或 `edit_draft`。
 
 ## edit-draft-definition
 
@@ -130,7 +118,7 @@
 
 ## edit-draft-scenario
 
-当前章已有草稿，用户只要改几段措辞、补一句对话或修正局部情节时；没有草稿或要整章重写时不要用。调用前先 load_skill(edit-draft)，按指南做去 AI 味回读与自检后再 invoke。
+当前章已有草稿，用户只要改几段措辞、补一句对话或修正局部情节时；没有草稿或要整章重写时使用本轮开放的整稿工具。局部修订方法见草稿写作与编辑技能 `outline-to-draft`。
 
 ## chapter-workflow-definition
 
@@ -182,11 +170,11 @@
 
 ## load-skill-definition
 
-按需加载局部草稿修订或草稿笔风审查指南。
+按需加载创作技能的 Markdown 正文。先 describe 可查看技能目录与参数。
 
 ## load-skill-scenario
 
-已有草稿需要局部修订，或本轮任务需要审查草稿笔风时。
+本轮需要写改梗概、细纲或草稿，或需要审核草稿笔风时，按任务选择对应技能。
 
 ## conversation-archive-definition
 
@@ -243,14 +231,6 @@ Array<{op:"set",field:string,value:JSON值}|{op:"delete",field:string}>
 ## rename-chapter-parameter-title
 
 string (required；不含「第N章」前缀的章标题)
-
-## update-work-metadata-parameter-title
-
-string (optional；作品显示名/书名)
-
-## update-work-metadata-parameter-description
-
-string (optional；作品简介，最多 300 字)
 
 ## write-synopsis-parameter-mode
 
@@ -378,7 +358,7 @@ string (target=topic 时必填；如 preferences.md，落在 世界推演规则/
 
 ## load-skill-parameter-skill-id
 
-string (required；`edit-draft` 或 `draft-style-review`)
+string (required；使用技能目录中的 id)
 
 ## load-skill-parameter-include-references
 

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { describe, expect, it, vi } from "vitest"
 import type { VisibleModelContextMessage } from "@starseafolio/contracts"
-import { synopsisDiscussArtifactSchema } from "@starseafolio/prompt-contracts"
+import { listPlatformSkills, synopsisDiscussArtifactSchema } from "@starseafolio/prompt-contracts"
 import {
   executeSynopsisTool,
   hasVisibleToolDescription,
@@ -30,10 +30,6 @@ function setup() {
       previousTitle: "旧标题",
       synopsisPath: `章节正文/第一卷 示例/第七章 ${input.title} [剧情梗概].md`,
       notices: [`已将本章规划文件重命名为「${input.title}」。`],
-    })),
-    updateWorkMetadata: vi.fn(async (input) => ({
-      ...(input.title === undefined ? {} : { workDisplayName: input.title }),
-      ...(input.description === undefined ? {} : { workDescription: input.description }),
     })),
     writeSynopsis: vi.fn(async (input) => {
       const markdown = input.markdown ?? "# 梗概\n\n新句"
@@ -151,7 +147,7 @@ describe("synopsis workflow progressive disclosure", () => {
     expect(catalog).toContain("memory_write")
     expect(catalog).toContain("load_skill")
     expect(catalog).toContain("rename_chapter")
-    expect(catalog).toContain("update_work_metadata")
+    expect(catalog).not.toContain("update_work_metadata")
     expect(catalog).toContain("edit_draft")
     expect(catalog).toContain("write_synopsis")
     expect(catalog).toContain("write_outline")
@@ -166,7 +162,7 @@ describe("synopsis workflow progressive disclosure", () => {
     expect(catalog).toContain("Agent 记忆")
     expect(catalog).toContain("加载 Skill")
     expect(catalog).toContain("章节改名")
-    expect(catalog).toContain("作品元数据")
+    expect(catalog).not.toContain("作品元数据")
     expect(catalog).toContain("草稿局部修订")
     expect(catalog).toContain("original_work_search")
     expect(catalog).toContain("original_work_download")
@@ -304,54 +300,32 @@ describe("synopsis workflow progressive disclosure", () => {
     expect(callbacks.renameChapter).toHaveBeenCalledWith({ ...context, title: "新章名" })
   })
 
-  it("describes and invokes update_work_metadata", async () => {
-    const { execute, callbacks, describeTool } = setup()
-    await describeTool("update_work_metadata")
-    expect(await execute({
-      name: "update_work_metadata",
-      action: "invoke",
-      arguments: JSON.stringify({ title: "新书名", description: "一句话简介" }),
-    })).toMatchObject({
-      status: "work_metadata_updated",
-      result: { workDisplayName: "新书名", workDescription: "一句话简介" },
-    })
-    expect(callbacks.updateWorkMetadata).toHaveBeenCalledWith({
-      ...context,
-      title: "新书名",
-      description: "一句话简介",
-    })
-  })
-
-  it("rejects update_work_metadata without title or description", async () => {
-    const { execute, callbacks, describeTool } = setup()
-    await describeTool("update_work_metadata")
-    expect(await execute({
-      name: "update_work_metadata",
-      action: "invoke",
-      arguments: JSON.stringify({}),
-    })).toMatchObject({ status: "error", message: expect.stringContaining("title 或 description") })
-    expect(callbacks.updateWorkMetadata).not.toHaveBeenCalled()
-  })
-
   it("describes and invokes load_skill", async () => {
     const { execute, callbacks, describeTool } = setup()
     const description = await describeTool("load_skill")
-    expect(JSON.stringify(description)).toContain("edit-draft")
-    expect(JSON.stringify(description)).toContain("draft-style-review")
-    for (const removed of ["webnovel-deslop", "outline-to-draft", "book-cold-start"]) {
-      expect(JSON.stringify(description)).not.toContain(removed)
+    const skillIds = ["user-to-synopsis", "synopsis-to-outline", "outline-to-draft", "draft-style-review"]
+    expect(description).toMatchObject({ status: "described", parameters: { skillId: "string (required；使用技能目录中的 id)" } })
+    const catalog = listPlatformSkills().map(({ id, name, summary }) => ({ id, name, summary }))
+    expect(catalog.map(({ id }) => id)).toEqual(skillIds)
+    expect(description.skills).toEqual(catalog)
+    expect(callbacks.loadSkill).not.toHaveBeenCalled()
+    for (const skillId of skillIds) {
+      expect(await execute({
+        name: "load_skill",
+        action: "invoke",
+        arguments: JSON.stringify({ skillId, includeReferences: false }),
+      })).toMatchObject({
+        status: "skill_loaded",
+        protocol: "synopsis-skills-v1",
+        skillId,
+        result: { skillId, text: `【skill:${skillId}】demo` },
+      })
+      expect(callbacks.loadSkill).toHaveBeenLastCalledWith({ ...context, skillId, includeReferences: false })
     }
     expect(await execute({
-      name: "load_skill",
-      action: "invoke",
-      arguments: JSON.stringify({ skillId: "edit-draft", includeReferences: false }),
-    })).toMatchObject({
-      status: "skill_loaded",
-      protocol: "synopsis-skills-v1",
-      skillId: "edit-draft",
-      result: { skillId: "edit-draft" },
-    })
-    expect(callbacks.loadSkill).toHaveBeenCalledOnce()
+      name: "load_skill", action: "invoke", arguments: JSON.stringify({ skillId: "ingestion-settings-extraction" }),
+    })).toMatchObject({ status: "error", code: "skill_not_available" })
+    expect(callbacks.loadSkill).toHaveBeenCalledTimes(skillIds.length)
   })
 
   it("searches and imports inferred original-work references through progressive tools", async () => {

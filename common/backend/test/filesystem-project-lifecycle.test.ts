@@ -35,7 +35,7 @@ const defaults = {
   baseRules: "# Worldseed V1 基础规则\n\n平台只读规则。\n",
   contentHandling: "# 内容处理规则\n\n平台只读规则。\n",
   webnovelProseLogic: "# 中文网文正文质量与逻辑\n\n平台只读规则。\n",
-  plotSynopsisGuide: "# 剧情梗概讨论引导\n\n平台只读引导。\n", userToSynopsisGuide: "# user->synopsis\n", synopsisToOutlineGuide: "# synopsis->outline\n", outlineToDraftGuide: "# outline->draft\n",
+  plotSynopsisGuide: "# 剧情梗概讨论引导\n\n平台只读引导。\n",
   settingsQueryGuide: "# 设定集默认查询规则\n\n平台只读引导。\n",
   settingsRevisionGuide: "# 设定集修订规则\n\n平台只读引导。\n",
   discussCreationDeskWorkflow: "# 创作台讨论工作流\n\n平台只读。\n",
@@ -150,6 +150,32 @@ describe("Node workspace adapter", () => {
     expect(await adapter.readMarkdown(root, `${user}/构思阶段.md`)).toBe(mergedUser)
     expect(existsSync(join(root, user, "草稿阶段.md"))).toBe(false)
     expect(readdirSync(backupRoot)).toEqual(backups)
+  })
+
+  it("keeps former skill mirrors if present without seeding missing copies", async () => {
+    const root = temporaryDirectory()
+    const adapter = new NodeWorkspaceAdapter()
+    const paths = [
+      "世界推演规则/基础规则/user-to-synopsis-guide.md",
+      "世界推演规则/基础规则/synopsis-to-outline-guide.md",
+      "世界推演规则/基础规则/outline-to-draft-guide.md",
+    ]
+
+    const fresh = await adapter.createLayout(root, defaults)
+    expect(fresh.issues).toEqual([])
+    for (const path of paths) expect(existsSync(join(root, path))).toBe(false)
+
+    await adapter.ensurePlatformDocuments(root, defaults)
+    for (const path of paths) expect(existsSync(join(root, path))).toBe(false)
+
+    for (const path of paths) writeFileSync(join(root, path), `# 作者保留的规则\r\n\r\n${path}\r\n`)
+    await adapter.ensurePlatformDocuments(root, defaults)
+    const existing = await adapter.validate(root)
+    expect(existing.issues).toEqual([])
+    for (const path of paths) {
+      expect(existing.inventory).toContainEqual({ path, kind: "file" })
+      expect(readFileSync(join(root, path), "utf8")).toBe(`# 作者保留的规则\r\n\r\n${path}\r\n`)
+    }
   })
 
   it("creates the fixed Markdown workspace and enforces actor permissions", async () => {

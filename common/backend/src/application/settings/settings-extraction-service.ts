@@ -8,7 +8,7 @@ import type {
 } from "@starseafolio/contracts"
 import { settingsProposalPayloadSchema, isCharacterProfilePath } from "@starseafolio/contracts"
 
-import { assertWorkspaceMutationAllowed } from "../../core/index.js"
+import { assertWorkspaceMutationAllowed, isWorkIntroductionPath } from "../../core/index.js"
 import type { WorkspacePort } from "../workspace/index.js"
 import type { SqliteSettingsExtractionRepository } from "../../infrastructure/sqlite/repositories/sqlite-settings-extraction-repository.js"
 import { allowsSettingsCreate } from "./world-divergence-policy.js"
@@ -111,6 +111,11 @@ export class SettingsExtractionService {
         throw new Error(`settings proposal not found: ${proposalId}`)
       }
       if (proposal.status !== "pending") continue
+      // A task resumed after an upgrade may still have an older pending proposal.
+      if (this.targetsWorkIntroduction(proposal.payload)) {
+        await this.dependencies.proposals.resolve(proposalId, "rejected", this.dependencies.now())
+        continue
+      }
       await this.applyProposal(input.workspaceRootRef, proposal, input.reasonOverride)
       await this.dependencies.proposals.resolve(proposalId, "approved", this.dependencies.now())
     }
@@ -153,8 +158,13 @@ export class SettingsExtractionService {
     return undefined
   }
 
+  private targetsWorkIntroduction(payload: SettingsProposalPayload): boolean {
+    return isWorkIntroductionPath(payload.kind === "merge" ? payload.targetPath : payload.relativePath)
+  }
+
   private isValidPayload(payload: SettingsProposalPayload): boolean {
     try {
+      if (this.targetsWorkIntroduction(payload)) return false
       if (payload.kind === "create" || payload.kind === "update") {
         if (isCharacterProfilePath(payload.relativePath)) return payload.characterOperations !== undefined
         assertWorkspaceMutationAllowed(payload.relativePath, "file", "user")

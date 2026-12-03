@@ -21,6 +21,8 @@ import {
   REVISION_AUDIT_PROMPT_DOC,
   SYNOPSIS_DISCUSS_BASE_RULE_RESOURCES,
   defaultPromptIdsForPhase,
+  CHAPTER_INGESTION_PROMPT_DOC,
+  ingestionStagePromptDocForPhase,
   tryExtractPromptDocSection,
   sharedStageMarkdown,
   STAGE_PROMPT_DOCS,
@@ -71,18 +73,6 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
     return this.load(PLOT_SYNOPSIS_GUIDE_RESOURCE)
   }
 
-  public async loadUserToSynopsisGuide(): Promise<PromptResource> {
-    return this.loadPrompt("user-to-synopsis")
-  }
-
-  public async loadSynopsisToOutlineGuide(): Promise<PromptResource> {
-    return this.loadPrompt("synopsis-to-outline")
-  }
-
-  public async loadOutlineToDraftGuide(): Promise<PromptResource> {
-    return this.loadPrompt("outline-to-draft")
-  }
-
   public async loadSettingsQueryGuide(): Promise<PromptResource> {
     return this.load(SETTINGS_QUERY_GUIDE_RESOURCE)
   }
@@ -114,9 +104,8 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
   }
 
   public async loadPhase(phase: AIPhase, stage?: "ingestion" | "compose"): Promise<PromptResource> {
-    const doc = stagePromptDocForPhase(phase)
-    // 技术子阶段正文以阶段文档里的 phase 小节为准；显式 stage 只用于排除不属于该业务阶段的阶段。
-    if (doc !== undefined && (stage === undefined || doc.id === stage)) {
+    const doc = stagePromptDocForPhase(phase, stage)
+    if (doc !== undefined) {
       const marker = `phase:${phase.replaceAll("_", "-")}`
       const text = tryExtractPromptDocSection(await this.readBundledOrOverride(doc.resourcePath), marker)
       if (text !== undefined) return this.sectionResource(doc.resourcePath, marker, text)
@@ -135,14 +124,13 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
   public async loadPrompt(promptId: string): Promise<PromptResource> {
     const prompt = resolvePassivePromptDefinition(promptId)
     if (prompt === undefined) throw new Error(`Unknown passive prompt: ${promptId}`)
-    const section = prompt.stageMarker === undefined || prompt.stageDocument === undefined
-      ? undefined
-      : tryExtractPromptDocSection(
-          await this.readBundledOrOverride(
-            STAGE_PROMPT_DOCS.find((doc) => doc.id === prompt.stageDocument)?.resourcePath ?? prompt.resourcePath,
-          ),
-          prompt.stageMarker,
-        )
+    const stagePath = STAGE_PROMPT_DOCS.find((doc) => doc.id === prompt.stageDocument)?.resourcePath
+    const marker = prompt.stageMarker
+    const section = marker === undefined || stagePath === undefined ? undefined
+      : tryExtractPromptDocSection(await this.readBundledOrOverride(stagePath), marker)
+        ?? (prompt.stageDocument === "compose"
+          ? tryExtractPromptDocSection(await readFile(resolve(this.promptPackageRoot, stagePath), "utf8"), marker)
+          : undefined)
     const body = section ?? await this.readBundledOrOverride(prompt.resourcePath)
     const text = composePromptTexts([formatPromptEvidenceHeader(prompt.id), body])
     return {
@@ -188,13 +176,28 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
     return this.loadBusinessStage(
       "compose",
       "phase:synopsis-discuss",
+      ...(mode === "review" ? [] : ["phase:compose-skills"]),
       ...(mode === undefined ? [] : [`phase:compose-${mode}`]),
       ...(mode === "full" ? ["phase:compose-style-handoff"] : []),
     )
   }
 
-  public async loadChapterIngestion(): Promise<PromptResource> {
-    return this.loadBusinessStage("ingestion")
+  public async loadChapterIngestion(phase?: AIPhase): Promise<PromptResource> {
+    const sharedPath = CHAPTER_INGESTION_PROMPT_DOC
+    // Previous installations may still have marked appendices in an author-edited shared file.
+    const shared = sharedStageMarkdown(await this.readBundledOrOverride(sharedPath))
+    if (phase === undefined) return this.sectionResource(sharedPath, "stage", shared)
+    const doc = ingestionStagePromptDocForPhase(phase)
+    if (doc === undefined) return this.sectionResource(sharedPath, "stage", shared)
+
+    const markdown = await this.readBundledOrOverride(doc.resourcePath)
+    if (doc.phases.length === 1) {
+      return this.sectionResource(doc.resourcePath, "stage", composePromptTexts([shared, markdown]))
+    }
+    const marker = `phase:${phase.replaceAll("_", "-")}`
+    const section = tryExtractPromptDocSection(markdown, marker)
+      ?? tryExtractPromptDocSection(await readFile(resolve(this.promptPackageRoot, doc.resourcePath), "utf8"), marker)
+    return this.sectionResource(doc.resourcePath, marker, composePromptTexts([shared, sharedStageMarkdown(markdown), section ?? ""]))
   }
 
   private async loadBusinessStage(id: (typeof STAGE_PROMPT_DOCS)[number]["id"], ...sections: string[]): Promise<PromptResource> {
@@ -205,6 +208,7 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
     for (const section of sections) {
       const text = tryExtractPromptDocSection(markdown, section)
         ?? (section.startsWith("phase:compose-") && id === "compose"
+          && (section !== "phase:compose-skills" || sections.some((marker) => /^phase:compose-(full|edit)$/u.test(marker)))
           ? tryExtractPromptDocSection(await readFile(resolve(this.promptPackageRoot, resourcePath), "utf8"), section)
           : undefined)
       if (text !== undefined) specific.push(text)

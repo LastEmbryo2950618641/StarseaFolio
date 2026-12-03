@@ -4,8 +4,6 @@ import type { CreativeSetupState } from "./creative-setup-state.js"
 export type CreativeSetupOutput = Readonly<{
   assistantMessage: string
   choices?: readonly SynopsisConversationChoice[]
-  workDisplayName?: string
-  workDescription?: string
   protagonistSupplementMarkdown?: string
   protagonistSupplementFields?: Record<string, CharacterFieldValue>
 }>
@@ -17,24 +15,22 @@ const supplementEnd = "</creative-character-json>"
 
 /** Parse creative setup's scoped plain-text response. The only JSON channel is a separately validated character-field payload. */
 export function parseCreativeSetupOutput(text: string, state: CreativeSetupState): CreativeSetupOutput {
-  const { prose, ...metadata } = parseWorkMetadataTags(text)
-  if (state.status === "collecting") return { ...parseDiscussChoices(prose), ...metadata }
-  if (state.status === "awaiting_write" && state.scope === "protagonist") return { ...parseCharacterSupplement(prose), ...metadata }
-  return { assistantMessage: prose.trim() || "已按用户确认推进设定。", ...metadata }
+  const prose = stripWorkMetadataTags(text)
+  if (state.status === "collecting") return parseDiscussChoices(prose)
+  if (state.status === "awaiting_write" && state.scope === "protagonist") return parseCharacterSupplement(prose)
+  return { assistantMessage: prose.trim() || "已按用户确认推进设定。" }
 }
 
-export function parseWorkMetadataTags(text: string): { prose: string; workDisplayName?: string; workDescription?: string } {
-  const metadata: { workDisplayName?: string; workDescription?: string } = {}
-  for (const [tag, field, limit] of [["work-title", "workDisplayName", 120], ["work-description", "workDescription", 300]] as const) {
+/** Metadata tags are not a creative-setup output channel; remove them without persisting. */
+function stripWorkMetadataTags(text: string): string {
+  for (const tag of ["work-title", "work-description"] as const) {
     const start = `<${tag}>`
     const end = `</${tag}>`
     if (!text.includes(start) && !text.includes(end)) continue
     const block = extractBlock(text, start, end)
-    if (!block.content || block.content.length > limit) throw new Error(`无效的 ${start} 内容`)
-    metadata[field] = block.content
     text = `${block.before}\n${block.after}`
   }
-  return { prose: text, ...metadata }
+  return text
 }
 
 export function extractBlock(text: string, start: string, end: string): { before: string; content: string; after: string } {

@@ -10,7 +10,7 @@
 
 ## outline-missing
 
-当前细纲缺失或仍是占位内容。获准补写时按 synopsis-to-outline-guide 结合本章要求和现有材料，形成可执行的场景增量。正式推演入口仍检查前置材料。
+当前细纲缺失或仍是占位内容。获准补写时按 `synopsis-to-outline` 技能结合本章要求和现有材料，形成可执行的场景增量。正式推演入口仍检查前置材料。
 
 ## title-alignment-auto
 
@@ -64,14 +64,6 @@
 
 toolRequest 必须单独使用 outcome=continue，不能与 request_read 同回。这一轮没有落盘。
 
-## draft-guide-host-notice
-
-【宿主已注入 outline-to-draft】正文草稿指南已在本轮上下文（见同轮「# 用户要求 + 梗概 + 细纲 → 正文草稿」）。禁止再调 load_skill(outline-to-draft)；禁止因工具列表无 load_skill 而用英文空转或改走捷径。直接按该指南全文走思维链后提交 chapterDraftProposal。
-
-## draft-guide-for-tool
-
-请先结合用户本轮要求、梗概、细纲和作品笔风重新核对，再调用正文推演工具；上一轮没有执行该工具。
-
 ## release-held-on-tool
 
 本轮改为调用 {{toolName}}，先前暂存的写入已取消，没有落盘。
@@ -95,10 +87,6 @@ toolRequest 必须单独使用 outcome=continue，不能与 request_read 同回�
 ## write-scope
 
 【本轮写入范围】{{issues}}。请按宿主提供的范围，用 write_synopsis / write_outline / write_draft（或 edit_draft）重新交付。待办标记与旧文件不能代替本轮产物。
-
-## draft-guide-for-proposal
-
-请按用户本轮要求并结合有效梗概、细纲和作品笔风重新生成完整草稿提案；上一轮草稿没有写入。
 
 ## draft-word-count
 

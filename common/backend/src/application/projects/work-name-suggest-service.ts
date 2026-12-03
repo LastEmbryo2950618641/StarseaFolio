@@ -4,9 +4,10 @@ import {
   PROTOCOL_VERSION,
   SCHEMA_VERSION,
   type ProjectId,
-  type ProjectSuggestDisplayNameResult,
+  type ProjectRefreshWorkMetadataResult,
+  type WorkMetadataTarget,
 } from "@starseafolio/contracts"
-import { workNamingArtifactSchema } from "@starseafolio/prompt-contracts"
+import { WORK_METADATA_SKILL, workNamingArtifactSchema } from "@starseafolio/prompt-contracts"
 import { renderRuntimePrompt } from "../../core/runtime-prompt.js"
 
 import type { AIModelPort, PromptResourcePort } from "../turns/ports/ai-model-port.js"
@@ -36,19 +37,21 @@ export class WorkNameSuggestService {
   public async suggest(input: Readonly<{
     projectId: ProjectId
     workspaceRootRef: string
+    target: WorkMetadataTarget
     model: AIModelPort
     historyNames?: readonly string[]
-  }>): Promise<ProjectSuggestDisplayNameResult> {
-    const currentDisplayName = (await this.dependencies.readDisplayName()).trim() || DEFAULT_WORK_DISPLAY_NAME
-    const currentDescription = await this.dependencies.readDescription()
-    const context = await this.collectContext(input.projectId, input.workspaceRootRef)
-    const avoidNames = uniqueNonEmpty([
-      currentDisplayName,
-      ...(input.historyNames ?? []),
-      ...PLACEHOLDER_WORK_NAMES,
+  }>): Promise<ProjectRefreshWorkMetadataResult> {
+    const [savedName, currentDescription, context, phasePrompt, systemRules] = await Promise.all([
+      this.dependencies.readDisplayName(),
+      this.dependencies.readDescription(),
+      this.collectContext(input.projectId, input.workspaceRootRef),
+      this.dependencies.prompts.loadSkill(WORK_METADATA_SKILL.id),
+      this.dependencies.prompts.loadTurnSystemRules(),
     ])
-    const phasePrompt = await this.dependencies.prompts.loadPhase("work_naming")
-    const systemRules = await this.dependencies.prompts.loadTurnSystemRules()
+    const currentDisplayName = savedName.trim() || DEFAULT_WORK_DISPLAY_NAME
+    const avoidNames = input.target === "displayName"
+      ? uniqueNonEmpty([currentDisplayName, ...(input.historyNames ?? []), ...PLACEHOLDER_WORK_NAMES])
+      : []
     const deadlineAtMs = this.dependencies.now() + 120_000
     const request = phaseRequestEnvelopeSchema.parse({
       schemaVersion: SCHEMA_VERSION,
@@ -77,11 +80,7 @@ export class WorkNameSuggestService {
       },
       input: {
         workflow: "synopsis",
-        userInput: renderRuntimePrompt("turn-context", "work-name", {
-          title: currentDisplayName,
-          description: currentDescription || "（暂无）",
-          avoid: avoidNames.join("、"),
-        }),
+        userInput: renderRuntimePrompt("turn-context", "work-metadata", { target: input.target }),
         chapterSequence: 1,
         allowWorkspaceChapterReads: false,
         sourceUnitIds: [],
@@ -90,7 +89,9 @@ export class WorkNameSuggestService {
         retrievalGaps: [],
         artifacts: {},
         workNaming: {
+          target: input.target,
           currentDisplayName,
+          currentDescription,
           avoidNames,
           volumeNames: context.volumeNames,
           chapterHeadings: context.chapterHeadings,
@@ -112,24 +113,19 @@ export class WorkNameSuggestService {
     })
     const parsed = phaseResultEnvelopeSchema.parse(execution.result)
     const artifact = workNamingArtifactSchema.safeParse(parsed.artifact)
-    if (!artifact.success) {
-      throw new WorkNameSuggestError("模型未返回合法标题或简介，请重试 AI生成标题")
+    if (parsed.outcome !== "continue" || parsed.requestedReads.length > 0 || !artifact.success) {
+      throw new WorkNameSuggestError(input.target === "displayName" ? "模型未返回合法书名，请重试" : "模型未返回合法简介，请重试")
     }
-    const displayName = sanitizeSuggestedWorkName(artifact.data.displayName, avoidNames)
-      ?? artifact.data.alternatives
-        ?.map((entry) => sanitizeSuggestedWorkName(entry, avoidNames))
-        .find((entry): entry is string => entry !== undefined)
-    if (displayName === undefined) {
-      throw new WorkNameSuggestError("模型给出的作品名不可用，请重试或手动输入")
+    if (input.target === "description") {
+      const description = artifact.data.description?.replace(/\s+/gu, " ")
+      if (!description) throw new WorkNameSuggestError("模型未返回书籍简介，请重试")
+      return { target: input.target, description }
     }
-    const alternatives = (artifact.data.alternatives ?? [])
-      .map((entry) => sanitizeSuggestedWorkName(entry, avoidNames))
-      .filter((entry): entry is string => entry !== undefined)
-      .slice(0, 5)
-    const description = sanitizeDescription(artifact.data.description ?? currentDescription)
-    return alternatives.length === 0
-      ? { displayName, description }
-      : { displayName, alternatives, description }
+    const displayName = [artifact.data.displayName, ...(artifact.data.alternatives ?? [])]
+      .flatMap((entry) => entry === undefined ? [] : [sanitizeSuggestedWorkName(entry, avoidNames)])
+      .find((entry) => entry !== undefined)
+    if (displayName === undefined) throw new WorkNameSuggestError("模型给出的作品名不可用，请重试或手动输入")
+    return { target: input.target, displayName }
   }
 
   private async collectContext(
@@ -184,16 +180,12 @@ export class WorkNameSuggestService {
   }
 }
 
-function sanitizeDescription(value: string): string {
-  return value.replace(/\s+/gu, " ").trim().slice(0, 300)
-}
-
 export function sanitizeSuggestedWorkName(
   value: string,
   avoidNames: readonly string[],
 ): string | undefined {
   const trimmed = value.trim().replace(/^[《「『]+|[》」』]+$/gu, "").trim()
-  if (trimmed.length === 0 || trimmed.length > 200) return undefined
+  if (trimmed.length === 0 || trimmed.length > 200 || /^\p{N}+$/u.test(trimmed)) return undefined
   if (PLACEHOLDER_WORK_NAMES.has(trimmed)) return undefined
   if (avoidNames.some((entry) => entry.trim() === trimmed)) return undefined
   return trimmed

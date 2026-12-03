@@ -5,7 +5,7 @@
  * 提示词/{基础规则,用户规则,系统记忆}/{系统提示词,阶段提示词,消息前后}
  * 阶段提示词和消息前后直接存放 Markdown；标签由文件名确定。
  */
-import { CHARACTER_RULE_PATH, WORLD_RULES_OVERVIEW_PATH } from "@starseafolio/contracts"
+import { CHARACTER_RULE_PATH, CHAPTER_INGESTION_STAGES, WORLD_RULES_OVERVIEW_PATH } from "@starseafolio/contracts"
 
 export const PROMPT_DIRECTORY = "提示词"
 
@@ -15,7 +15,10 @@ export const PROMPT_CATEGORIES = ["系统提示词", "阶段提示词", "消息�
 export type PromptScope = (typeof PROMPT_SCOPES)[number]
 export type PromptCategory = (typeof PROMPT_CATEGORIES)[number]
 const STAGE_PROMPT_TYPES = ["新章节阶段", "构思阶段", "章节入库阶段"] as const
-export type PromptTag = "系统" | "消息前" | "消息后" | (typeof STAGE_PROMPT_TYPES)[number]
+type IngestionPromptTag = (typeof CHAPTER_INGESTION_STAGES)[number]["label"]
+export type PromptTag = "系统" | "消息前" | "消息后" | (typeof STAGE_PROMPT_TYPES)[number] | IngestionPromptTag
+
+const ingestionPromptTags = new Map<string, IngestionPromptTag>(CHAPTER_INGESTION_STAGES.map(({ label }) => [label, label]))
 
 export const PLATFORM_PROMPT_MIRROR_PREFIX = "世界推演规则/基础规则"
 
@@ -58,6 +61,8 @@ function segments(path: string): readonly string[] {
 }
 
 function stageTag(value: string): PromptTag | undefined {
+  const ingestionTag = ingestionPromptTags.get(value.replace(/^\d+-/u, "").replace(/\.md$/iu, ""))
+  if (ingestionTag !== undefined) return ingestionTag
   if (value.includes("新章节")) return "新章节阶段"
   if (value.includes("构思") || value.includes("梗概") || value.includes("细纲") || value.includes("草稿")) return "构思阶段"
   if (value.includes("章节入库")) return "章节入库阶段"

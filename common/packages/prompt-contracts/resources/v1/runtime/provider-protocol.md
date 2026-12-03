@@ -7,6 +7,15 @@ Current phase: {{phase}}.
 Return exactly one JSON object and no Markdown fences or commentary.
 The trailing user messages contain the mandatory output schema and current request-specific requirements.
 
+## ingestion-skill-tool
+
+读取当前入库子阶段的详细方法及参考资料。仅在需要时调用，不授予写入权限。
+
+## ingestion-skill-result
+
+当前入库 Skill 回执（补读后重附，仅供本阶段参考）：
+{{receipt}}
+
 ## text-phase-protocol
 
 StarseaFolio protocol {{version}}.

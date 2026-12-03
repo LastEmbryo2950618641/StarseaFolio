@@ -219,6 +219,12 @@ export class FakeAiModelAdapter implements AIModelPort {
           continuityEvidenceRefs: [],
         }
       case "work_naming": {
+        if (input.workNaming?.target === "description") {
+          return {
+            description: "主角在潮声中踏上旅途，追查失踪者留下的线索，在重重阻力中寻找真相。",
+            finalSelfReview: "Only the requested work description is returned.",
+          }
+        }
         const current = typeof input.workNaming?.currentDisplayName === "string"
           ? input.workNaming.currentDisplayName.trim()
           : "新建作品"
@@ -235,7 +241,6 @@ export class FakeAiModelAdapter implements AIModelPort {
         }
         return {
           displayName,
-          description: "主角在潮声中踏上旅途，追查失踪者留下的线索，在重重阻力中寻找真相。",
           alternatives: [`${displayName}外传`, `${displayName}前传`].filter((entry) => entry !== displayName).slice(0, 5),
           finalSelfReview: "The deterministic fixture returns a fresh work title distinct from the current name.",
         }
@@ -686,7 +691,6 @@ export class FakeAiModelAdapter implements AIModelPort {
   private createSynopsisDiscussArtifact(input: TurnPhaseInput): {
     assistantMessage: string
     chapterTitle?: string
-    workDisplayName?: string
     synopsisBody?: string
     choices?: Array<{
       label: string
@@ -818,12 +822,6 @@ export class FakeAiModelAdapter implements AIModelPort {
           },
           reason: "根据讨论建议本章 planned 进展",
         }))
-    const wantsRename = /作品名|书名|改名|起名|换个(?:作品)?名/u.test(userMessage)
-    const currentWorkName = discuss?.currentWorkDisplayName?.trim() || "新建作品"
-    const shouldNameWork = wantsRename || currentWorkName === "新建作品"
-    const workDisplayName = shouldNameWork
-      ? (chapterTitle === "世界种子" ? "潮声纪" : chapterTitle.slice(0, 200))
-      : undefined
     const batchAutomation = discuss?.batchAutomation === true
     const synopsisConfirmed = discuss?.synopsisConfirmed === true
       || batchAutomation
@@ -935,7 +933,6 @@ export class FakeAiModelAdapter implements AIModelPort {
               body: draftBody,
             },
           }),
-      ...(workDisplayName === undefined || workDisplayName === currentWorkName ? {} : { workDisplayName }),
       choices: wantsBodyDraft
         ? [
             { label: "是否确认用这份草稿覆盖正式正文（当前正文将备份为旧版本）", action: "promote_draft_to_body" as const },
@@ -1165,8 +1162,6 @@ function fakeComposeArtifact(artifact: Record<string, unknown>, prompt?: string)
     typeof artifact.assistantMessage === "string" ? artifact.assistantMessage : "",
     typeof artifact.chapterTitle === "string" ? `<chapter-title>${artifact.chapterTitle}</chapter-title>` : "",
     typeof artifact.volumeFolderName === "string" ? `<volume-folder>${artifact.volumeFolderName}</volume-folder>` : "",
-    typeof artifact.workDisplayName === "string" ? `<work-title>${artifact.workDisplayName}</work-title>` : "",
-    typeof artifact.workDescription === "string" ? `<work-description>${artifact.workDescription}</work-description>` : "",
     synopsis === undefined ? "" : `<compose-synopsis>\n${synopsis}\n</compose-synopsis>`,
     outline === undefined ? "" : `<compose-outline>\n${outline}\n</compose-outline>`,
     draft === undefined

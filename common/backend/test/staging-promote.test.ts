@@ -40,6 +40,28 @@ async function invoke<T>(harness: ChapterHarness, method: string, payload: Recor
 }
 
 describe("synopsis staging promote", () => {
+  it("filters the work introduction without blocking other settings writes", async () => {
+    await withHarness(async (harness) => {
+      const runtime = await harness.container.getRuntime(harness.projectId, harness.workspaceRootRef)
+      const { projectId, workspaceRootRef } = harness
+      await runtime.saveWorkDescription("原简介。")
+      const { session } = await runtime.createSynopsisConversationService().start({ projectId, workspaceRootRef })
+      const service = runtime.createStagingPromoteService()
+      const introduction = {
+        entryId: "intro", relativePath: "设定集/作品简介.md", markdown: "不应写入。", mode: "update" as const,
+      }
+      const base = { projectId, sessionId: session.sessionId }
+      expect(await service.createFromArtifact({ ...base, settingsWrites: [introduction] })).toBeUndefined()
+      const proposal = await service.createFromArtifact({ ...base, settingsWrites: [introduction, {
+        entryId: "port", relativePath: "设定集/海港.md", markdown: "# 海港\n", mode: "create",
+      }] })
+      expect(proposal?.settingsWrites.map(({ relativePath }) => relativePath)).toEqual(["设定集/海港.md"])
+      await service.approve({ projectId, workspaceRootRef, proposalIds: [proposal!.proposalId] })
+      expect(await runtime.readWorkDescription()).toBe("原简介。")
+      expect(await runtime.readMarkdown("设定集/海港.md")).toBe("# 海港\n")
+    })
+  })
+
   it("approve writes 设定集 and clears pending proposal", async () => {
     await withHarness(async (harness) => {
       const base = {

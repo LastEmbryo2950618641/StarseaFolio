@@ -2,6 +2,8 @@ import { resolve } from "node:path"
 
 import { describe, expect, it } from "vitest"
 import {
+  INGESTION_SKILLS,
+  ingestionStagePromptDocForPhase,
   PLATFORM_BASE_RULE_RESOURCES,
   SYNOPSIS_DISCUSS_BASE_RULE_RESOURCES,
   WEBNOVEL_VENDOR_WRITE_RULE_RESOURCES,
@@ -17,9 +19,15 @@ const fixedRuleIds = [
   "style-bible", "naming-consistency", "dialogue-subtext", "style-profile",
 ]
 const passivePromptIds = [
-  "starsea-writing", "discuss-workflow", "plot-synopsis", "book-cold-start", "user-to-synopsis",
-  "synopsis-to-outline", "outline-to-draft", "settings-revision",
+  "starsea-writing", "discuss-workflow", "plot-synopsis", "book-cold-start", "formal-draft-writing",
+  "settings-revision",
 ]
+const explicitSkills = [
+  ["user-to-synopsis", "# 梗概写作与编辑"],
+  ["synopsis-to-outline", "# 细纲写作与编辑"],
+  ["outline-to-draft", "# 草稿写作与编辑"],
+  ["draft-style-review", "# 去 AI 味审核"],
+] as const
 
 describe("skill selective loading", () => {
   it("keeps platform system composites free of vendor fulltext and the former skill index", () => {
@@ -43,7 +51,8 @@ describe("skill selective loading", () => {
       expect(text).not.toContain("《去 AI 味与写作声音》")
     }
     const draft = await adapter.loadTurnSystemRules({ phase: "draft" })
-    expect(draft.text).toContain("# 去 AI 味（deslop）")
+    expect(draft.text).toContain("去 AI 味的通用措辞和描写规则集中在当轮《去AI味.md》")
+    expect(draft.text).not.toContain("# 去 AI 味（deslop）")
     expect(draft.text).toContain("图的局部组织与查询路径")
     expect(draft.text).not.toContain("作者承担创作责任")
     const proseDiscuss = await adapter.loadSynopsisDiscussSystemRules({ includeProseRules: true })
@@ -62,36 +71,39 @@ describe("skill selective loading", () => {
       .toContain("# 修订审核规则")
   })
 
-  it("only lists and explicitly loads the two on-demand skills", async () => {
+  it("lists and explicitly loads only the four composition skills", async () => {
     const adapter = new NodePromptResourceAdapter(packageRoot)
-    expect((await adapter.listSkills()).map(({ id }) => id)).toEqual(["edit-draft", "draft-style-review"])
-    for (const id of [...fixedRuleIds, ...passivePromptIds]) {
+    expect((await adapter.listSkills()).map(({ id }) => id)).toEqual(explicitSkills.map(([id]) => id))
+    for (const id of [...fixedRuleIds, ...passivePromptIds, "edit-draft"]) {
       await expect(adapter.loadSkill(id)).rejects.toThrow(`Unknown skill: ${id}`)
     }
+    for (const [id, heading] of explicitSkills) {
+      const skill = await adapter.loadSkill(id, { includeReferences: false })
+      expect(skill).toMatchObject({ skillId: id, includeReferences: false })
+      expect(skill.text).toContain(`【skill:${id}】`)
+      expect(skill.text).toContain(heading)
+      await expect(adapter.loadPrompt(id)).rejects.toThrow(`Unknown passive prompt: ${id}`)
+    }
 
-    const editDraft = await adapter.loadSkill("edit-draft", { includeReferences: false })
-    expect(editDraft.skillId).toBe("edit-draft")
-    expect(editDraft.text).toContain("【skill:edit-draft】")
-    expect(editDraft.text).toContain("去 AI 味提醒")
-    expect(editDraft.text).toContain("自检")
-
+    const draftSkill = await adapter.loadSkill("outline-to-draft")
+    expect(draftSkill.text).toContain("回读新旧接缝")
+    expect(draftSkill.text).toContain("普通 `edit_file` 或专用 `edit_draft`")
+    expect(draftSkill.text).toContain("普通 `write_file` 或专用 `write_draft`")
+    expect(draftSkill.text).toContain("段末是否重述刚写过的动作或反应")
     const review = await adapter.loadSkill("draft-style-review")
-    expect(review.skillId).toBe("draft-style-review")
-    expect(review.text).toContain("【skill:draft-style-review】")
-    expect(review.text).toContain("# 去 AI 味审核")
     expect(review.text).toContain('{"verdict":"pass","issues":[],"ops":[]}')
-    expect(review.text).toContain("每个可安全局部修复的问题都应给出实际替换")
+    expect(review.text).toContain('{"loadSkills":["outline-to-draft"]')
+    expect(review.text).toContain("为可安全局部修复的正文问题提供实际替换")
   })
 
   it("loads only passive prompts in the default packs for each phase", async () => {
     const adapter = new NodePromptResourceAdapter(packageRoot)
-    const explicitBodies = await Promise.all(["edit-draft", "draft-style-review"].map(async (id) => (
+    const explicitBodies = await Promise.all(explicitSkills.map(async ([id]) => (
       (await adapter.loadSkill(id)).text.replace(/^【skill:[^\n]+\n\n---\n\n/u, "").trim()
     )))
     for (const [phase, expected] of [
       ["synopsis_discuss", ["discuss-workflow", "plot-synopsis"]],
-      ["draft", ["outline-to-draft"]],
-      ["settings_extraction", ["settings-revision"]],
+      ["draft", ["formal-draft-writing"]],
     ] as const) {
       expect(defaultPromptIdsForPhase(phase)).toEqual(expected)
       const pack = await adapter.loadDefaultPromptPack(phase)
@@ -103,9 +115,82 @@ describe("skill selective loading", () => {
         expect(pack.text).not.toContain(body)
       }
     }
+    const formalDraftPack = await adapter.loadDefaultPromptPack("draft")
+    expect(formalDraftPack.text).toContain("# 用户要求 + 梗概 + 细纲 → 正文草稿")
+    expect(formalDraftPack.text).toContain("artifact.contentMarkdown")
     const extractionPack = await adapter.loadDefaultPromptPack("settings_extraction")
-    expect(extractionPack.text).toContain("# 设定集修订规则")
-    expect(extractionPack.text).toContain("一主题一文件优先")
+    expect(defaultPromptIdsForPhase("settings_extraction")).toEqual([])
+    expect(extractionPack.text).not.toContain("一主题一文件优先")
+    expect((await adapter.loadSkill("ingestion-settings-extraction", { includeReferences: true })).text)
+      .toContain("一主题一文件优先")
+  })
+
+  it("resolves only the selected ingestion guide and reference through explicit loading", async () => {
+    const adapter = new NodePromptResourceAdapter(packageRoot)
+    const shared = await adapter.loadChapterIngestion()
+    expect(INGESTION_SKILLS).toHaveLength(19)
+    expect(new Set(INGESTION_SKILLS.map(({ phase }) => phase)).size).toBe(INGESTION_SKILLS.length)
+    for (const { id, phase } of INGESTION_SKILLS) {
+      const primary = await adapter.loadSkill(id)
+      const complete = await adapter.loadSkill(id, { includeReferences: true })
+      const phasePrompt = await adapter.loadChapterIngestion(phase)
+      expect(shared.text).not.toContain(id)
+      const doc = ingestionStagePromptDocForPhase(phase)
+      if (doc === undefined) {
+        expect(["revision_review", "semantic_review"]).toContain(phase)
+        expect(phasePrompt).toEqual(shared)
+      } else {
+        expect(phasePrompt.ref).toContain(doc.resourcePath)
+        expect(phasePrompt.text).toContain(`当前入库子阶段 \`${phase}\``)
+        expect(phasePrompt.text).toContain(`\`${id}\``)
+      }
+      expect(phasePrompt.text).not.toContain(`# ${phase}`)
+      expect(complete).toMatchObject({ skillId: id, includeReferences: true })
+      expect(complete.text).toContain(`# ${phase}`)
+      expect(complete.text.length).toBeGreaterThan(primary.text.length)
+      for (const other of INGESTION_SKILLS.filter((item) => item.id !== id)) {
+        expect(phasePrompt.text).not.toContain(`\`${other.id}\``)
+      }
+    }
+  })
+
+  it("loads shared discussion guidance from the editable compose phase sections", async () => {
+    const composePath = "resources/v1/prompt-docs/stages/02-compose.md"
+    const composeOverride = [
+      "<!-- skill:plot-synopsis -->\n旧情节提示\n<!-- /skill:plot-synopsis -->",
+      "<!-- phase:plot-synopsis -->\n情节阶段覆写\n<!-- /phase:plot-synopsis -->",
+      "<!-- skill:discuss-workflow -->\n旧工作流提示\n<!-- /skill:discuss-workflow -->",
+      "<!-- phase:discuss-workflow -->\n讨论阶段覆写\n<!-- /phase:discuss-workflow -->",
+    ].join("\n")
+    const adapter = new NodePromptResourceAdapter(packageRoot, {
+      readOverride: (path) => Promise.resolve(path === composePath ? composeOverride : undefined),
+    })
+    const pack = await adapter.loadDefaultPromptPack("synopsis_discuss")
+    expect(pack.text).toContain("情节阶段覆写")
+    expect(pack.text).toContain("讨论阶段覆写")
+    expect(pack.text).not.toMatch(/旧情节提示|旧工作流提示/u)
+  })
+
+  it("loads the passive book guides from their standalone resources", async () => {
+    const overrides = new Map([
+      ["resources/v1/prompt-docs/stages/02-compose.md", [
+        "<!-- skill:book-cold-start -->\n旧开书段落\n<!-- /skill:book-cold-start -->",
+        "<!-- skill:starsea-writing -->\n旧写作段落\n<!-- /skill:starsea-writing -->",
+      ].join("\n")],
+      ["resources/skills/book-cold-start/SKILL.md", "独立开书资源"],
+      ["resources/skills/starsea-writing/SKILL.md", "独立写作资源"],
+    ])
+    const adapter = new NodePromptResourceAdapter(packageRoot, {
+      readOverride: (path) => Promise.resolve(overrides.get(path)),
+    })
+    const coldStart = await adapter.loadPrompt("book-cold-start")
+    expect(coldStart.text).toContain("【prompt:book-cold-start】")
+    expect(coldStart.text).toContain("独立开书资源")
+    expect(coldStart.text).not.toContain("旧开书段落")
+    const writing = await adapter.loadPrompt("starsea-writing")
+    expect(writing.text).toContain("【prompt:starsea-writing】")
+    expect(writing.text).toContain("独立写作资源")
+    expect(writing.text).not.toContain("旧写作段落")
   })
 
   it("loads the canonical compose phase prompt for synopsis discussion", async () => {
@@ -119,9 +204,22 @@ describe("skill selective loading", () => {
       expect(prompt.ref).toContain("prompt-docs/stages/02-compose.md")
       expect(prompt.text).toContain("创作台构思")
     }
-    expect(phase.text).toContain("本轮只讨论时用普通文本")
+    for (const prompt of [phase, full, edit]) {
+      expect(prompt.text).toContain("本轮只讨论时用普通文本")
+      expect(prompt.text).toContain("显式调用 `load_skill`")
+      for (const [id, heading] of explicitSkills) {
+        expect(prompt.text).toContain(`\`${id}\``)
+        expect(prompt.text).not.toContain(heading)
+      }
+    }
     expect(phase.text).not.toContain("<review-draft-style/>")
     expect(phase.text).not.toContain("完整构思材料齐备后")
+    expect(phase.text).not.toContain("只读写本轮任务所需的材料")
+    expect(review.text).not.toContain("load_skill")
+    for (const [id, heading] of explicitSkills) {
+      expect(review.text).not.toContain(id)
+      expect(review.text).not.toContain(heading)
+    }
     expect(full.text).toContain("完整构思材料齐备后")
     expect(full.text).toContain("完整构思的交稿与去 AI 味审核")
     expect(full.text).toContain("<review-draft-style/>")

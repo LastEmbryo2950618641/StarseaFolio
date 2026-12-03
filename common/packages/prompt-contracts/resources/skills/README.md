@@ -1,6 +1,6 @@
 # Platform skills (scripts)
 
-Skill **bodies** live in `resources/vendor/chinese-webnovel-skills/` and `resources/v1/*-guide.md` (see `src/skill-registry.ts`).
+The four explicitly loaded writing and review skills are registered in `src/skill-registry.ts`. Their canonical bodies are the `SKILL.md` files in `user-to-synopsis/`, `synopsis-to-outline/`, `outline-to-draft/`, and `draft-style-review/`. The host loads writing prompts and vendor references separately.
 
 **Host protocol skill:** `starsea-writing/` — `SKILL.md`, `.folio` ui-state/action schemas, and disk scripts (`settings-write`, `graph-*`, `chapter-publish`, `apply-action`). Codex and StarseaFolio share this pack.
 

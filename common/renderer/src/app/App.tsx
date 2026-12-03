@@ -1922,16 +1922,6 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
         creationDeskSettingsNotice = `AI 选择的规则未能切换：${sent.rejectedCreationDeskRulePaths!.join("、")}。写作设置保持原样。`
       }
       setPendingStagingPromotes(sent.pendingStagingPromotes ?? [])
-      if (sent.workDisplayName !== undefined) {
-        setProject((current) => current === undefined
-          ? current
-          : { ...current, displayName: sent.workDisplayName! })
-        rememberWorkName(project.projectId, sent.workDisplayName)
-      }
-      if (sent.workDescription !== undefined) {
-        const description = sent.workDescription
-        setProject((current) => current === undefined ? current : { ...current, description })
-      }
       if (sent.budgetAdvisory !== undefined) {
         setSynopsisBudgetWarning(sent.budgetAdvisory)
       }
@@ -3559,10 +3549,11 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
           onRenamed={(displayName, description) => {
             setProject((current) => {
               if (current?.projectId !== project.projectId) return current
-              if (current.displayName === displayName && (description === undefined || current.description === description)) return current
-              return { ...current, displayName, ...(description === undefined ? {} : { description }) }
+              const nextDisplayName = displayName ?? current.displayName
+              if (current.displayName === nextDisplayName && (description === undefined || current.description === description)) return current
+              return { ...current, displayName: nextDisplayName, ...(description === undefined ? {} : { description }) }
             })
-            rememberWorkName(project.projectId, displayName)
+            if (displayName !== undefined) rememberWorkName(project.projectId, displayName)
           }}
         />
         <UiTooltip label="配置与切换模型">

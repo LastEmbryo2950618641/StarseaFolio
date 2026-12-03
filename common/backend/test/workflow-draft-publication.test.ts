@@ -4,7 +4,7 @@ import { rm } from "node:fs/promises"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import Database from "better-sqlite3"
-import { PROTOCOL_VERSION, type BackendMethod, type RevisionDraftVersion, type ChapterRevision, type ChapterRevisionReadResult } from "@starseafolio/contracts"
+import { PROTOCOL_VERSION, type BackendMethod, type RevisionDraftVersion, type ChapterRevision, type ChapterRevisionReadResult, type SynopsisConversationSendResult } from "@starseafolio/contracts"
 import type { AIModelPort } from "../src/application/turns/ports/ai-model-port.js"
 import { FakeAiModelAdapter } from "../src/infrastructure/models/fake-ai-model-adapter.js"
 import { serializeVolumePlanningState } from "../src/application/chapters/volume-planning-gate.js"
@@ -501,10 +501,11 @@ describe("workflow drafts and publication", () => {
     }
   }, 30000)
 
-  it.each([false, true])("blocks chapter_workflow when synopsis is empty and honors the no-progress switch (%s)", async (noProgressGuardEnabled) => {
+  it.each([false, true])("returns the chapter_workflow prerequisite error with or without the no-progress guard (%s)", async (noProgressGuardEnabled) => {
     const fake = new FakeAiModelAdapter(randomUUID)
     let discussCalls = 0
     let nestedDraftModelCalls = 0
+    let sawPrerequisiteReceipt = false
     const model: AIModelPort = {
       info: fake.info,
       execute: async (request, options) => {
@@ -512,6 +513,9 @@ describe("workflow drafts and publication", () => {
         const execution = await fake.execute(request, options)
         if (request.phase !== "synopsis_discuss") return execution
         discussCalls += 1
+        sawPrerequisiteReceipt ||= options?.contextMessages?.some((message) => (
+          message.content.includes("chapter_workflow") && message.content.includes("本章必须先完成剧情梗概")
+        )) === true
         const toolRequest = discussCalls === 1
           ? { name: "todo_write", action: "describe" }
           : discussCalls === 2
@@ -523,12 +527,7 @@ describe("workflow drafts and publication", () => {
               ? { name: "chapter_workflow", action: "describe" }
               : discussCalls === 4
                 ? { name: "chapter_workflow", action: "invoke", arguments: JSON.stringify({ userInput: "直接写正文" }) }
-                : discussCalls === 8
-                  ? { name: "todo_write", action: "invoke", arguments: JSON.stringify({
-                      merge: true,
-                      todos: [{ id: "gate", content: "检查正文流程门禁", status: "completed" }],
-                    }) }
-                  : undefined
+                : undefined
         return {
           usage: execution.usage,
           result: {
@@ -561,16 +560,18 @@ describe("workflow drafts and publication", () => {
         creationDesk: { ...settings.creationDesk, chapterWorkflowEnabled: true },
       })
       await call("synopsis.conversation.start")
-      const sent = call("synopsis.conversation.send", {
+      const sent = await call<SynopsisConversationSendResult>("synopsis.conversation.send", {
         message: "直接进入正文推演", noProgressGuardEnabled, maxModelCalls: 12,
       })
-      if (noProgressGuardEnabled) {
-        await expect(sent).rejects.toThrow(/todo_incomplete.*3.*停止/)
-        expect(discussCalls).toBe(7)
-      } else {
-        await expect(sent).resolves.toBeDefined()
-        expect(discussCalls).toBe(9)
-      }
+      const reply = sent.messages.find((message) => message.role === "assistant")
+      expect(reply?.content).toContain("已暂停自动推进")
+      expect(reply?.toolRuns).toContainEqual(expect.objectContaining({
+        name: "chapter_workflow",
+        action: "invoke",
+        status: "failed",
+        resultSummary: expect.stringContaining("本章必须先完成剧情梗概"),
+      }))
+      expect(sawPrerequisiteReceipt).toBe(true)
       expect(nestedDraftModelCalls).toBe(0)
       expect(await call("chapter.draft.list")).toEqual([])
     } finally {

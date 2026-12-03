@@ -4,7 +4,7 @@ import { join } from "node:path"
 
 import { describe, expect, it, vi } from "vitest"
 import { PROTOCOL_VERSION, type SynopsisConversationSendResult } from "@starseafolio/contracts"
-import { synopsisDiscussArtifactSchema, workNamingArtifactSchema } from "@starseafolio/prompt-contracts"
+import { workNamingArtifactSchema } from "@starseafolio/prompt-contracts"
 
 import type { AIModelPort } from "../src/application/turns/ports/ai-model-port.js"
 import { synopsisConversationStreamHub } from "../src/application/chapters/synopsis-conversation-stream-hub.js"
@@ -33,6 +33,8 @@ function metadataModel(captured: Array<{ title?: string; description?: string }>
       return { scope: {}, usage: { inputTokens: 0, outputTokens: 0, latencyMs: 0 } }
     },
     async execute(request, options) {
+      expect(request.phase).not.toBe("work_naming")
+      expect(options?.phasePrompt?.text).not.toContain("【skill:work-metadata】")
       const result = await fake.execute(request, options)
       if (request.phase !== "synopsis_discuss") return result
       if (options?.phasePrompt?.text.includes("独立一行输出 <volume-start/>")) {
@@ -79,47 +81,74 @@ describe("work title and description", () => {
       await expect(invoke(harness, "project.rename", { displayName: "不应写入", description: "字".repeat(301) })).rejects.toThrow()
       expect(await invoke(harness, "project.metadata.read")).toEqual({ displayName: "潮声纪", description: "" })
       expect(workNamingArtifactSchema.safeParse({ displayName: "潮声", description: "字".repeat(301), finalSelfReview: "验证" }).success).toBe(false)
-      expect(synopsisDiscussArtifactSchema.safeParse({ assistantMessage: "简介", workDescription: "字".repeat(301), finalSelfReview: "验证" }).success).toBe(false)
       await invoke(harness, "project.rename", { displayName: "潮声纪", description: "字".repeat(300) })
       expect((await invoke<{ description: string }>(harness, "project.metadata.read")).description).toHaveLength(300)
     })
   })
 
-  it("AI suggestions read the saved introduction without mutating it before apply", async () => {
+  it("loads the same skill for each explicit request and persists only its target", async () => {
+    const fake = new FakeAiModelAdapter(randomUUID)
+    const calls: Array<{ phase: string; input: unknown; prompt?: string }> = []
+    const model: AIModelPort = { execute: async (request, options) => {
+      calls.push({ phase: request.phase, input: request.input, prompt: options?.phasePrompt?.text })
+      const execution = await fake.execute(request, options)
+      return { ...execution, result: { ...execution.result, artifact: {
+        displayName: "海港来信", description: "循着潮汐，他发现旧信并非来自失踪者。", finalSelfReview: "验证",
+      } } }
+    } }
     await withHarness(async (harness) => {
       const runtime = await harness.container.getRuntime(harness.projectId, harness.workspaceRootRef)
-      await runtime.saveWorkDescription("少年在海港追查一封旧信的来历。")
-      const fake = new FakeAiModelAdapter(randomUUID)
-      let context = ""
-      const model: AIModelPort = { execute: async (request, options) => {
-        context = JSON.stringify(request.input)
-        return fake.execute(request, options)
-      } }
-      const suggested = await runtime.createWorkNameSuggestService().suggest({ projectId: harness.projectId, workspaceRootRef: harness.workspaceRootRef, model })
-      expect(context).toContain("少年在海港追查一封旧信的来历。")
-      expect(suggested.description.length).toBeGreaterThan(0)
-      expect(suggested.description.length).toBeLessThanOrEqual(300)
-      expect(await runtime.readWorkDescription()).toBe("少年在海港追查一封旧信的来历。")
-    })
+      const original = "少年在海港追查一封旧信的来历。"
+      await runtime.saveWorkDescription(original)
+      await invoke(harness, "project.metadata.read")
+      await expect(invoke(harness, "project.refreshWorkMetadata", {})).rejects.toThrow()
+      expect(calls).toHaveLength(0)
+
+      expect(await invoke(harness, "project.refreshWorkMetadata", { target: "displayName", historyNames: ["潮声旧录"] }))
+        .toEqual({ target: "displayName", displayName: "海港来信" })
+      expect(calls[0]?.input).toMatchObject({ workNaming: { target: "displayName", currentDescription: original, avoidNames: expect.arrayContaining(["潮声旧录"]) } })
+      expect(readFileSync(join(harness.workspaceRootRef, "设定集/作品简介.md"), "utf8")).toBe(`# 作品简介\n\n${original}\n`)
+
+      const description = "循着潮汐，他发现旧信并非来自失踪者。"
+      expect(await invoke(harness, "project.refreshWorkMetadata", { target: "description" }))
+        .toEqual({ target: "description", description })
+      expect(calls[1]?.input).toMatchObject({ workNaming: { target: "description", currentDisplayName: "海港来信" } })
+      expect(calls.map(({ phase }) => phase)).toEqual(["work_naming", "work_naming"])
+      expect(calls.every(({ prompt }) => prompt?.includes("【skill:work-metadata】"))).toBe(true)
+      expect(await invoke(harness, "project.metadata.read")).toEqual({ displayName: "海港来信", description })
+    }, { model })
   })
 
-  it("saves AI metadata during discussion and injects the latest version next turn", async () => {
+  it("does not write either field if the requested value is missing", async () => {
+    const fake = new FakeAiModelAdapter(randomUUID)
+    const model: AIModelPort = { execute: async (request, options) => {
+      const execution = await fake.execute(request, options)
+      return { ...execution, result: { ...execution.result, artifact: { displayName: "不应写入", finalSelfReview: "验证" } } }
+    } }
+    await withHarness(async (harness) => {
+      await invoke(harness, "project.rename", { displayName: "原书名", description: "原简介。" })
+      await expect(invoke(harness, "project.refreshWorkMetadata", { target: "description" })).rejects.toThrow("未返回书籍简介")
+      expect(await invoke(harness, "project.metadata.read")).toEqual({ displayName: "原书名", description: "原简介。" })
+    }, { model })
+  })
+
+  it("uses metadata as read-only context and ignores unsolicited writes during discussion", async () => {
     const captured: Array<{ title?: string; description?: string }> = []
     await withHarness(async (harness) => {
       await prepareChapterPlanning(harness)
       await invoke(harness, "project.rename", { displayName: "潮声纪", description: "最初的海港故事。" })
       await invoke(harness, "synopsis.conversation.start")
       const sent = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.send", { message: "根据现有剧情调整标题与作品简介，先不推进章节。" })
-      expect(sent.workDescription).toBe("少年循着一封旧信追查失踪者，在海港的风雨中寻找真相。")
-      expect(sent.workDisplayName).toBe("潮声未歇")
+      expect(sent).not.toHaveProperty("workDescription")
+      expect(sent).not.toHaveProperty("workDisplayName")
       expect(captured[0]).toEqual({ title: "潮声纪", description: "最初的海港故事。" })
       await invoke(harness, "synopsis.conversation.send", { message: "继续讨论人物，先不推进章节。" })
-      expect(captured.at(-1)).toEqual({ title: "潮声未歇", description: sent.workDescription })
-      expect(await invoke(harness, "project.metadata.read")).toEqual({ displayName: "潮声未歇", description: sent.workDescription })
+      expect(captured.at(-1)).toEqual({ title: "潮声纪", description: "最初的海港故事。" })
+      expect(await invoke(harness, "project.metadata.read")).toEqual({ displayName: "潮声纪", description: "最初的海港故事。" })
     }, { model: metadataModel(captured) })
   })
 
-  it("exposes and saves metadata in protagonist setup questions too", async () => {
+  it("keeps metadata unchanged during protagonist setup", async () => {
     const captured: Array<{ title?: string; description?: string }> = []
     await withHarness(async (harness) => {
       await invoke(harness, "project.rename", { displayName: "潮声纪", description: "海港少年。" })
@@ -128,12 +157,13 @@ describe("work title and description", () => {
       expect(boundary.autoContinue?.message).toBe("开始第一卷。")
       const sent = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.send", { message: "先讨论主角，顺便根据构思调整书名和简介。" })
       expect(captured[0]).toEqual({ title: "潮声纪", description: "海港少年。" })
-      expect(sent.workDescription).toBe("少年循着一封旧信追查失踪者，在海港的风雨中寻找真相。")
-      expect(await invoke(harness, "project.metadata.read")).toEqual({ displayName: "潮声未歇", description: sent.workDescription })
+      expect(sent).not.toHaveProperty("workDescription")
+      expect(sent).not.toHaveProperty("workDisplayName")
+      expect(await invoke(harness, "project.metadata.read")).toEqual({ displayName: "潮声纪", description: "海港少年。" })
     }, { model: metadataModel(captured), creativeSetupReady: false })
   })
 
-  it("updates the introduction after a completed chapter hands back to discussion", async () => {
+  it("does not update metadata after a completed chapter hands back to discussion", async () => {
     const captured: Array<{ title?: string; description?: string }> = []
     await withHarness(async (harness) => {
       await prepareChapterPlanning(harness)
@@ -149,7 +179,7 @@ describe("work title and description", () => {
           chapterHeading: "第一章 来信", bodyDigest: "少年在海港找到了失踪者留下的第二封信。", outlineNotes: [], createdAtMs: Date.now() },
       })
       expect(captured[0]).toEqual({ title: "潮声纪", description: "章节推进之前的简介。" })
-      expect(await runtime.readWorkDescription()).toBe("少年循着一封旧信追查失踪者，在海港的风雨中寻找真相。")
+      expect(await invoke(harness, "project.metadata.read")).toEqual({ displayName: "潮声纪", description: "章节推进之前的简介。" })
     })
   })
 })

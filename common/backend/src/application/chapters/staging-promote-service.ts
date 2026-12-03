@@ -5,7 +5,7 @@ import type {
   SynopsisStagingPromoteProposal,
   SynopsisStagingPromoteWrite,
 } from "@starseafolio/contracts"
-import { assertWorkspaceMutationAllowed } from "../../core/index.js"
+import { assertWorkspaceMutationAllowed, isWorkIntroductionPath } from "../../core/index.js"
 import type { WorkspacePort } from "../workspace/index.js"
 import type { DeductionGoalsService } from "./deduction-goals-service.js"
 import type { SettingsLineageService } from "../settings/settings-lineage-service.js"
@@ -49,8 +49,10 @@ export class StagingPromoteService {
     settingsWrites: readonly SynopsisStagingPromoteWrite[]
     goalProposals?: readonly Readonly<{ payload: GoalProposalPayload; reason?: string }>[]
     reason?: string
-  }>): Promise<SynopsisStagingPromoteProposal> {
-    for (const write of input.settingsWrites) {
+  }>): Promise<SynopsisStagingPromoteProposal | undefined> {
+    const settingsWrites = input.settingsWrites.filter((write) => !isWorkIntroductionPath(write.relativePath))
+    if (settingsWrites.length === 0 && !input.goalProposals?.length) return undefined
+    for (const write of settingsWrites) {
       assertWorkspaceMutationAllowed(write.relativePath, "file", "user")
     }
     const proposal: SynopsisStagingPromoteProposal = {
@@ -58,7 +60,7 @@ export class StagingPromoteService {
       projectId: input.projectId,
       sessionId: input.sessionId,
       status: "pending",
-      settingsWrites: [...input.settingsWrites],
+      settingsWrites,
       ...(input.goalProposals === undefined || input.goalProposals.length === 0
         ? {}
         : { goalProposals: input.goalProposals.map((item) => ({
@@ -91,7 +93,12 @@ export class StagingPromoteService {
       const causingChapterSequence = this.dependencies.resolveSessionChapterSequence === undefined
         ? undefined
         : await this.dependencies.resolveSessionChapterSequence(proposal.sessionId)
-      for (const write of proposal.settingsWrites) {
+      const settingsWrites = proposal.settingsWrites.filter((write) => !isWorkIntroductionPath(write.relativePath))
+      if (settingsWrites.length === 0 && !proposal.goalProposals?.length) {
+        await this.dependencies.proposals.resolve(proposalId, "rejected", nowMs)
+        continue
+      }
+      for (const write of settingsWrites) {
         assertWorkspaceMutationAllowed(write.relativePath, "file", "user")
         await this.dependencies.workspace.saveUserMarkdown(
           input.workspaceRootRef,
@@ -130,7 +137,7 @@ export class StagingPromoteService {
       }
       await this.markStagingEntriesSettled({
         workspaceRootRef: input.workspaceRootRef,
-        entryIds: proposal.settingsWrites.map((write) => write.entryId),
+        entryIds: settingsWrites.map((write) => write.entryId),
         nowMs,
       })
       await this.dependencies.proposals.resolve(proposalId, "approved", nowMs)

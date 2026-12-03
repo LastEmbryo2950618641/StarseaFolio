@@ -16,8 +16,6 @@ describe("workspace tree labels", () => {
       expect(label.length).toBeGreaterThan(0)
     }
     expect(workspaceTreeLabel("世界推演规则/基础规则/base-rules.md", "base-rules.md")).toBe("基础规则")
-    expect(workspaceTreeLabel("世界推演规则/基础规则/outline-to-draft-guide.md", "outline-to-draft-guide.md"))
-      .toBe("细纲→正文草稿")
     expect(workspaceTreeLabel("世界推演规则/基础规则/batch-volume-deduction-plan.md", "batch-volume-deduction-plan.md"))
       .toBe("整卷推演规划")
   })
@@ -25,6 +23,15 @@ describe("workspace tree labels", () => {
   it("keeps the real file name for unmapped files", () => {
     expect(workspaceTreeLabel("设定集/人物/林照.md", "林照.md")).toBe("林照.md")
     expect(workspaceTreeLabel("世界推演规则/总览.md", "总览.md")).toBe("总览.md")
+  })
+
+  it("keeps the Chinese display labels for existing legacy skill mirrors", () => {
+    expect(workspaceTreeLabel("世界推演规则/基础规则/user-to-synopsis-guide.md", "user-to-synopsis-guide.md"))
+      .toBe("用户要求→梗概")
+    expect(workspaceTreeLabel("世界推演规则/基础规则/synopsis-to-outline-guide.md", "synopsis-to-outline-guide.md"))
+      .toBe("梗概→细纲")
+    expect(workspaceTreeLabel("世界推演规则/基础规则/outline-to-draft-guide.md", "outline-to-draft-guide.md"))
+      .toBe("细纲→正文草稿")
   })
 
   it("renders new prompt-document labels and keeps the real name in the hover title", () => {
@@ -42,6 +49,24 @@ describe("workspace tree labels", () => {
     }))
     expect(html).toContain(">01-世界与基础规则.md</span>")
     expect(html).toContain("写作基调.md（系统）".replace("写作基调.md", "01-世界与基础规则.md"))
+  })
+
+  it("renders a separate editable file and phase badge for each ingestion stage", () => {
+    const directory = "提示词/基础规则/阶段提示词"
+    const stages = ["抽取并写入设定", "风格抽取与融合", "准备修订与证据", "分析依赖与影响",
+      "生成图变更", "独立审核与查询验证", "更新推演前沿", "校验并提交"]
+    const files = stages.map((label, index) => `${String(index + 5).padStart(2, "0")}-${label}.md`)
+    const html = renderToStaticMarkup(React.createElement(WorkspaceTree, {
+      entries: files.map((name) => ({ path: `${directory}/${name}`, kind: "file" as const })),
+      selectedPath: `${directory}/${files[0]}`,
+      onSelect: () => {},
+      onSelectLineage: () => {},
+      onRefresh: () => {},
+    }))
+    for (const [index, label] of stages.entries()) {
+      expect(html).toContain(`${files[index]}（${label}）`)
+      expect(html).toContain(`class="tree-row-virtual-badge">${label}</span>`)
+    }
   })
 
   it("resolves the Chinese compose prompt path without adding a line suffix", () => {

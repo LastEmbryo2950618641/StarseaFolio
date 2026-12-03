@@ -15,6 +15,12 @@ function chapterFileWrite(path: string, content: string): string {
   return `<tool-request>\nname: write_file\naction: invoke\narguments: ${JSON.stringify({ path, content })}\n</tool-request>`
 }
 
+function loadSkillRequest(skillId?: string): string {
+  return skillId === undefined
+    ? "<tool-request>\nname: load_skill\naction: describe\n</tool-request>"
+    : `<tool-request>\nname: load_skill\naction: invoke\narguments: ${JSON.stringify({ skillId })}\n</tool-request>`
+}
+
 function chapterPlanningPaths(harness: ChapterHarness): [string, string] {
   const database = new Database(join(harness.applicationDataRoot, "projects", harness.projectId, "project.sqlite"))
   try {
@@ -27,17 +33,13 @@ function chapterPlanningPaths(harness: ChapterHarness): [string, string] {
   }
 }
 
-/** discuss 基础包 = 三个阶段共用的指南；其余 prompt 由 service 按本轮动作注入 phasePrompt。 */
 const BASE_DISCUSS_PROMPT_IDS = ["discuss-workflow", "plot-synopsis"] as const
-const DRAFT_STYLE_MARKERS = ["【skill:starsea-writing】", "《去 AI 味与写作声音》"] as const
-const STAGE_ONLY_PROMPT_IDS = [
-  "user-to-synopsis",
-  "synopsis-to-outline",
-  "book-cold-start",
-  "settings-revision",
-  "outline-to-draft",
+const WRITING_SKILL_HEADINGS = [
+  ["user-to-synopsis", "# 梗概写作与编辑"],
+  ["synopsis-to-outline", "# 细纲写作与编辑"],
+  ["outline-to-draft", "# 草稿写作与编辑"],
+  ["draft-style-review", "# 去 AI 味审核"],
 ] as const
-const DRAFT_GUIDE_HEADER = "【prompt:outline-to-draft】"
 
 const synopsis = "# 第一章 雨夜旧站台 剧情梗概\n\n林烬在末班车广播响起前，必须决定是否追查失踪者的线索。"
 const outline = "# 第一章 雨夜旧站台 剧情细纲\n\n- 章定位：雨夜站台的选择。\n- 分场：广播响起、车票、回头。\n"
@@ -45,6 +47,7 @@ const outline = "# 第一章 雨夜旧站台 剧情细纲\n\n- 章定位：雨�
 type DiscussCapture = Readonly<{
   phasePromptText: string
   phasePromptDigest: string
+  includeProseRules: boolean
   contextMessages: readonly Readonly<{ role: string; kind: string; content: string }>[]
 }>
 
@@ -70,6 +73,7 @@ function createDiscussModel(input: Readonly<{
       input.captures.push({
         phasePromptText: options?.phasePrompt?.text ?? "",
         phasePromptDigest: options?.phasePrompt?.digest ?? "",
+        includeProseRules: options?.includeProseRules === true,
         contextMessages: (options?.contextMessages ?? []).map((message) => ({
           role: message.role,
           kind: message.kind,
@@ -139,26 +143,16 @@ function expectBasePromptPack(capture: DiscussCapture): void {
     expect(pack).toContain(`【prompt:${promptId}】`)
   }
   expect(pack.match(/【prompt:[a-z0-9-]+】/gu)).toHaveLength(BASE_DISCUSS_PROMPT_IDS.length)
-  for (const promptId of STAGE_ONLY_PROMPT_IDS) {
-    expect(pack).not.toContain(`【prompt:${promptId}】`)
-  }
 }
 
-function expectPhasePromptIds(harness: ChapterHarness, capture: DiscussCapture, expected: readonly string[]): void {
-  for (const promptId of expected) {
-    expect(capture.phasePromptText).toContain(`【prompt:${promptId}】`)
-    expect(capture.phasePromptText.match(new RegExp(`【prompt:${promptId}】`, "gu"))).toHaveLength(1)
-  }
-  for (const promptId of STAGE_ONLY_PROMPT_IDS) {
-    if (expected.includes(promptId)) continue
-    expect(capture.phasePromptText).not.toContain(`【prompt:${promptId}】`)
+function expectNoWritingSkillBodies(capture: DiscussCapture): void {
+  const visibleText = [capture.phasePromptText, ...capture.contextMessages.map(({ content }) => content)].join("\n")
+  for (const [id, heading] of WRITING_SKILL_HEADINGS) {
+    expect(visibleText).not.toContain(`【prompt:${id}】`)
+    expect(visibleText).not.toContain(`【skill:${id}】`)
+    expect(visibleText).not.toContain(heading)
   }
   expect(capture.phasePromptDigest).toBe(digest(capture.phasePromptText))
-  // 草稿指南单独附加；其余条件提示只活在本轮 phasePrompt。
-  for (const promptId of STAGE_ONLY_PROMPT_IDS) {
-    if (promptId === "outline-to-draft") continue
-    expect(countPersistedContextMatches(harness, `【prompt:${promptId}】`), promptId).toBe(0)
-  }
 }
 
 function countPersistedContextMatches(harness: ChapterHarness, needle: string): number {
@@ -219,7 +213,7 @@ describe("discuss stage prompt injection", () => {
     }
   })
 
-  it("keeps the default pack at the shared prompts and adds only stage prompts to the turn", async () => {
+  it("keeps the default pack at the shared discussion prompts", async () => {
     const captures: DiscussCapture[] = []
     const model = createDiscussModel({ captures })
     const harness = await openChapterHarness("Discuss base prompt pack", { model })
@@ -229,9 +223,7 @@ describe("discuss stage prompt injection", () => {
       const capture = captures[0]
       expect(capture).toBeDefined()
       expectBasePromptPack(capture!)
-      expectPhasePromptIds(harness, capture!, [])
-      expect(capture!.contextMessages.filter((message) => message.content.startsWith(DRAFT_GUIDE_HEADER)))
-        .toHaveLength(0)
+      expectNoWritingSkillBodies(capture!)
       expect(capture!.contextMessages.map((message) => message.content).join("\n"))
         .not.toContain("《去 AI 味与写作声音》")
     } finally {
@@ -240,7 +232,7 @@ describe("discuss stage prompt injection", () => {
     }
   })
 
-  it("injects user-to-synopsis when the synopsis is missing", async () => {
+  it("does not inject the synopsis-writing skill when the synopsis is missing", async () => {
     const captures: DiscussCapture[] = []
     const model = createDiscussModel({ captures })
     const harness = await openChapterHarness("Discuss missing synopsis prompt", { model })
@@ -250,7 +242,7 @@ describe("discuss stage prompt injection", () => {
       const capture = captures[0]
       expect(capture).toBeDefined()
       expectBasePromptPack(capture!)
-      expectPhasePromptIds(harness, capture!, ["user-to-synopsis"])
+      expectNoWritingSkillBodies(capture!)
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })
@@ -276,8 +268,8 @@ describe("discuss stage prompt injection", () => {
       const capture = captures[0]
       expect(capture).toBeDefined()
       expectBasePromptPack(capture!)
-      expectPhasePromptIds(harness, capture!, ["user-to-synopsis"])
-      expect(capture!.contextMessages.filter((message) => message.content.startsWith(DRAFT_GUIDE_HEADER))).toHaveLength(0)
+      expectNoWritingSkillBodies(capture!)
+      expect(capture!.contextMessages.map(({ content }) => content).join("\n")).not.toContain("《去 AI 味与写作声音》")
       expect(result.appendedDraft).toBeUndefined()
       expect(readFileSync(join(harness.workspaceRootRef, synopsisPath), "utf8")).toContain("他决意追查，赶上了末班车。")
     } finally {
@@ -286,7 +278,7 @@ describe("discuss stage prompt injection", () => {
     }
   })
 
-  it("injects synopsis-to-outline when the outline is missing but the synopsis is valid", async () => {
+  it("does not inject the outline-writing skill when the outline is missing", async () => {
     const captures: DiscussCapture[] = []
     const model = createDiscussModel({ captures })
     const harness = await openChapterHarness("Discuss missing outline prompt", { model })
@@ -306,14 +298,14 @@ describe("discuss stage prompt injection", () => {
       const capture = captures[0]
       expect(capture).toBeDefined()
       expectBasePromptPack(capture!)
-      expectPhasePromptIds(harness, capture!, ["synopsis-to-outline"])
+      expectNoWritingSkillBodies(capture!)
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })
     }
   })
 
-  it("injects synopsis-to-outline when the router authorizes an outline write", async () => {
+  it("offers the outline skill without injecting its body when an outline write is authorized", async () => {
     const captures: DiscussCapture[] = []
     const model = createDiscussModel({
       captures,
@@ -329,45 +321,72 @@ describe("discuss stage prompt injection", () => {
       const capture = captures[0]
       expect(capture).toBeDefined()
       expectBasePromptPack(capture!)
-      expectPhasePromptIds(harness, capture!, ["synopsis-to-outline"])
+      expectNoWritingSkillBodies(capture!)
+      expect(capture!.phasePromptText).toContain("写改细纲用 `synopsis-to-outline`")
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })
     }
   })
 
-  it("loads draft rules only during an authorized draft write, not subsequent ordinary discussion", async () => {
+  it("loads the draft skill explicitly and keeps its receipt and prose rules in the invoking turn", async () => {
     const captures: DiscussCapture[] = []
-    let turn = 0
+    const modelReplies = [
+      loadSkillRequest(),
+      loadSkillRequest("edit-draft"),
+      loadSkillRequest("outline-to-draft"),
+      loadSkillRequest("outline-to-draft"),
+      "已核对正文写作方式。",
+      "我们可以先讨论这个开场的节奏。",
+    ]
     const model = createDiscussModel({
       captures,
-      classifyScope: () => turn++ === 0 ? ({ draft: "write" }) : ({}),
-      artifact: () => ({
-        assistantMessage: captures.length === 1
-          ? `${COMPOSE_TAGS.draftStart}\n# 第一章 雨夜旧站台\n\n广播响了三遍。林烬把车票按在掌心里，最后没有回头。\n${COMPOSE_TAGS.draftEnd}`
-          : "我们可以先讨论这个开场的节奏。",
-      }),
+      classifyScope: (message) => message.includes("先读草稿指南") ? { draft: "write" } : {},
+      artifact: () => ({ assistantMessage: modelReplies[captures.length - 1] ?? "已处理。" }),
     })
     const harness = await openChapterHarness("Discuss draft write prompts", { model })
     try {
       await prepareChapterPlanning(harness)
-      await send(harness, "按细纲写一版正文。")
+      await send(harness, "先读草稿指南，准备按细纲写一版正文。")
+      expect(captures).toHaveLength(5)
+      const [initial, afterDescribe, afterInvalidId, afterLoad, afterDuplicate] = captures as [DiscussCapture, DiscussCapture, DiscussCapture, DiscussCapture, DiscussCapture]
+      for (const capture of captures) expectBasePromptPack(capture)
+      for (const capture of [initial, afterDescribe, afterInvalidId]) {
+        expectNoWritingSkillBodies(capture)
+        expect(capture.includeProseRules).toBe(false)
+      }
+      expect(initial.phasePromptText).toContain("新写、续写或修订草稿用 `outline-to-draft`")
+      const catalogReceipt = afterDescribe.contextMessages.find(({ content }) => content.startsWith('{"protocol":"synopsis-tools-v1","name":"load_skill","action":"describe"'))
+      expect(JSON.parse(catalogReceipt!.content) as unknown).toMatchObject({
+        status: "described",
+        skills: WRITING_SKILL_HEADINGS.map(([id]) => ({ id })),
+      })
+      const errorReceipt = afterInvalidId.contextMessages.find(({ content }) => content.startsWith('{"protocol":"synopsis-tools-v1","name":"load_skill","action":"invoke"'))
+      expect(JSON.parse(errorReceipt!.content) as unknown).toMatchObject({
+        status: "error", code: "skill_not_available", message: "当前创作台没有提供此 Skill。",
+      })
+      const skillReceipt = afterLoad.contextMessages.find(({ content }) => content.startsWith('{"protocol":"synopsis-skills-v1"'))
+      expect(skillReceipt).toMatchObject({ role: "system", kind: "phase_instruction" })
+      expect(JSON.parse(skillReceipt!.content) as unknown).toMatchObject({
+        status: "skill_loaded", skillId: "outline-to-draft",
+        result: { text: expect.stringContaining("【skill:outline-to-draft】") },
+      })
+      expect(skillReceipt!.content).toContain("# 草稿写作与编辑")
+      expect(afterLoad.includeProseRules).toBe(true)
+      expect(afterDuplicate.includeProseRules).toBe(true)
+      expect(afterDuplicate.contextMessages.filter(({ content }) => content.includes("# 草稿写作与编辑"))).toHaveLength(1)
+      expect(afterDuplicate.contextMessages.some(({ content }) => content.includes('"status":"skill_already_loaded","skillId":"outline-to-draft"'))).toBe(true)
+      expect(countPersistedContextMatches(harness, '"status":"skill_loaded"')).toBe(1)
+
       await send(harness, "先普通讨论，不要写正文。")
-      const [authorizedCapture, ordinaryCapture] = captures
-      expect(authorizedCapture).toBeDefined()
-      expectBasePromptPack(authorizedCapture!)
-      expectPhasePromptIds(harness, authorizedCapture!, [])
-      expect(authorizedCapture!.phasePromptText).not.toContain("【prompt:outline-to-draft】")
-      expect(authorizedCapture!.contextMessages.filter((message) => message.content.startsWith(DRAFT_GUIDE_HEADER)))
-        .toHaveLength(1)
-      expect(ordinaryCapture).toBeDefined()
-      expectBasePromptPack(ordinaryCapture!)
-      expect(ordinaryCapture!.contextMessages.filter((message) => message.content.startsWith(DRAFT_GUIDE_HEADER)))
-        .toHaveLength(0)
-      expect(ordinaryCapture!.contextMessages.map((message) => message.content).join("\n"))
-        .not.toContain("《去 AI 味与写作声音》")
-      expect(ordinaryCapture!.contextMessages.map((message) => message.content).join("\n"))
-        .not.toContain("【skill:starsea-writing】")
+      const nextTurn = captures.at(5)!
+      expectBasePromptPack(nextTurn)
+      expectNoWritingSkillBodies(nextTurn)
+      const nextTurnText = nextTurn.contextMessages.map(({ content }) => content).join("\n")
+      expect(nextTurnText).not.toContain('"status":"skill_loaded"')
+      expect(nextTurn.includeProseRules).toBe(false)
+      expect(nextTurnText).not.toContain("《去 AI 味与写作声音》")
+      expect(nextTurnText).not.toContain("【skill:starsea-writing】")
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })
@@ -383,6 +402,7 @@ describe("discuss stage prompt injection", () => {
         captures.push({
           phasePromptText: options?.phasePrompt?.text ?? "",
           phasePromptDigest: options?.phasePrompt?.digest ?? "",
+          includeProseRules: options?.includeProseRules === true,
           contextMessages: (options?.contextMessages ?? []).map((message) => ({
             role: message.role,
             kind: message.kind,
@@ -401,7 +421,9 @@ describe("discuss stage prompt injection", () => {
       const capture = captures.find((item) => item.phasePromptText.includes("【prompt:book-cold-start】"))
       expect(capture).toBeDefined()
       expectBasePromptPack(capture!)
-      expectPhasePromptIds(harness, capture!, ["book-cold-start"])
+      expectNoWritingSkillBodies(capture!)
+      expect(capture!.phasePromptText.match(/【prompt:book-cold-start】/gu)).toHaveLength(1)
+      expect(countPersistedContextMatches(harness, "【prompt:book-cold-start】")).toBe(0)
     } finally {
       await harness.container.close()
       rmSync(harness.root, { recursive: true, force: true })

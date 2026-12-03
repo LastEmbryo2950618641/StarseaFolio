@@ -6,6 +6,7 @@ import type {
   VisibleModelContextMessage,
 } from "@starseafolio/contracts"
 import { characterUpdateSchema, conversationArchiveQuerySchema, type CharacterUpdate } from "@starseafolio/contracts"
+import { listPlatformSkills, resolveSkillDefinition } from "@starseafolio/prompt-contracts"
 import { renderRuntimePrompt } from "../../core/runtime-prompt.js"
 import type { AIModelPort } from "../turns/ports/ai-model-port.js"
 import type { SynopsisBashResult } from "./synopsis-host-bash.js"
@@ -133,14 +134,6 @@ export type SynopsisRenameChapterResult = Readonly<{
   synopsisPath: string
   notices: readonly string[]
 }>
-export type SynopsisUpdateWorkMetadataInput = SynopsisToolContext & Readonly<{
-  title?: string
-  description?: string
-}>
-export type SynopsisUpdateWorkMetadataResult = Readonly<{
-  workDisplayName?: string
-  workDescription?: string
-}>
 export type SynopsisEditDraftOp = Readonly<{ oldText: string; newText: string }>
 export type SynopsisEditDraftInput = SynopsisToolContext & Readonly<{
   ops: readonly SynopsisEditDraftOp[]
@@ -214,7 +207,6 @@ export type SynopsisWorkflowToolCallbacks = Readonly<{
   }>
   updateCharacter?: (input: SynopsisToolContext & { update: CharacterUpdate }) => Promise<{ relativePath: string; content: string }>
   renameChapter?: (input: SynopsisRenameChapterInput) => Promise<SynopsisRenameChapterResult>
-  updateWorkMetadata?: (input: SynopsisUpdateWorkMetadataInput) => Promise<SynopsisUpdateWorkMetadataResult>
   writeSynopsis?: (input: SynopsisWriteSynopsisInput) => Promise<SynopsisWriteSynopsisResult>
   writeOutline?: (input: SynopsisWriteOutlineInput) => Promise<SynopsisWriteOutlineResult>
   writeDraft?: (input: SynopsisWriteDraftInput) => Promise<SynopsisWriteDraftResult>
@@ -236,7 +228,6 @@ export type SynopsisToolName =
   | SynopsisChapterFileToolName
   | "character_update"
   | "rename_chapter"
-  | "update_work_metadata"
   | "write_synopsis"
   | "write_outline"
   | "write_draft"
@@ -303,13 +294,6 @@ const descriptions = {
       title: renderRuntimePrompt("discuss-tools", "rename-chapter-parameter-title"),
     },
     writingGuide: renderRuntimePrompt("discuss-tools", "rename-chapter-guide"),
-  },
-  update_work_metadata: {
-    parameters: {
-      title: renderRuntimePrompt("discuss-tools", "update-work-metadata-parameter-title"),
-      description: renderRuntimePrompt("discuss-tools", "update-work-metadata-parameter-description"),
-    },
-    writingGuide: renderRuntimePrompt("discuss-tools", "update-work-metadata-guide"),
   },
   write_synopsis: {
     parameters: {
@@ -439,9 +423,6 @@ function callbackForTool(
 ): ((input: never) => Promise<unknown>) | undefined {
   if (name === "character_update") return callbacks.updateCharacter
   if (name === "rename_chapter") return callbacks.renameChapter as ((input: never) => Promise<unknown>) | undefined
-  if (name === "update_work_metadata") {
-    return callbacks.updateWorkMetadata as ((input: never) => Promise<unknown>) | undefined
-  }
   if (name === "write_synopsis") return callbacks.writeSynopsis as ((input: never) => Promise<unknown>) | undefined
   if (name === "write_outline") return callbacks.writeOutline as ((input: never) => Promise<unknown>) | undefined
   if (name === "write_draft") return callbacks.writeDraft as ((input: never) => Promise<unknown>) | undefined
@@ -496,28 +477,23 @@ export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, ar
         definition: renderRuntimePrompt("discuss-tools", "rename-chapter-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "rename-chapter-scenario"),
       }]),
-      ...(callbacks.updateWorkMetadata === undefined ? [] : [{
-        name: "update_work_metadata", displayName: "作品元数据",
-        definition: renderRuntimePrompt("discuss-tools", "update-work-metadata-definition"),
-        scenario: renderRuntimePrompt("discuss-tools", "update-work-metadata-scenario"),
-      }]),
       ...chapterFileTools,
-      ...(callbacks.chapterFiles !== undefined || callbacks.writeSynopsis === undefined ? [] : [{
+      ...(callbacks.writeSynopsis === undefined ? [] : [{
         name: "write_synopsis", displayName: "写入梗概",
         definition: renderRuntimePrompt("discuss-tools", "write-synopsis-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "write-synopsis-scenario"),
       }]),
-      ...(callbacks.chapterFiles !== undefined || callbacks.writeOutline === undefined ? [] : [{
+      ...(callbacks.writeOutline === undefined ? [] : [{
         name: "write_outline", displayName: "写入细纲",
         definition: renderRuntimePrompt("discuss-tools", "write-outline-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "write-outline-scenario"),
       }]),
-      ...(callbacks.chapterFiles !== undefined || callbacks.writeDraft === undefined ? [] : [{
+      ...(callbacks.writeDraft === undefined ? [] : [{
         name: "write_draft", displayName: "写入草稿",
         definition: renderRuntimePrompt("discuss-tools", "write-draft-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "write-draft-scenario"),
       }]),
-      ...(callbacks.chapterFiles !== undefined || callbacks.editDraft === undefined ? [] : [{
+      ...(callbacks.editDraft === undefined ? [] : [{
         name: "edit_draft", displayName: "草稿局部修订",
         definition: renderRuntimePrompt("discuss-tools", "edit-draft-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "edit-draft-scenario"),
@@ -772,6 +748,7 @@ export async function executeSynopsisTool(input: Readonly<{
   context: SynopsisToolContext
   callbacks: SynopsisWorkflowToolCallbacks
   visibleMessages: readonly VisibleModelContextMessage[]
+  contextSequenceBeforeTurn?: number
   listDrafts: () => Promise<readonly SynopsisDraftReference[]>
   /** False until the user confirms the draft. Host publication does not use this tool. */
   allowPublish?: boolean
@@ -790,6 +767,7 @@ export async function executeSynopsisTool(input: Readonly<{
     if (request.action === "describe") {
       return { ...envelope, status: "described", ...descriptions[request.name],
         ...(isChapterFileTool(request.name) ? { files: chapterFilesForTool(request.name, callbacks) } : {}),
+        ...(request.name === "load_skill" ? { skills: listPlatformSkills().map(({ id, name, summary }) => ({ id, name, summary })) } : {}),
         ...(request.name === "publish_draft" ? { drafts: await input.listDrafts() } : {}) }
     }
     if (isChapterFileTool(request.name)) {
@@ -821,29 +799,6 @@ export async function executeSynopsisTool(input: Readonly<{
       const result = await callbacks.renameChapter({ ...context, title: requiredText(args, "title") })
       context.signal?.throwIfAborted()
       return { ...envelope, status: "chapter_renamed", result }
-    }
-    if (request.name === "update_work_metadata") {
-      const args = parseArguments(request.arguments, ["title", "description"])
-      if (callbacks.updateWorkMetadata === undefined) throw new Error("作品元数据工具不可用")
-      const title = args.title === undefined ? undefined : requiredText(args, "title")
-      const description = args.description === undefined
-        ? undefined
-        : (typeof args.description === "string" ? args.description.replaceAll("\r\n", "\n") : (() => {
-          throw new Error("description 必须为字符串")
-        })())
-      if (title === undefined && description === undefined) {
-        throw new Error("须提供 title 或 description 至少一个")
-      }
-      if (description !== undefined && description.trim().length > 300) {
-        throw new Error("作品简介最多 300 字")
-      }
-      const result = await callbacks.updateWorkMetadata({
-        ...context,
-        ...(title === undefined ? {} : { title }),
-        ...(description === undefined ? {} : { description }),
-      })
-      context.signal?.throwIfAborted()
-      return { ...envelope, status: "work_metadata_updated", result }
     }
     if (request.name === "write_synopsis") {
       if (callbacks.writeSynopsis === undefined) throw new Error("写入梗概工具不可用")
@@ -972,6 +927,32 @@ export async function executeSynopsisTool(input: Readonly<{
       const includeReferences = args.includeReferences === undefined
         ? false
         : requiredBoolean(args, "includeReferences")
+      const contextSequenceBeforeTurn = input.contextSequenceBeforeTurn
+      if (!listPlatformSkills().some((skill) => skill.id === skillId)) {
+        return { ...envelope, status: "error", code: "skill_not_available", message: "当前创作台没有提供此 Skill。" }
+      }
+      const hasReferences = (resolveSkillDefinition(skillId)?.referenceResources.length ?? 0) > 0
+      if (contextSequenceBeforeTurn !== undefined) {
+        const prior = input.visibleMessages.find((message) => {
+          if (message.sequence <= contextSequenceBeforeTurn || message.role !== "system"
+            || message.kind !== "phase_instruction" || !message.content.startsWith('{"protocol":"synopsis-skills-v1"')) return false
+          try {
+            const receipt = JSON.parse(message.content) as {
+              status?: string
+              skillId?: string
+              result?: { text?: string; includeReferences?: boolean }
+            }
+            return receipt.status === "skill_loaded" && receipt.skillId === skillId
+              && typeof receipt.result?.text === "string" && receipt.result.text.length > 0
+              && (!includeReferences || !hasReferences || receipt.result.includeReferences === true)
+          } catch {
+            return false
+          }
+        })
+        if (prior !== undefined) {
+          return { ...envelope, status: "skill_already_loaded", skillId }
+        }
+      }
       const result = await callbacks.loadSkill!({
         ...context,
         skillId,

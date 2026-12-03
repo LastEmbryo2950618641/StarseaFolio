@@ -51,8 +51,9 @@ type DiscussCall = Readonly<{
   context: string
   materials: TurnPhaseInput["synopsisDiscuss"]
   authorMessage: string | null | undefined
+  discussToolNames: readonly string[] | undefined
 }>
-type PhaseCall = Readonly<{ phase: string; prompt: string }>
+type PhaseCall = Readonly<{ phase: string; prompt: string; systemRules: string; skillId: string | undefined }>
 
 /**
  * Scripted synopsis_discuss model. Non-discuss phases delegate to the deterministic fake so
@@ -81,7 +82,12 @@ function createPreciseModel(input: Readonly<{
     }),
     async execute(request, options) {
       if (request.phase !== "synopsis_discuss") {
-        input.phaseCalls?.push({ phase: request.phase, prompt: options?.phasePrompt?.text ?? "" })
+        input.phaseCalls?.push({
+          phase: request.phase,
+          prompt: options?.phasePrompt?.text ?? "",
+          systemRules: options?.contextMessages?.filter((message) => message.kind === "system_rules").map(({ content }) => content).join("\n") ?? "",
+          skillId: options?.ingestionSkill?.id,
+        })
         return delegate.execute(request, options)
       }
       const discuss = (request.input as TurnPhaseInput).synopsisDiscuss
@@ -91,6 +97,7 @@ function createPreciseModel(input: Readonly<{
         context: (options?.contextMessages ?? []).map((message) => message.content).join("\n"),
         materials: discuss,
         authorMessage: options?.authorMessage,
+        discussToolNames: options?.discussToolNames,
       }
       input.discussCalls?.push(call)
       synopsisConversationStreamHub.setTodos(request.projectId, [
@@ -185,35 +192,40 @@ describe("precise chapter progression", () => {
     let outlinePath = ""
     const draftPath = "工作草稿/第1章.md"
     const model = createPreciseModel({
-      reply: ({ context, materials, prompt }) => {
+      reply: ({ context, materials, prompt, discussToolNames }) => {
         expect(prompt).not.toContain("必交：覆盖用户合同")
         switch (round++) {
           case 0:
             expect(materials?.synopsisReady).toBe(false)
             expect(context).toContain(JSON.stringify({ kind: "synopsis", path: synopsisPath, access: "write" }))
             expect(context).toContain(JSON.stringify({ kind: "draft", path: draftPath, access: "write" }))
+            const editingTools = ["read_file", "write_file", "edit_file", "write_synopsis", "write_outline", "write_draft", "edit_draft"]
+            expect(discussToolNames).toEqual(expect.arrayContaining(editingTools))
+            for (const name of editingTools) expect(context).toContain(`"name":"${name}"`)
             return toolRequest("write_file", { path: "工作草稿/第2章.md", content: composeDraft })
           case 1:
             expect(context).toContain('"code":"file_not_allowed"')
-            return toolRequest("write_file", { path: outlinePath, content: composeOutline })
+            return toolRequest("write_outline")
           case 2:
+            return toolRequest("write_outline", { mode: "full", markdown: composeOutline })
+          case 3:
             expect(materials).toMatchObject({ outlineMarkdown: composeOutline, outlineReady: true, outlineDigest: digest(composeOutline), synopsisReady: false })
             expect(context).toContain("细纲：本轮修改已接收暂存")
             return toolRequest("write_file", { path: synopsisPath, content: composeSynopsis })
-          case 3:
+          case 4:
             expect(materials).toMatchObject({ synopsisMarkdown: composeSynopsis, synopsisReady: true })
             return toolRequest("read_file", { path: synopsisPath })
-          case 4:
+          case 5:
             expect(context).toContain(JSON.stringify({ content: composeSynopsis, exists: true, baseDigest: digest(composeSynopsis) }))
             return toolRequest("edit_file", { path: synopsisPath, baseDigest: digest(composeSynopsis),
               ops: [{ oldText: "留下的线索", newText: "留下的字条" }] })
-          case 5:
+          case 6:
             expect(materials?.synopsisMarkdown).toBe(composeSynopsis.replace("留下的线索", "留下的字条"))
             return toolRequest("write_file", { path: draftPath, content: composeDraft })
-          case 6:
+          case 7:
             expect(materials?.latestDraftMarkdown).toContain(composeDraft)
             return toolRequest("read_file", { path: draftPath })
-          case 7:
+          case 8:
             expect(context).toContain(JSON.stringify({ content: composeDraft, exists: true, baseDigest: digest(composeDraft) }))
             return toolRequest("edit_file", { path: draftPath, baseDigest: digest(composeDraft),
               ops: [{ oldText: "最后上了车。", newText: "她招手，他跨上车。" }] })
@@ -235,7 +247,7 @@ describe("precise chapter progression", () => {
       synopsisPath = await clearChapterPlanningMaterials(harness)
       outlinePath = synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")
       const sent = await send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
-      expect(round).toBe(9)
+      expect(round).toBe(10)
       expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath)).toBe(composeSynopsis.replace("留下的线索", "留下的字条"))
       expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toBe(composeOutline)
       const savedDraft = await invoke<RevisionDraftVersion>(harness, "chapter.revision.draftVersion.read", {
@@ -258,6 +270,7 @@ describe("precise chapter progression", () => {
     const classifyCalls: string[] = []
     const discussCalls: DiscussCall[] = []
     let replies = 0
+    let chapterPath = ""
     let reviewedVersionId: string | undefined
     let draftAtReview: RevisionDraftVersion | undefined
     let streamAtReview: ReturnType<typeof synopsisConversationStreamHub.peek> | undefined
@@ -271,6 +284,9 @@ describe("precise chapter progression", () => {
         if (reviewedVersionId !== undefined) {
           draftAtReview = await invoke<RevisionDraftVersion>(harness, "chapter.revision.draftVersion.read", { versionId: reviewedVersionId })
         }
+        expect(await input.loadEditSkills?.(["outline-to-draft"])).toEqual([
+          { skillId: "outline-to-draft", text: expect.stringContaining("# 草稿写作与编辑") },
+        ])
         return {
           verdict: "revise", issues: ["补足林烬最后上车的理由。"],
           ops: [{ oldText: "最后上了车。", newText: "车门开始收拢。他用手背挡了一下，跨上去。" }],
@@ -283,16 +299,45 @@ describe("precise chapter progression", () => {
       },
       classifyCalls,
       discussCalls,
-      reply: () => {
-        replies += 1
-        return replies === 1 ? "本章要写林烬在雨夜站台追查失踪者留下的信。" : composeAndReview
+      reply: ({ context }) => {
+        switch (replies++) {
+          case 0:
+            return "本章要写林烬在雨夜站台追查失踪者留下的信。"
+          case 1:
+            expect(context).not.toContain("【skill:user-to-synopsis】")
+            return toolRequest("load_skill")
+          case 2:
+            expect(context).toContain('"skills":[{"id":"user-to-synopsis"')
+            return toolRequest("load_skill", { skillId: "user-to-synopsis" })
+          case 3:
+            expect(context).toContain("【skill:user-to-synopsis】")
+            expect(context).not.toContain("【skill:synopsis-to-outline】")
+            return toolRequest("write_file", { path: chapterPath, content: composeSynopsis })
+          case 4:
+            expect(context).toContain('"status":"synopsis_written"')
+            return toolRequest("load_skill", { skillId: "synopsis-to-outline" })
+          case 5:
+            expect(context).toContain("【skill:synopsis-to-outline】")
+            return toolRequest("write_file", { path: chapterPath.replace("[剧情梗概].md", "[剧情细纲].md"), content: composeOutline })
+          case 6:
+            expect(context).toContain('"status":"outline_written"')
+            return toolRequest("load_skill", { skillId: "outline-to-draft" })
+          case 7:
+            expect(context).toContain("【skill:outline-to-draft】")
+            expect(context).not.toContain("【skill:draft-style-review】")
+            return toolRequest("write_file", { path: "工作草稿/第1章.md", content: composeDraft })
+          default:
+            expect(context).toContain('"status":"draft_written"')
+            return handoffToStyleReview("已完成构思。")
+        }
       },
     })
     const harness = await openChapterHarness("Precise start compose", { model })
     try {
       await prepareChapterPlanning(harness)
       const requirements = "本章要写林烬在雨夜站台追查失踪者留下的信，结尾停在末班车启动。"
-      await send(harness, { message: requirements, proceedMode: "precise" })
+      const discussion = await send(harness, { message: requirements, proceedMode: "precise" })
+      chapterPath = discussion.session.synopsisPath
       const sent = await send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
 
       expect(classifyCalls).toEqual([requirements])
@@ -301,7 +346,7 @@ describe("precise chapter progression", () => {
       expect(sent.proceedProgress).toEqual({ stage: "draft_discuss", status: "waiting" })
       expect(sent.autoContinue).toBeUndefined()
       // The synthetic Start label must not erase the new chapter requirements typed before it.
-      expect(discussCalls).toHaveLength(2)
+      expect(discussCalls).toHaveLength(9)
       expect(discussCalls[0]?.authorMessage).toBe(requirements)
       // 讨论底稿始终是完整讨论文档，本身含构思协议；开始构思那一轮再追加构思阶段提示。
       expect(discussCalls[0]?.prompt).toContain("创作台构思的回复协议")
@@ -347,8 +392,8 @@ describe("precise chapter progression", () => {
       })
       expect(preview.content).toBe(reviewInputs[0]?.instructions)
       expect(streamAtReview?.status).toBe("running")
-      expect(streamAtReview?.toolRuns.filter((run) => run.action === "invoke").map((run) => run.name).slice(-5)).toEqual([
-        "write_synopsis", "write_outline", "write_draft", "load_skill", "review_draft_style",
+      expect(streamAtReview?.toolRuns.filter((run) => run.action === "invoke").map((run) => run.name)).toEqual([
+        "load_skill", "write_file", "load_skill", "write_file", "load_skill", "write_file", "load_skill", "review_draft_style",
       ])
       expect(streamAtReview?.toolRuns.slice(-2)).toMatchObject([
         { name: "load_skill", status: "completed", arguments: JSON.stringify({ skillId: "draft-style-review" }) },
@@ -361,8 +406,8 @@ describe("precise chapter progression", () => {
       })
       const reloaded = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.list", {})
       expect(reloaded.messages.at(-1)?.toolRuns?.slice(-3)).toMatchObject([
-        { name: "load_skill", status: "completed" },
         { name: "review_draft_style", status: "completed" },
+        { name: "load_skill", status: "completed", arguments: expect.stringContaining('"skillId":"outline-to-draft"') },
         { name: "edit_draft", status: "completed", resultSummary: expect.stringContaining(updated.label) },
       ])
       expect(reloaded.session.draftVersionId).toBe(updated.versionId)
@@ -608,9 +653,13 @@ describe("precise chapter progression", () => {
       discussCalls,
       reply: () => seed ? handoffToStyleReview(`已将讨论焦点移到第1章，并进入新章要求阶段。\n\n${composeAll}`)
         : readOnly ? "本章梗概、细纲和草稿已对照。" : handoffToStyleReview("本章梗概、细纲和草稿已对照。"),
-      reviewDraftStyle: async ({ draft }) => {
+      reviewDraftStyle: async ({ draft, readOnly: reviewOnly, loadEditSkills }) => {
         reviewed += 1
         expect(draft).toContain(composeDraft)
+        if (!seed && readOnly) {
+          expect(reviewOnly).toBe(true)
+          expect(loadEditSkills).toBeUndefined()
+        }
         return !seed && readOnly
           ? { verdict: "revise", issues: ["最后上车的动作可以更具体。"],
             ops: [{ oldText: "最后上了车。", newText: "他侧身挤进车厢。" }],
@@ -641,7 +690,8 @@ describe("precise chapter progression", () => {
       if (readOnly) {
         expect(sent.proceedProgress).toBeUndefined()
         expect(sent.appendedDraft).toBeUndefined()
-        expect(`${discussCalls.at(-1)?.prompt}\n${discussCalls.at(-1)?.context}`).toContain("目标章的独立终审")
+        expect(discussCalls.at(-1)?.prompt).toContain("独立去 AI 味审核使用同一份草稿")
+        expect(discussCalls.at(-1)?.prompt).not.toContain("<review-draft-style/>")
         const assistant = sent.messages.at(-1)
         expect(assistant?.content).toContain("最后上车的动作可以更具体")
         expect(assistant?.toolRuns?.slice(-2)).toMatchObject([
@@ -1034,6 +1084,15 @@ describe("precise chapter progression", () => {
       const draftVersionId = composed.appendedDraft?.draftVersionId
       expect(draftVersionId).toBeTruthy()
       const discussCallsBeforePublish = discussCalls.length
+      const relativePath = "提示词/基础规则/阶段提示词/05-抽取并写入设定.md"
+      const original = await invoke<{ content: string }>(harness, "workspace.read", { relativePath })
+      const defaultDuty = "从确认稿提取可复用设定，处理现有条目、人物字段及索引。"
+      const customDuty = "核对本章专用的设定索引范围。"
+      expect(original.content).toContain("# 抽取并写入设定")
+      expect(original.content).toContain(defaultDuty)
+      const edited = original.content.replace(defaultDuty, customDuty)
+      await invoke(harness, "workspace.save", { relativePath, content: edited })
+      expect((await invoke<{ content: string }>(harness, "workspace.read", { relativePath })).content).toBe(edited)
 
       // Legacy version-bound publish must not cross the stage in explicit precise mode.
       await expectSendRejects(
@@ -1064,10 +1123,24 @@ describe("precise chapter progression", () => {
       expect(discussCalls.at(-1)?.prompt?.split(chapterRequirementsRule)).toHaveLength(2)
       expect(discussCalls.at(-1)?.prompt).not.toContain("完整构思默认一次交齐")
       expect(phaseCalls.length).toBeGreaterThan(1)
+      expect(phaseCalls.some((call) => call.phase === "settings_extraction")).toBe(true)
       for (const call of phaseCalls) {
-        expect(call.prompt, call.phase).toContain("沿用作者已确认发布的草稿版本和范围")
-        expect(call.prompt, call.phase).toContain(`# ${call.phase}`)
+        expect(call.prompt, call.phase).toContain("沿用作者已确认提交的正文版本和范围")
+        if (call.phase === "revision_review") {
+          expect(call.prompt).not.toContain("当前入库子阶段")
+          expect(call.systemRules).toContain("对照已发布正文和提交稿")
+          expect(call.skillId).toBe("ingestion-revision-review")
+        } else {
+          expect(call.prompt, call.phase).toContain(`当前入库子阶段 \`${call.phase}\``)
+        }
+        expect(call.prompt, call.phase).not.toContain(`# ${call.phase}`)
         expect(call.prompt, call.phase).not.toContain(chapterRequirementsRule)
+        if (call.phase === "settings_extraction") {
+          expect(call.prompt).toContain(customDuty)
+          expect(call.prompt).not.toContain(defaultDuty)
+        } else {
+          expect(call.prompt).not.toContain(customDuty)
+        }
       }
       expect(published.proceedProgress).toEqual({ stage: "chapter_requirements", status: "waiting" })
       const assistant = published.messages.filter((message) => message.role === "assistant").at(-1)

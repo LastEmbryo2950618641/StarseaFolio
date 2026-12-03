@@ -31,7 +31,7 @@ import {
   projectListPayloadSchema,
   projectRenamePayloadSchema,
   projectDeletePayloadSchema,
-  projectSuggestDisplayNamePayloadSchema,
+  projectRefreshWorkMetadataPayloadSchema,
   graphNeighborhoodPayloadSchema,
   folioHostEnsurePayloadSchema,
   folioUiStateReadPayloadSchema,
@@ -117,7 +117,7 @@ import {
   worldEvolutionListPayloadSchema,
   worldQueryPayloadSchema,
 } from "@starseafolio/contracts"
-import { listPlatformSkills } from "@starseafolio/prompt-contracts"
+import { listWorkspaceSkills } from "@starseafolio/prompt-contracts"
 
 import { DEFAULT_VOLUME_FOLDER_NAME, digest, isChapterVolumeContainerPath, pickPreferredVolumeFolderName } from "../core/index.js"
 import { normalizeWorkspacePath } from "../core/workspace/workspace-policy.js"
@@ -290,15 +290,19 @@ export class BackendFacade {
         })
         return { projectId: payload.projectId, ok: true as const }
       }
-      case "project.suggestDisplayName": {
-        const payload = projectSuggestDisplayNamePayloadSchema.parse(request.payload)
+      case "project.refreshWorkMetadata": {
+        const payload = projectRefreshWorkMetadataPayloadSchema.parse(request.payload)
         const runtime = await this.container.getRuntime(payload.projectId, payload.workspaceRootRef)
-        return runtime.createWorkNameSuggestService().suggest({
+        const result = await runtime.createWorkNameSuggestService().suggest({
           projectId: payload.projectId,
           workspaceRootRef: payload.workspaceRootRef,
+          target: payload.target,
           model: this.resolveModel(payload.model),
           ...(payload.historyNames === undefined ? {} : { historyNames: payload.historyNames }),
         })
+        return result.target === "displayName"
+          ? { target: result.target, displayName: await runtime.renameDisplayName(result.displayName) }
+          : { target: result.target, description: await runtime.saveWorkDescription(result.description) }
       }
       case "project.validate": {
         const payload = projectWorkspacePayloadSchema.parse(request.payload)
@@ -405,7 +409,7 @@ export class BackendFacade {
           inventory: [
             ...report.inventory.filter((entry) => !isWorkspaceSkillPath(entry.path)),
             { path: WORKSPACE_SKILLS_DIRECTORY, kind: "directory" },
-            ...listPlatformSkills().map(({ id, name }) => ({
+            ...listWorkspaceSkills().map(({ id, name }) => ({
               path: workspaceSkillFilePath(id), kind: "file", displayName: name,
             })),
           ],
@@ -416,7 +420,7 @@ export class BackendFacade {
         const runtime = await this.container.getRuntime(payload.projectId, payload.workspaceRootRef)
         if (isWorkspaceSkillPath(payload.relativePath)) {
           const path = normalizeWorkspacePath(payload.relativePath)
-          const skill = listPlatformSkills().find(({ id }) => workspaceSkillFilePath(id) === path)
+          const skill = listWorkspaceSkills().find(({ id }) => workspaceSkillFilePath(id) === path)
           if (skill === undefined) throw new FacadeOperationError("workspace_failure", `未找到技能：${path}`, false)
           return { relativePath: path, content: await runtime.readSkillMarkdown(skill.id) }
         }

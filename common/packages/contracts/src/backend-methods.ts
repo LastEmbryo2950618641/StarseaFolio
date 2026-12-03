@@ -7,7 +7,7 @@ export const backendMethodValues = [
   "project.rename",
   "project.metadata.read",
   "project.delete",
-  "project.suggestDisplayName",
+  "project.refreshWorkMetadata",
   "project.validate",
   "project.settings.read",
   "project.settings.save",

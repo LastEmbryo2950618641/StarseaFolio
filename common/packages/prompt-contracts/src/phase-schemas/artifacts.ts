@@ -673,7 +673,6 @@ export const synopsisDiscussArtifactSchema = z.object({
       "original_work_download",
       "character_update",
       "rename_chapter",
-      "update_work_metadata",
       "write_synopsis",
       "write_outline",
       "write_draft",
@@ -700,13 +699,6 @@ export const synopsisDiscussArtifactSchema = z.object({
       message: "volumeFolderName 必须为「第N卷 标题」形式（例如「第一卷 潮水退去时」）",
     },
   ).optional(),
-  /**
-   * Project/work display name (作品名), not chapter or volume title.
-   * Applied via project.rename when present.
-   */
-  workDisplayName: z.string().trim().min(1).max(200).optional(),
-  /** Current work summary; keep concise and no longer than 300 characters. */
-  workDescription: z.string().trim().max(300).optional(),
   synopsisBody: z.preprocess(
     (value) => (value === "" ? undefined : value),
     z.string().min(1).optional(),
@@ -878,10 +870,10 @@ export const synopsisDiscussArtifactSchema = z.object({
   }
 })
 
-/** One-shot book/work title suggestion for the title bar refresh control. */
+/** The explicit metadata invocation selects which of these fields is required and applied. */
 export const workNamingArtifactSchema = z.object({
-  displayName: z.string().trim().min(1).max(200),
-  description: z.string().trim().max(300).optional(),
+  displayName: z.string().trim().min(1).max(200).optional(),
+  description: z.string().trim().min(1).max(300).optional(),
   alternatives: z.array(z.string().trim().min(1).max(200)).max(5).optional(),
   finalSelfReview: z.string().min(1),
 })

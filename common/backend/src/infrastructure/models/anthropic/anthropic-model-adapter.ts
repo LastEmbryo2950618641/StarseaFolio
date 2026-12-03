@@ -125,6 +125,8 @@ async function completeAnthropicMessages(
     max_tokens: maxTokens,
     messages,
     ...(anthropicTools.length === 0 ? {} : { tools: anthropicTools }),
+    // Anthropic extended thinking permits auto tool choice only.
+    ...(input.toolChoice === "none" && !thinkingEnabled ? { tool_choice: { type: "none" } } : {}),
     ...(system.length === 0 ? {} : { system }),
     ...(thinkingEnabled
       ? { thinking: { type: "enabled", budget_tokens: budgetTokens } }
@@ -205,12 +207,17 @@ function assertAnthropicToolAllowed(name: unknown, offeredToolNames: ReadonlySet
   return name
 }
 
+type AnthropicConversationMessage = {
+  role: "user" | "assistant"
+  content: string | Record<string, unknown>[]
+}
+
 function toAnthropicMessages(
   messages: readonly DeepSeekMessage[],
   jsonMode: boolean,
-): Readonly<{ system: string; messages: readonly Readonly<{ role: "user" | "assistant"; content: string }>[] }> {
+): Readonly<{ system: string; messages: readonly AnthropicConversationMessage[] }> {
   const systemParts: string[] = []
-  const conversation: Array<{ role: "user" | "assistant"; content: string }> = []
+  const conversation: AnthropicConversationMessage[] = []
 
   for (const message of messages) {
     if (message.role === "system") {
@@ -218,11 +225,16 @@ function toAnthropicMessages(
       continue
     }
     const role = message.role === "assistant" ? "assistant" as const : "user" as const
+    const content = message.role === "tool"
+      ? [{ type: "tool_result", tool_use_id: message.toolCallId, content: message.content, is_error: asRecord(JSON.parse(message.content)).status === "error" }]
+      : message.providerItems ?? message.content
     const last = conversation[conversation.length - 1]
-    if (last !== undefined && last.role === role) {
-      last.content = `${last.content}\n\n${message.content}`
+    if (last?.role !== role) {
+      conversation.push({ role, content: typeof content === "string" ? content : [...content] })
+    } else if (typeof last.content === "string" && typeof content === "string") {
+      last.content = `${last.content}\n\n${content}`
     } else {
-      conversation.push({ role, content: message.content })
+      last.content = [...anthropicContentBlocks(last.content), ...anthropicContentBlocks(content)]
     }
   }
 
@@ -240,6 +252,10 @@ function toAnthropicMessages(
     system: systemParts.join("\n\n"),
     messages: conversation,
   }
+}
+
+function anthropicContentBlocks(content: string | readonly Record<string, unknown>[]): readonly Record<string, unknown>[] {
+  return typeof content === "string" ? [{ type: "text", text: content }] : content
 }
 
 function thinkingBudgetTokens(
@@ -279,7 +295,8 @@ async function readAnthropicStream(
   let finishReason: string | null | undefined
   let responseId: string | undefined
   let usage: unknown
-  const toolCalls = new Map<number, { name: string; initialInput: unknown; arguments: string }>()
+  const toolCalls = new Map<number, { id: string; name: string; initialInput: unknown; arguments: string }>()
+  const contentBlocks = new Map<number, Record<string, unknown>>()
   let streamCompleted = false
 
   const handleEvent = (rawEvent: string): void => {
@@ -308,16 +325,24 @@ async function readAnthropicStream(
     }
     if (type === "content_block_start") {
       const block = asRecord(payload.content_block)
+      if (typeof payload.index !== "number") return
+      contentBlocks.set(payload.index, { ...block })
       if (block.type === "tool_use") {
         const name = assertAnthropicToolAllowed(block.name, offeredToolNames)
-        if (typeof payload.index !== "number") throw new DeepSeekModelError("response", "Anthropic tool call index was missing")
-        toolCalls.set(payload.index, { name, initialInput: block.input, arguments: "" })
+        const id = readString(block.id) ?? `toolu_ingestion_${payload.index}`
+        toolCalls.set(payload.index, { id, name, initialInput: block.input, arguments: "" })
       }
       return
     }
     if (type === "content_block_delta") {
       const delta = asRecord(payload.delta)
       const deltaType = readString(delta.type)
+      const block = typeof payload.index === "number" ? contentBlocks.get(payload.index) : undefined
+      if (block !== undefined) {
+        if (deltaType === "text_delta") block.text = `${block.text ?? ""}${delta.text ?? ""}`
+        if (deltaType === "thinking_delta") block.thinking = `${block.thinking ?? ""}${delta.thinking ?? ""}`
+        if (deltaType === "signature_delta") block.signature = `${block.signature ?? ""}${delta.signature ?? ""}`
+      }
       if (deltaType === "text_delta") {
         const text = typeof delta.text === "string" ? delta.text : ""
         if (text.length > 0) {
@@ -341,7 +366,7 @@ async function readAnthropicStream(
     if (type === "message_delta") {
       const delta = asRecord(payload.delta)
       finishReason = readString(delta.stop_reason) ?? finishReason
-      if (payload.usage !== undefined) usage = payload.usage
+      if (payload.usage !== undefined) usage = { ...asRecord(usage), ...asRecord(payload.usage) }
       return
     }
     if (type === "message_stop") {
@@ -364,17 +389,21 @@ async function readAnthropicStream(
   }
   if (buffer.trim().length > 0) handleEvent(buffer)
   if (!streamCompleted) throw new DeepSeekModelError("response", "Anthropic stream ended before message_stop")
-  const completedCalls = [...toolCalls.entries()].sort(([a], [b]) => a - b).map(([, call]) => ({
-    name: call.name,
-    arguments: call.arguments || JSON.stringify(call.initialInput ?? {}),
-  }))
+  const completedCalls = [...toolCalls.entries()].sort(([a], [b]) => a - b).map(([index, call]) => {
+    const args = call.arguments || JSON.stringify(call.initialInput ?? {})
+    let input: unknown = call.initialInput ?? {}
+    try { input = JSON.parse(args) } catch { /* The tool handler will report malformed arguments. */ }
+    contentBlocks.set(index, { type: "tool_use", id: call.id, name: call.name, input })
+    return { id: call.id, name: call.name, arguments: args }
+  })
+  const providerItems = [...contentBlocks.entries()].sort(([a], [b]) => a - b).map(([, block]) => block)
 
   return {
     content: content.length === 0 ? null : content,
     finishReason: finishReason === "max_tokens" ? "length" : finishReason ?? null,
     ...(responseId === undefined ? {} : { responseId }),
     messageFieldNames: ["content", "thinking"],
-    ...(completedCalls.length === 0 ? {} : { toolCalls: completedCalls }),
+    ...(completedCalls.length === 0 ? {} : { toolCalls: completedCalls, providerItems }),
     ...(reasoningContent.length === 0
       ? {}
       : { reasoningContent, reasoningKind: "provider_reasoning" as const }),
@@ -389,15 +418,17 @@ function parseAnthropicMessagePayload(
   const contentBlocks = Array.isArray(payload.content) ? payload.content : []
   let content = ""
   let reasoningContent = ""
-  const toolCalls: Array<{ name: string; arguments: string }> = []
-  for (const block of contentBlocks) {
-    const record = asRecord(block)
+  const toolCalls: Array<{ id: string; name: string; arguments: string }> = []
+  const providerItems = contentBlocks.map(asRecord)
+  for (const record of providerItems) {
     const type = readString(record.type)
     if (type === "text" && typeof record.text === "string") content += record.text
     if (type === "thinking" && typeof record.thinking === "string") reasoningContent += record.thinking
     if (type === "tool_use") {
       const name = assertAnthropicToolAllowed(record.name, offeredToolNames)
-      toolCalls.push({ name, arguments: JSON.stringify(record.input ?? {}) })
+      const id = readString(record.id) ?? `toolu_ingestion_${toolCalls.length}`
+      record.id = id
+      toolCalls.push({ id, name, arguments: JSON.stringify(record.input ?? {}) })
     }
   }
   const finishReason = readString(payload.stop_reason) ?? null
@@ -407,7 +438,7 @@ function parseAnthropicMessagePayload(
     finishReason: finishReason === "max_tokens" ? "length" : finishReason,
     ...(responseId === undefined ? {} : { responseId }),
     messageFieldNames: Object.keys(payload),
-    ...(toolCalls.length === 0 ? {} : { toolCalls }),
+    ...(toolCalls.length === 0 ? {} : { toolCalls, providerItems }),
     ...(reasoningContent.length === 0
       ? {}
       : { reasoningContent, reasoningKind: "provider_reasoning" as const }),

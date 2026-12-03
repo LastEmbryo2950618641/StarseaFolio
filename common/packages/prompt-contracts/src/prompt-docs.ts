@@ -1,4 +1,4 @@
-import type { AIPhase } from "@starseafolio/contracts"
+import { CHAPTER_INGESTION_STAGES, type AIPhase } from "@starseafolio/contracts"
 
 /** Canonical prompt documents. Runtime loads these directly; source files stay for compatibility. */
 export const SYSTEM_PROMPT_DOCS = Object.freeze([
@@ -16,13 +16,38 @@ export type PromptDocDefinition = Readonly<{
   id: string
   resourcePath: string
   tag: "系统" | "消息前" | "消息后" | "新章节阶段" | "构思阶段" | "章节入库阶段"
+    | (typeof CHAPTER_INGESTION_STAGES)[number]["label"]
 }>
+
+type IngestionStagePromptDoc = PromptDocDefinition & Readonly<{
+  phases: readonly AIPhase[]
+  workspaceFileName: string
+}>
+
+export const INGESTION_STAGE_PROMPT_DOCS: readonly IngestionStagePromptDoc[] = CHAPTER_INGESTION_STAGES.map(
+  ({ phase, label, phases }, index) => {
+    const number = String(index + 4).padStart(2, "0")
+    const id = `ingestion-${phase.replaceAll("_", "-")}`
+    return {
+      id, phases, tag: label,
+      resourcePath: `resources/v1/prompt-docs/stages/${number}-${id}.md`,
+      workspaceFileName: `${String(index + 5).padStart(2, "0")}-${label}.md`,
+    }
+  },
+)
+
+export const CHAPTER_INGESTION_PROMPT_DOC = "resources/v1/prompt-docs/stages/03-ingestion.md" as const
 
 export const STAGE_PROMPT_DOCS = Object.freeze([
   { id: "new-chapter", resourcePath: "resources/v1/prompt-docs/stages/01-new-chapter.md", tag: "新章节阶段" },
   { id: "compose", resourcePath: "resources/v1/prompt-docs/stages/02-compose.md", tag: "构思阶段" },
-  { id: "ingestion", resourcePath: "resources/v1/prompt-docs/stages/04-ingestion.md", tag: "章节入库阶段" },
+  { id: "ingestion", resourcePath: CHAPTER_INGESTION_PROMPT_DOC, tag: "章节入库阶段" },
+  ...INGESTION_STAGE_PROMPT_DOCS,
 ] as const satisfies readonly PromptDocDefinition[])
+
+export function ingestionStagePromptDocForPhase(phase: AIPhase): IngestionStagePromptDoc | undefined {
+  return INGESTION_STAGE_PROMPT_DOCS.find((doc) => doc.phases.includes(phase))
+}
 
 export const DYNAMIC_PROMPT_DOCS = Object.freeze([
   { id: "before-user-message", resourcePath: "resources/v1/prompt-docs/dynamic/01-before-user-message.md", tag: "消息前" },
@@ -30,34 +55,13 @@ export const DYNAMIC_PROMPT_DOCS = Object.freeze([
 ] as const satisfies readonly PromptDocDefinition[])
 
 const NEW_CHAPTER_PHASES = ["interpret", "rule_assembly", "source_retrieval", "emergence_planning", "emergence_review"] as const
-const INGESTION_PHASES = [
-  "settings_extraction",
-  "graph_governance",
-  "graph_structure_plan",
-  "graph_capacity_rewrite",
-  "graph_spacetime_settlement",
-  "graph_retrieval_design",
-  "graph_governance_review",
-  "semantic_review",
-  "dependency_audit",
-  "settlement_review",
-  "frontier_settlement",
-  "commit_review",
-  "chapter_naming",
-  "work_naming",
-  "revision_review",
-] as const
 
-const STAGE_BY_PHASE: Record<string, (typeof STAGE_PROMPT_DOCS)[number]["id"]> = {
-  ...Object.fromEntries(NEW_CHAPTER_PHASES.map((phase) => [phase, "new-chapter"])),
-  synopsis_discuss: "compose",
-  draft: "compose",
-  ...Object.fromEntries(INGESTION_PHASES.map((phase) => [phase, "ingestion"])),
-}
-
-/** Section index for the legacy combined documents. It does not select the current business stage. */
-export function stagePromptDocForPhase(phase: AIPhase): PromptDocDefinition | undefined {
-  return STAGE_PROMPT_DOCS.find((doc) => doc.id === STAGE_BY_PHASE[phase])
+/** Section index for legacy new-chapter and compose documents. Ingestion has its own Skill catalog. */
+export function stagePromptDocForPhase(phase: AIPhase, stage?: "ingestion" | "compose"): PromptDocDefinition | undefined {
+  const id = phase === "synopsis_discuss" || phase === "draft"
+    ? "compose"
+    : (NEW_CHAPTER_PHASES as readonly AIPhase[]).includes(phase) ? "new-chapter" : undefined
+  return stage === undefined || stage === id ? STAGE_PROMPT_DOCS.find((doc) => doc.id === id) : undefined
 }
 
 /** Old stage documents include technical subphase and skill appendices. Only their shared prose
@@ -67,14 +71,8 @@ export function sharedStageMarkdown(markdown: string): string {
 }
 
 export const STAGE_PROMPT_SECTIONS: Readonly<Record<string, Readonly<{ doc: string; marker: string }>>> = Object.freeze({
-  "plot-synopsis": { doc: "compose", marker: "skill:plot-synopsis" },
-  "discuss-workflow": { doc: "compose", marker: "skill:discuss-workflow" },
-  "starsea-writing": { doc: "compose", marker: "skill:starsea-writing" },
-  "user-to-synopsis": { doc: "compose", marker: "skill:user-to-synopsis" },
-  "synopsis-to-outline": { doc: "compose", marker: "skill:synopsis-to-outline" },
-  "book-cold-start": { doc: "compose", marker: "skill:book-cold-start" },
-  "outline-to-draft": { doc: "compose", marker: "skill:outline-to-draft" },
-  "settings-revision": { doc: "ingestion", marker: "skill:settings-revision" },
+  "plot-synopsis": { doc: "compose", marker: "phase:plot-synopsis" },
+  "discuss-workflow": { doc: "compose", marker: "phase:discuss-workflow" },
 })
 
 export function stagePromptDocForPrompt(promptId: string): PromptDocDefinition | undefined {

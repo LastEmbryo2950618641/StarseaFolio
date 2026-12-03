@@ -1,5 +1,6 @@
 import { z } from "zod"
 
+import type { AIPhase } from "./common.js"
 import { idSchema } from "./ids.js"
 
 export const chapterRevisionStatusSchema = z.enum([
@@ -31,6 +32,18 @@ export type GraphRevisionModelActivity = Readonly<{
   reasoningCharacters: number
   contentCharacters: number
 }>
+
+/** Business stages shown in the chapter ingestion progress panel. A stage can span several engine steps. */
+export const CHAPTER_INGESTION_STAGES = [
+  { phase: "settings_extraction", label: "抽取并写入设定", phases: ["settings_extraction"] },
+  { phase: "work_style_revision", label: "风格抽取与融合", phases: ["work_style_revision"] },
+  { phase: "graph_governance", label: "准备修订与证据", phases: ["graph_governance", "interpret", "rule_assembly", "source_retrieval", "emergence_planning", "emergence_review"] },
+  { phase: "dependency_audit", label: "分析依赖与影响", phases: ["dependency_audit"] },
+  { phase: "graph_structure_plan", label: "生成图变更", phases: ["graph_structure_plan", "graph_capacity_rewrite", "graph_spacetime_settlement", "graph_retrieval_design"] },
+  { phase: "graph_governance_review", label: "独立审核与查询验证", phases: ["graph_governance_review", "settlement_review"] },
+  { phase: "frontier_settlement", label: "更新推演前沿", phases: ["frontier_settlement"] },
+  { phase: "commit_review", label: "校验并提交", phases: ["commit_review"] },
+] as const satisfies readonly Readonly<{ phase: AIPhase; label: string; phases: readonly AIPhase[] }>[]
 
 export type GraphRevisionTask = Readonly<{
   revisionTaskId: string

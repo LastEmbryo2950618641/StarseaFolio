@@ -11,10 +11,11 @@ import type {
   ModelReasoningKind,
   VisibleModelContextMessage,
   WorkspaceCatalogSnapshot,
+  WorkMetadataTarget,
 } from "@starseafolio/contracts"
 
 import type { GraphDegreeEntry } from "./graph-repository.js"
-import type { DiscussTurnWriteScope, StageProjection } from "@starseafolio/prompt-contracts"
+import { ingestionSkillForPhase, type DiscussTurnWriteScope, type StageProjection } from "@starseafolio/prompt-contracts"
 
 export type PhaseModelUsage = Readonly<{
   modelCalls?: number
@@ -63,6 +64,8 @@ export type ModelExecutionOptions = Readonly<{
   forceThinking?: boolean
   /** Native tool names authorized for this discussion request. */
   discussToolNames?: readonly string[]
+  /** Scoped to one ingestion subphase, including its supplemental reads and retries. */
+  ingestionSkill?: IngestionSkillSession
   /** `text` bypasses JSON schema/artifact validation and returns raw text. */
   outputMode?: "json" | "text"
 }>
@@ -110,12 +113,20 @@ export type DiscussTurnClassification = Readonly<{
   usage: PhaseModelUsage
 }>
 
+export const draftStyleEditSkillIds = ["user-to-synopsis", "synopsis-to-outline", "outline-to-draft"] as const
+export type DraftStyleEditSkillId = typeof draftStyleEditSkillIds[number]
+
 export type DraftStyleReviewInput = Readonly<{
   instructions: string
   synopsis: string
   outline: string
   draft: string
   wordCount?: Readonly<{ current: number; minimum?: number; maximum?: number }>
+  readOnly?: boolean
+  loadEditSkills?: (ids: readonly DraftStyleEditSkillId[]) => Promise<readonly Readonly<{
+    skillId: DraftStyleEditSkillId
+    text: string
+  }>[]>
   signal?: AbortSignal
 }>
 
@@ -132,7 +143,7 @@ export interface AIModelPort {
   /** Fold old context texts into a shorter continuity summary. Not a phase envelope call. */
   compressContext?(input: ContextCompressionInput): Promise<ContextCompressionResult>
   classifyDiscussTurn?(input: DiscussTurnClassificationInput): Promise<DiscussTurnClassification>
-  /** Review a saved draft in an isolated request with no conversation history or tools. */
+  /** Review a saved draft without conversation history. Optional skill requests only read writing guides. */
   reviewDraftStyle?(input: DraftStyleReviewInput): Promise<DraftStyleReviewResult>
 }
 
@@ -148,6 +159,34 @@ export type LoadedSkillResource = PromptResource & Readonly<{
   includeReferences: boolean
 }>
 
+export type IngestionSkillReceipt = Readonly<{
+  status: "skill_loaded"
+  skillId: string
+  digest: string
+  text: string
+}>
+
+export type IngestionSkillSession = {
+  readonly id: string
+  readonly load: () => Promise<LoadedSkillResource>
+  receipt?: IngestionSkillReceipt
+}
+
+/** The receipt belongs to one in-memory subphase and never enters the durable conversation. */
+export async function prepareIngestionPhase(prompts: PromptResourcePort, phase: AIPhase): Promise<{
+  prompt: PromptResource
+  skill: IngestionSkillSession | undefined
+}> {
+  const definition = ingestionSkillForPhase(phase)
+  return {
+    prompt: await prompts.loadChapterIngestion(phase),
+    skill: definition === undefined ? undefined : {
+      id: definition.id,
+      load: () => prompts.loadSkill(definition.id, { includeReferences: true }),
+    },
+  }
+}
+
 export type UserMessageBracketInput = Readonly<{
   phase: AIPhase
   workflow?: string
@@ -160,9 +199,6 @@ export interface PromptResourcePort {
   loadBaseRules(): Promise<PromptResource>
   loadContentHandling(): Promise<PromptResource>
   loadPlotSynopsisGuide(): Promise<PromptResource>
-  loadUserToSynopsisGuide(): Promise<PromptResource>
-  loadSynopsisToOutlineGuide(): Promise<PromptResource>
-  loadOutlineToDraftGuide(): Promise<PromptResource>
   loadSettingsQueryGuide(): Promise<PromptResource>
   loadSettingsRevisionGuide(): Promise<PromptResource>
   loadDiscussCreationDeskWorkflow(): Promise<PromptResource>
@@ -172,7 +208,8 @@ export interface PromptResourcePort {
   /** Editable business-stage instructions, selected by the host's action rather than the model subphase. */
   loadNewChapterDiscussion?(): Promise<PromptResource>
   loadComposePrompt?(mode?: "full" | "edit" | "review"): Promise<PromptResource>
-  loadChapterIngestion?(): Promise<PromptResource>
+  /** Load the common ingestion prompt and, when given a phase, only that phase's duties. */
+  loadChapterIngestion(phase?: AIPhase): Promise<PromptResource>
   /** Load one platform skill body (+ optional references) after an explicit load_skill request. */
   loadSkill(skillId: string, options?: Readonly<{ includeReferences?: boolean }>): Promise<LoadedSkillResource>
   /** Load one passive prompt resource for host-side phase assembly. */
@@ -334,7 +371,9 @@ export type TurnPhaseInput = Readonly<{
     discussTrigger?: "user" | "turn_handoff"
   }>
   workNaming?: Readonly<{
+    target: WorkMetadataTarget
     currentDisplayName: string
+    currentDescription: string
     avoidNames: readonly string[]
     volumeNames: readonly string[]
     chapterHeadings: readonly string[]

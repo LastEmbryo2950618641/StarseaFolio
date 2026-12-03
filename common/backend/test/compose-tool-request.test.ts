@@ -68,7 +68,7 @@ describe("compose tool request protocol", () => {
     expect(parseComposeToolRequest(text)).toEqual({ text })
   })
 
-  it("accepts rename_chapter, update_work_metadata, write_* and edit_draft", () => {
+  it("accepts rename_chapter, write_* and edit_draft", () => {
     expect(parseComposeToolRequest([
       "<tool-request>",
       "name: rename_chapter",
@@ -80,9 +80,9 @@ describe("compose tool request protocol", () => {
       action: "invoke",
       arguments: '{"title":"新章名"}',
     })
-    expect(parseComposeToolRequest(
+    expect(() => parseComposeToolRequest(
       '<tool-request>\nname: update_work_metadata\naction: describe\n</tool-request>',
-    ).toolRequest).toEqual({ name: "update_work_metadata", action: "describe" })
+    )).toThrow(/缺少有效工具名/u)
     expect(parseComposeToolRequest([
       "<tool-request>",
       "name: write_synopsis",

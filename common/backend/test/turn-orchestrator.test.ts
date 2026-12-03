@@ -4,11 +4,11 @@ import { fileURLToPath } from "node:url"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { sql } from "kysely"
 import { defaultProjectSettings } from "@starseafolio/config"
 import {
-  extractPromptDocSection,
+  INGESTION_SKILLS,
   graphCapacityRewriteArtifactSchema,
   graphStructurePlanArtifactSchema,
 } from "@starseafolio/prompt-contracts"
@@ -4417,7 +4417,7 @@ describe("TurnOrchestrator", () => {
     expect(proposals).toEqual([{ status: "approved" }])
   })
 
-  it("injects the settings-revision default pack into settings_extraction exactly once", async () => {
+  it("offers settings extraction as a scoped skill and leaves the formal draft pack intact", async () => {
     const fixture = await createFixture()
     const fake = new FakeAiModelAdapter(randomUUID)
     const promptsByPhase = new Map<string, string[]>()
@@ -4443,7 +4443,7 @@ describe("TurnOrchestrator", () => {
     // 草稿阶段只加载自己的默认提示。
     const draftPrompt = promptsByPhase.get("draft")?.[0] ?? ""
     expect(draftPrompt).toContain("【prompt-pack:draft】")
-    expect(draftPrompt.match(/【prompt:[a-z0-9-]+】/gu)).toEqual(["【prompt:outline-to-draft】"])
+    expect(draftPrompt.match(/【prompt:[a-z0-9-]+】/gu)).toEqual(["【prompt:formal-draft-writing】"])
     expect(draftPrompt).not.toMatch(/【skill(?:-pack)?:/u)
 
     const chapter = (await fixture.documentRepository.listCommittedChapters(fixture.projectId))[0]
@@ -4466,12 +4466,9 @@ describe("TurnOrchestrator", () => {
     expect(extractionPrompts).toHaveLength(1)
     const extractionPrompt = extractionPrompts[0]
     if (extractionPrompt === undefined) throw new Error("Expected a settings_extraction phase prompt")
-    // 阶段提示本身在最前，passive prompt 包追加在同一次请求末尾。
-    expect(extractionPrompt.startsWith("# settings_extraction")).toBe(true)
-    expect(extractionPrompt).toContain("【prompt-pack:settings_extraction】")
-    expect(extractionPrompt.match(/【prompt:settings-revision】/gu)).toHaveLength(1)
-    expect(extractionPrompt.match(/^# 设定集修订规则$/gmu)).toHaveLength(1)
-    expect(extractionPrompt).toContain("一主题一文件优先")
+    expect(extractionPrompt).toContain("当前入库子阶段 `settings_extraction`")
+    expect(extractionPrompt).toContain("ingestion-settings-extraction")
+    expect(extractionPrompt).not.toMatch(/# settings_extraction|prompt-pack:settings_extraction|一主题一文件优先/u)
     for (const [phase, capturedPrompts] of promptsByPhase) {
       if (phase === "settings_extraction") continue
       for (const promptText of capturedPrompts) {
@@ -4481,41 +4478,17 @@ describe("TurnOrchestrator", () => {
   })
 
   it("keeps the sticky system prefix first and reattaches each canonical ingestion section per call", async () => {
-    const ingestionPhases = [
-      "settings_extraction",
-      "graph_governance",
-      "graph_structure_plan",
-      "graph_capacity_rewrite",
-      "graph_spacetime_settlement",
-      "graph_retrieval_design",
-      "graph_governance_review",
-      "semantic_review",
-      "dependency_audit",
-      "settlement_review",
-      "frontier_settlement",
-      "commit_review",
-      "chapter_naming",
-      "work_naming",
-      "revision_review",
-    ] as const
-    const adapter = new NodePromptResourceAdapter(
-      fileURLToPath(new URL("../../../common/packages/prompt-contracts/", import.meta.url)),
-    )
-    const ingestionDoc = readFileSync(
-      fileURLToPath(new URL("../../../common/packages/prompt-contracts/resources/v1/prompt-docs/stages/04-ingestion.md", import.meta.url)),
-      "utf8",
-    )
-    for (const phase of ingestionPhases) {
-      const prompt = await adapter.loadPhase(phase)
-      expect(prompt.text, phase).toBe(extractPromptDocSection(ingestionDoc, `phase:${phase.replaceAll("_", "-")}`))
-      expect(prompt.text.length, phase).toBeGreaterThan(100)
-    }
-
     const fixture = await createFixture()
     const fake = new FakeAiModelAdapter(randomUUID)
     const captured: { phase: string; workflow: unknown; promptText: string; kinds: string[]; firstContent: string }[] = []
+    const inheritedFolds: Array<string | undefined> = []
+    let inheriting = false
     const model: AIModelPort = {
-      info: fake.info,
+      info: { ...fake.info, contextWindowTokens: 1_000_000 },
+      compressContext: (input) => {
+        if (inheriting) inheritedFolds.push(input.businessStage)
+        return fake.compressContext(input)
+      },
       execute: async (request, options) => {
         captured.push({
           phase: request.phase,
@@ -4524,6 +4497,7 @@ describe("TurnOrchestrator", () => {
           kinds: (options?.contextMessages ?? []).map((message) => message.kind),
           firstContent: (options?.contextMessages ?? [])[0]?.content ?? "",
         })
+        if ((request.input as { workflow?: unknown }).workflow === "revision") inheriting = false
         return fake.execute(request, options)
       },
     }
@@ -4539,6 +4513,8 @@ describe("TurnOrchestrator", () => {
     const chapter = (await fixture.documentRepository.listCommittedChapters(fixture.projectId))[0]
     if (chapter === undefined) throw new Error("Expected a committed chapter")
     const sourceUnits = await fixture.documentRepository.listSourceUnits(fixture.projectId, chapter.sourceId)
+    vi.spyOn(fixture.persistence, "readLatestContextInputTokens").mockResolvedValueOnce(950_000)
+    inheriting = true
     const result = await fixture.createOrchestrator(model, fixture.commit).execute({
       workflow: "revision",
       adaptiveGraphGovernance: true,
@@ -4551,19 +4527,28 @@ describe("TurnOrchestrator", () => {
       allowWorkspaceChapterReads: false,
     })
     expect(result.kind).toBe("evolution")
+    expect(inheritedFolds.length).toBeGreaterThan(0)
+    expect(inheritedFolds.every((stage) => stage === "ingestion")).toBe(true)
 
-    const ingestionCalls = captured.filter((call) => (ingestionPhases as readonly string[]).includes(call.phase))
-    expect(ingestionCalls.length).toBeGreaterThan(0)
-    for (const call of ingestionCalls) {
-      // 固定系统前缀始终是第一条；阶段段落每次重新附带，不依赖上一轮残留。
+    const ingestionCalls = captured.filter((call) => call.workflow === "revision")
+    expect(ingestionCalls.map((call) => call.phase)).toEqual(["settings_extraction", "work_style_revision", "graph_governance"])
+    const ingestionGuidance = "沿用作者已确认提交的正文版本和范围"
+    for (const call of captured) {
+      if (call.workflow !== "revision") {
+        expect(call.promptText, call.phase).not.toContain(ingestionGuidance)
+        continue
+      }
+      const skill = INGESTION_SKILLS.find((item) => item.phase === call.phase)
+      expect(skill).toBeDefined()
       expect(call.kinds[0], call.phase).toBe("system_rules")
       expect(call.firstContent, call.phase).toContain("你负责虚构小说的创作与续写")
-      expect(call.promptText.startsWith(`# ${call.phase}`), call.phase).toBe(true)
-      // 入库阶段的每次调用都重新装上入库说明；非入库工作流不带。
-      if (call.workflow === "revision") {
-        expect(call.promptText, call.phase).toContain("以作者确认发布的当前章草稿版本为准")
-      } else {
-        expect(call.promptText, call.phase).not.toContain("以作者确认发布的当前章草稿版本为准")
+      expect(call.promptText.split(ingestionGuidance)).toHaveLength(2)
+      expect(call.promptText).toContain(skill!.id)
+      expect(call.promptText).toContain(`当前入库子阶段 \`${call.phase}\``)
+      expect(call.promptText).not.toContain(`# ${call.phase}`)
+      for (const other of INGESTION_SKILLS.filter((item) => item.id !== skill!.id)) {
+        expect(call.promptText).not.toContain(`\`${other.id}\``)
+        expect(call.promptText).not.toContain(`当前入库子阶段 \`${other.phase}\``)
       }
     }
   })
@@ -4822,7 +4807,7 @@ async function createFixture() {
       baseRules: "# base\n",
       contentHandling: "# content handling\n",
       webnovelProseLogic: "# prose logic\n",
-      plotSynopsisGuide: "# synopsis guide\n", userToSynopsisGuide: "# user->synopsis\n", synopsisToOutlineGuide: "# synopsis->outline\n", outlineToDraftGuide: "# outline->draft\n",
+      plotSynopsisGuide: "# synopsis guide\n",
       settingsQueryGuide: "# settings query guide\n",
       settingsRevisionGuide: "# settings revision guide\n",
       discussCreationDeskWorkflow: "# discuss workflow\n",

@@ -103,6 +103,7 @@ import type {
   VerificationProbeCheckpoint,
   RelatedOwnerRef,
 } from "./ports/index.js"
+import { prepareIngestionPhase } from "./ports/ai-model-port.js"
 import type { InternalProjectStore, InternalStorePort, WorkspacePort } from "../workspace/index.js"
 import type { ProjectIdAllocatorPort } from "../ids/index.js"
 import type {
@@ -1215,6 +1216,7 @@ export class TurnOrchestrator {
       currentTurnId: input.turnId ?? taskId,
       windowTokens,
       targetRatio,
+      ...(input.workflow === "revision" ? { businessStage: "ingestion" as const } : {}),
       observedInputTokens,
       createMessageId: () => this.dependencies.createId(),
     })
@@ -3069,14 +3071,13 @@ export class TurnOrchestrator {
 
   private async executePhase(input: ExecutePhaseInput): Promise<ExecutePhaseResult> {
     throwIfExecutionCancelled(input.signal)
-    const basePrompt = await this.dependencies.prompts.loadPhase(input.phase)
-    // 只有带默认 skill 包的阶段才加载，避免给其余阶段追加空包噪声。
-    // query draft 只回答事实，不加载 outline-to-draft/deslop/dialogue 写作包。
-    const defaultPromptPackPhase = input.phase === "settings_extraction"
-      ? "settings_extraction"
-      : input.phase === "draft" && input.input.workflow !== "query"
-        ? "draft"
-        : undefined
+    const isIngestion = input.input.workflow === "revision"
+    const ingestion = isIngestion ? await prepareIngestionPhase(this.dependencies.prompts, input.phase) : undefined
+    const basePrompt = ingestion?.prompt ?? await this.dependencies.prompts.loadPhase(input.phase)
+    // 只有构思以外的正式草稿仍使用宿主被动写作提示。设定抽取规则由当前入库 Skill 按需加载。
+    const defaultPromptPackPhase = !isIngestion && input.phase === "draft" && input.input.workflow !== "query"
+      ? "draft"
+      : undefined
     const promptPack = defaultPromptPackPhase === undefined
       ? undefined
       : await this.dependencies.prompts.loadDefaultPromptPack(defaultPromptPackPhase)
@@ -3099,15 +3100,7 @@ export class TurnOrchestrator {
       promptPack?.text,
       canReadArchive ? renderRuntimePrompt("turn-context", "archive") : undefined,
     ].filter((text): text is string => text !== undefined && text.trim().length > 0)
-    // 章节入库提示不进可折叠历史：发布流水线的每一次模型调用都重新装上。
-    const ingestionPrompt = input.input.workflow === "revision"
-      ? await this.dependencies.prompts.loadChapterIngestion?.()
-      : undefined
-    const promptText = [
-      basePrompt.text,
-      ...appendices,
-      ingestionPrompt?.text,
-    ].filter((text): text is string => text !== undefined && text.trim().length > 0).join("\n\n")
+    const promptText = [basePrompt.text, ...appendices].join("\n\n")
     const prompt = promptText === basePrompt.text
       ? basePrompt
       : { ...basePrompt, text: promptText, digest: digest(promptText) }
@@ -3380,6 +3373,7 @@ export class TurnOrchestrator {
             contextChainId: input.modelContextChainId,
             contextMessages,
             phasePrompt: prompt,
+            ...(ingestion?.skill === undefined ? {} : { ingestionSkill: ingestion.skill }),
             ...(input.signal === undefined ? {} : { signal: input.signal }),
           },
         })

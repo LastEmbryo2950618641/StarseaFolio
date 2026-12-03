@@ -1,5 +1,5 @@
 import { startTransition, useEffect, useState } from "react"
-import type { GraphRevisionTask } from "@starseafolio/contracts"
+import { CHAPTER_INGESTION_STAGES, type GraphRevisionTask } from "@starseafolio/contracts"
 
 import { invokeBackend } from "../../api/client.js"
 
@@ -10,16 +10,9 @@ export type ChapterIngestActivity = Readonly<{
   total: number | null
 }>
 
-export const CHAPTER_INGEST_PHASE_LABELS: Record<string, string> = {
-  settings_extraction: "抽取并写入设定",
-  work_style_revision: "风格抽取与融合",
-  graph_governance: "准备修订与证据",
-  dependency_audit: "分析依赖与影响",
-  graph_structure_plan: "生成图变更",
-  graph_governance_review: "审核与查询验证",
-  frontier_settlement: "更新推演前沿",
-  commit_review: "校验并提交",
-}
+export const CHAPTER_INGEST_PHASE_LABELS: Readonly<Record<string, string>> = Object.fromEntries(
+  CHAPTER_INGESTION_STAGES.map(({ phase, label }) => [phase, label]),
+)
 
 export function resolveChapterIngestActivity(
   task: GraphRevisionTask | undefined,

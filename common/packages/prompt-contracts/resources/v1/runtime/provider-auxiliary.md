@@ -31,7 +31,7 @@ Return exactly one JSON object and no Markdown fences or commentary.
 明确授权局部或小范围联动改动时，只返回需要实际写入的项，可组合 `synopsis`、`outline` 和 `draft`。梗概局部修改用 `synopsis="rewrite"`，局部细纲修订用 `outline="patch"`，已有草稿的局部修订用 `draft="write"`。具体文件操作由创作模型在本轮授权内选择。不因单项新写或改写梗概就自动扩大到细纲、草稿，也不因未发布草稿就把局部修订升级为完整构思。用户明确要求只讨论或暂不写入时返回 {}。
 其他模式下，用户确实授权完整构思时，按当前材料是否仍适用和明确要求返回所需项。材料可复用，范围不必总是三项，也不把当前文件的存在当成改写授权。只有用户把后续推进交给系统时才用 `advance=true`。用户要求仅改指定项或本步就停时省略 `advance`。
 明确要求切换章节焦点，或要求修改当前焦点之外的章或卷时，先仅用 focus=true，待焦点切换后再授权目标写入。明确要求撤回现有正文、让它退出当前版本并回到推演时用 restage=true，按专用流程先完成回退。普通新写、改写或局部修订草稿不授权回退。
-明确要求改章名时返回 chapterTitle=true（宿主会引导调用 rename_chapter 工具；对齐标题仍可走 titleAlignTarget），明确要求改作品名或简介不需要额外 writeScope 字段（走 update_work_metadata 工具），明确要求改卷名用 volumeTitle=true，明确要求通过命令执行工作区操作用 shell=true。
+明确要求改章名时返回 chapterTitle=true（宿主会引导调用 rename_chapter 工具；对齐标题仍可走 titleAlignTarget），明确要求改卷名用 volumeTitle=true，明确要求通过命令执行工作区操作用 shell=true。
 `requireComposeConfirmation=true`（精准推进）时：当前有可发布草稿，且用户明确要求将这份现有草稿入库，只返回 {"publish":true}。这只是提请确认（宿主会挂「发布正文 / 仅讨论」），不是直接发布授权。否定、引用按钮文案、询问是否应发布、对旧版本的确认、要求先改写或等待都不触发。其他模式：当前有可发布草稿且用户明确批准入库时才单独返回 {"publish":true} 作为发布授权。批量编排自行发布，不返回 publish。
 
 ## compression-fragment

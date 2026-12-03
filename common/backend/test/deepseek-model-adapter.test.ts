@@ -8,6 +8,7 @@ import { PROTOCOL_VERSION, type PhaseRequestEnvelope, type PhaseResultEnvelope }
 import { APIConnectionError } from "openai"
 import { describe, expect, it, vi } from "vitest"
 import { createGraphRevisionModel } from "../src/application/chapters/graph-revision-model.js"
+import { prepareIngestionPhase } from "../src/application/turns/ports/ai-model-port.js"
 
 import {
   DeepSeekAiModelAdapter,
@@ -44,6 +45,32 @@ describe("DeepSeekAiModelAdapter", () => {
     await expect(adapter.reviewDraftStyle({ instructions, ...materials })).rejects.toThrow("有效的文风审核结果")
     complete.mockResolvedValueOnce({ content: '{"verdict":"revise","issues":[]}' })
     await expect(adapter.reviewDraftStyle({ instructions, ...materials })).rejects.toThrow("有效的文风审核结果")
+  })
+
+  it("loads only the requested editing skills for an isolated review follow-up", async () => {
+    const issues = ["最后一句太抽象。", "细纲中缺少停顿安排。"]
+    const ops = [{ oldText: "他没动。", newText: "他捏紧车票。" }]
+    const ids = ["synopsis-to-outline", "outline-to-draft"] as const
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>()
+      .mockResolvedValueOnce({ content: JSON.stringify({ loadSkills: ids, issues }), usage: { prompt_tokens: 8, completion_tokens: 2 } })
+      .mockResolvedValueOnce({ content: JSON.stringify({ verdict: "revise", issues, ops }), usage: { prompt_tokens: 12, completion_tokens: 4 } })
+    const loadEditSkills = vi.fn().mockResolvedValue(ids.map((skillId) => ({ skillId, text: `技能正文 ${skillId}` })))
+    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+      { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
+    const materials = { instructions: "审核技能", synopsis: "梗概", outline: "细纲", draft: "广播响了。他没动。" }
+
+    expect(await adapter.reviewDraftStyle({ ...materials, loadEditSkills })).toMatchObject({
+      verdict: "revise", issues, ops, usage: { modelCalls: 2, inputTokens: 20, outputTokens: 6 },
+    })
+    expect(loadEditSkills).toHaveBeenCalledExactlyOnceWith(ids)
+    expect(complete.mock.calls[0]?.[0].messages).toHaveLength(2)
+    expect(complete.mock.calls[0]?.[0].messages[1]?.content).toContain('"availableEditSkills":["user-to-synopsis","synopsis-to-outline","outline-to-draft"]')
+    expect(complete.mock.calls[1]?.[0].messages.at(-1)?.content).toContain("技能正文 outline-to-draft")
+    expect(complete.mock.calls[1]?.[0].messages.at(-1)?.content).not.toContain("技能正文 user-to-synopsis")
+
+    complete.mockResolvedValueOnce({ content: JSON.stringify({ loadSkills: ids, issues }) })
+    await expect(adapter.reviewDraftStyle({ ...materials, readOnly: true, loadEditSkills })).rejects.toThrow("有效的文风审核结果")
+    expect(loadEditSkills).toHaveBeenCalledTimes(1)
   })
 
   it("preserves exact replacement text and rejects invalid style-review patches", async () => {
@@ -92,7 +119,7 @@ describe("DeepSeekAiModelAdapter", () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: "折叠后的入库摘要。" })
     const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
-    const marker = "沿用作者已确认发布的草稿版本和范围"
+    const marker = "沿用作者已确认提交的正文版本和范围"
 
     await adapter.compressContext({ texts: ["第一章正文。"], businessStage: "ingestion" })
     await adapter.compressContext({ texts: ["仍在入库。"], businessStage: "ingestion" })
@@ -100,7 +127,11 @@ describe("DeepSeekAiModelAdapter", () => {
 
     const folded = complete.mock.calls.slice(0, 2).map((call) => call[0].messages.map((message) => message.content).join("\n"))
     expect(folded).toHaveLength(2)
-    for (const prompt of folded) expect(prompt).toContain(marker)
+    for (const prompt of folded) {
+      expect(prompt.split(marker)).toHaveLength(2)
+      expect(prompt).not.toContain("当前入库子阶段 `")
+    }
+    expect(complete.mock.calls.every(([call]) => call.tools === undefined)).toBe(true)
     expect(complete.mock.calls[2]?.[0].messages.map((message) => message.content).join("\n")).not.toContain(marker)
   })
 
@@ -273,6 +304,141 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(messages[reminderIndex - 1]?.content).toBe((request.input as { userInput: string }).userInput)
     expect(messages[reminderIndex - 2]?.content).toContain("本轮输入原文")
     expect(messages.filter((message) => message.content.includes("按本轮作者原文保留明确的范围"))).toHaveLength(1)
+  })
+
+  it.each([
+    { protocol: "openai_chat_completions", stream: false },
+    { protocol: "openai_chat_completions", stream: true },
+    { protocol: "openai_responses", stream: false },
+    { protocol: "openai_responses", stream: true },
+  ] as const)("round-trips the scoped ingestion Skill over $protocol (stream=$stream)", async ({ protocol, stream }) => {
+    const request = createRequest({ input: { ...createRequest().input as object, workflow: "revision" } })
+    const customDuty = "核对作者在工作区补充的入库范围。"
+    const shared = "沿用作者已确认提交的正文版本和范围"
+    const prompts = new NodePromptResourceAdapter(promptRoot, {
+      readOverride: async (path) => {
+        if (path === "resources/v1/prompt-docs/stages/03-ingestion.md") return shared
+        if (path !== "resources/v1/prompt-docs/stages/06-ingestion-graph-governance.md") return undefined
+        return [
+          "<!-- phase:interpret -->",
+          customDuty,
+          "本次可用 Skill ID：`ingestion-interpret`。",
+          "<!-- /phase:interpret -->",
+        ].join("\n")
+      },
+    })
+    const { prompt, skill } = await prepareIngestionPhase(prompts, request.phase)
+    const session = { ...skill!, load: vi.fn(skill!.load) }
+    const onSchemaRepair = vi.fn()
+    const options = { phasePrompt: prompt, ingestionSkill: session, onSchemaRepair,
+      ...(stream ? { onPartial: vi.fn() } : {}) }
+    const fake = await new FakeAiModelAdapter().execute(request)
+    const final = JSON.stringify(toModelResult(fake.result))
+    const next = { ...request, envelopeId: randomUUID(), phase: "rule_assembly" as const,
+      remainingBudget: { ...request.remainingBudget, remainingCalls: 1 } }
+    const nextResult = await new FakeAiModelAdapter().execute(next)
+    const nextFinal = JSON.stringify(toModelResult(nextResult.result))
+    const supplement = JSON.stringify({ outcome: "request_read", requestedReads: [{ reason: "核对旧站台",
+      expectedEvidence: "旧站台设定", query: { exactKeys: ["旧站台"] } }], citedReadIds: [],
+      unresolvedDependencies: [], reason: "缺少设定证据", selfReview: "需补读" })
+    const isResponses = protocol === "openai_responses"
+    const wires: Record<string, unknown>[] = []
+    const argumentsFor = (skillId: string) => JSON.stringify({ skillId })
+    const calls = [
+      { id: "call_current", arguments: argumentsFor(session.id) },
+      { id: "call_duplicate", arguments: argumentsFor(session.id) },
+      { id: "call_other_phase", arguments: argumentsFor("ingestion-rule-assembly") },
+    ]
+    const server = createServer((incoming, response) => {
+      const chunks: Buffer[] = []
+      incoming.on("data", (chunk: Buffer) => { chunks.push(chunk) })
+      incoming.on("end", () => {
+        wires.push(JSON.parse(Buffer.concat(chunks).toString("utf8")))
+        const round = wires.length
+        const body = round === 2 ? supplement : round === 4 ? nextFinal : final
+        const usage = { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 }
+        const nativeCalls = calls.map(({ id, arguments: args }, index) => ({ index, id, type: "function",
+          function: { name: "load_skill", arguments: args } }))
+        const completed = { id: `resp_${round}`, object: "response", status: "completed",
+          usage: { input_tokens: 12, output_tokens: 4, total_tokens: 16 },
+          output: round === 1 ? calls.map(({ id, arguments: args }, index) => ({
+            id: `fc_${index}`, type: "function_call", name: "load_skill", call_id: id, arguments: args, status: "completed",
+          })) : [{ type: "message", role: "assistant", content: [{ type: "output_text", text: body }] }] }
+        const finish = round === 1 ? "tool_calls" : "stop"
+        if (!stream) {
+          response.writeHead(200, { "content-type": "application/json" })
+          response.end(JSON.stringify(isResponses ? completed : { id: `chat_${round}`, usage,
+            choices: [{ finish_reason: finish, message: round === 1 ? { content: null, tool_calls: nativeCalls } : { content: body } }] }))
+        } else {
+          response.writeHead(200, { "content-type": "text/event-stream" })
+          if (isResponses) {
+            response.end(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: completed })}\n\n`)
+          } else {
+            const delta = round === 1 ? { tool_calls: nativeCalls } : { content: body }
+            response.write(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: finish }], usage })}\n\n`)
+            response.end("data: [DONE]\n\n")
+          }
+        }
+      })
+    })
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve) })
+    const { port } = server.address() as AddressInfo
+    const adapter = new DeepSeekAiModelAdapter({ ...defaultDeepSeekRuntimeConfig, apiProtocol: protocol,
+      baseUrl: `http://127.0.0.1:${port}`, maxAttempts: 1, maxSchemaRepairAttempts: 0, reasoningEffort: "none" },
+    { getSecret: () => Promise.resolve("test-key") }, prompts)
+    const common = "沿用作者已确认提交的正文版本和范围"
+    const detail = "【skill:ingestion-interpret】"
+    try {
+      expect(session.load).not.toHaveBeenCalled()
+      const first = await adapter.execute(request, options)
+      expect(first.result).toMatchObject({ outcome: "request_read", requestedReads: [{ query: { exactKeys: ["旧站台"] } }] })
+      expect(first.usage).toMatchObject({ modelCalls: 2, inputTokens: 24, outputTokens: 8 })
+      expect(JSON.stringify(first.contextExchange)).not.toContain(detail)
+      expect(session.load).toHaveBeenCalledOnce()
+      const firstTool = (wires[0]?.tools as Record<string, unknown>[])[0]
+      expect(isResponses ? firstTool : firstTool?.function).toMatchObject({ name: "load_skill",
+        parameters: { properties: { skillId: { enum: [session.id] } } } })
+      expect(JSON.stringify(wires[0])).toContain(session.id)
+      expect(JSON.stringify(wires[0])).toContain(customDuty)
+      expect(JSON.stringify(wires[0])).not.toContain("初步取证方向")
+      expect(JSON.stringify(wires[0])).not.toContain("ingestion-rule-assembly")
+      expect(JSON.stringify(wires[0])).not.toContain(detail)
+      expect(wires[1]?.tool_choice).toBe("none")
+      const continuation = (wires[1]?.[isResponses ? "input" : "messages"] as Record<string, unknown>[])
+      const resultItems = continuation.filter((item) => isResponses ? item.type === "function_call_output" : item.role === "tool")
+      expect(resultItems.map((item) => item[isResponses ? "call_id" : "tool_call_id"])).toEqual(calls.map(({ id }) => id))
+      expect(resultItems.map((item) => JSON.parse(String(item[isResponses ? "output" : "content"])))).toEqual([
+        expect.objectContaining({ status: "skill_loaded", text: expect.stringContaining(detail) }),
+        expect.objectContaining({ status: "skill_already_loaded" }),
+        expect.objectContaining({ status: "error", code: "skill_not_available" }),
+      ])
+      if (isResponses) {
+        expect(continuation.filter((item) => item.type === "function_call").map((item) => item.call_id))
+          .toEqual(calls.map(({ id }) => id))
+      } else {
+        expect(continuation.at(-4)).toMatchObject({ role: "assistant", tool_calls: calls.map(({ id }) => ({ id })) })
+      }
+      const resumed = await adapter.execute({ ...request, envelopeId: randomUUID() }, options)
+      expect(resumed.result.outcome).toBe(fake.result.outcome)
+      expect(resumed.usage.modelCalls).toBe(1)
+      expect(wires[2]?.tools).toBeUndefined()
+      expect(JSON.stringify(wires[2])).toContain(detail)
+
+      const nextExecution = await adapter.execute(next, stream ? { onPartial: vi.fn() } : undefined)
+      expect(nextExecution.result).toMatchObject({ phase: next.phase, outcome: nextResult.result.outcome })
+      expect(wires[3]?.tools).toBeUndefined()
+      expect(JSON.stringify(wires[3])).toContain("ingestion-rule-assembly")
+      expect(JSON.stringify(wires[3])).not.toContain(customDuty)
+      expect(JSON.stringify(wires[3])).not.toContain(detail)
+      expect(wires.every((wire) => JSON.stringify(wire).split(common).length === 2)).toBe(true)
+      expect(session.load).toHaveBeenCalledOnce()
+      expect(onSchemaRepair).not.toHaveBeenCalled()
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => { if (error === undefined) resolve(); else reject(error) })
+      })
+    }
   })
 
   it("sends the base and proposed chapter prose to the revision reviewer", async () => {

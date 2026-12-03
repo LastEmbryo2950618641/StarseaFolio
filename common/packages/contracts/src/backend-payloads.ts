@@ -92,17 +92,20 @@ export const projectDeleteResultSchema = z.object({
   ok: z.literal(true),
 })
 export type ProjectDeleteResult = z.infer<typeof projectDeleteResultSchema>
-export const projectSuggestDisplayNamePayloadSchema = projectSettingsReadPayloadSchema.extend({
+export const workMetadataTargetSchema = z.enum(["displayName", "description"])
+export type WorkMetadataTarget = z.infer<typeof workMetadataTargetSchema>
+
+export const projectRefreshWorkMetadataPayloadSchema = projectSettingsReadPayloadSchema.extend({
+  target: workMetadataTargetSchema,
   model: modelSelectionSchema.optional(),
   historyNames: z.array(z.string().trim().min(1).max(200)).max(16).optional(),
 })
-export type ProjectSuggestDisplayNamePayload = z.infer<typeof projectSuggestDisplayNamePayloadSchema>
-export const projectSuggestDisplayNameResultSchema = z.object({
-  displayName: z.string().trim().min(1).max(200),
-  description: z.string().trim().max(300).default(""),
-  alternatives: z.array(z.string().trim().min(1).max(200)).max(5).optional(),
-})
-export type ProjectSuggestDisplayNameResult = z.infer<typeof projectSuggestDisplayNameResultSchema>
+export type ProjectRefreshWorkMetadataPayload = z.infer<typeof projectRefreshWorkMetadataPayloadSchema>
+export const projectRefreshWorkMetadataResultSchema = z.discriminatedUnion("target", [
+  z.object({ target: z.literal("displayName"), displayName: z.string().trim().min(1).max(200) }),
+  z.object({ target: z.literal("description"), description: z.string().trim().min(1).max(300) }),
+])
+export type ProjectRefreshWorkMetadataResult = z.infer<typeof projectRefreshWorkMetadataResultSchema>
 export const projectSettingsSavePayloadSchema = projectSettingsReadPayloadSchema.extend({
   settings: projectSettingsSchema,
 })
@@ -802,7 +805,7 @@ export const backendPayloadSchemas = {
   "project.rename": projectRenamePayloadSchema,
   "project.metadata.read": projectSettingsReadPayloadSchema,
   "project.delete": projectDeletePayloadSchema,
-  "project.suggestDisplayName": projectSuggestDisplayNamePayloadSchema,
+  "project.refreshWorkMetadata": projectRefreshWorkMetadataPayloadSchema,
   "project.validate": projectWorkspacePayloadSchema,
   "project.settings.read": projectSettingsReadPayloadSchema,
   "project.settings.save": projectSettingsSavePayloadSchema,

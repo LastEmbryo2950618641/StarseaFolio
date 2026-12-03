@@ -58,6 +58,15 @@ describe("prompt paths", () => {
     expect(promptTag("提示词/基础规则/阶段提示词/章节入库阶段/01.md")).toBe("章节入库阶段")
   })
 
+  it("labels each editable ingestion document with the matching progress stage", () => {
+    const labels = ["抽取并写入设定", "风格抽取与融合", "准备修订与证据", "分析依赖与影响",
+      "生成图变更", "独立审核与查询验证", "更新推演前沿", "校验并提交"]
+    const directory = "提示词/基础规则/阶段提示词"
+    expect(promptTag(`${directory}/04-章节入库阶段.md`)).toBe("章节入库阶段")
+    expect(labels.map((label, index) => promptTag(`${directory}/${String(index + 5).padStart(2, "0")}-${label}.md`)))
+      .toEqual(labels)
+  })
+
   it("recognizes user rule categories and their selectable prompt types", () => {
     expect(userPromptCategory("提示词/用户规则")).toBeUndefined()
     expect(userPromptCategory("提示词/用户规则/阶段提示词")).toBe("阶段提示词")

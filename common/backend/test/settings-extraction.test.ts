@@ -83,6 +83,35 @@ describe("settings extraction", () => {
     })
   })
 
+  it("does not write the work introduction through automatic settings extraction", async () => {
+    await withHarness(async (harness) => {
+      const runtime = await harness.container.getRuntime(harness.projectId, harness.workspaceRootRef)
+      await runtime.saveWorkDescription("原简介。")
+      const service = runtime.createSettingsExtractionService()
+      const markdown = "# 作品简介\n\n不应写入。\n"
+      const result = await service.commitArtifact({
+        projectId: harness.projectId, workspaceRootRef: harness.workspaceRootRef,
+        taskId: randomUUID(), phaseRunId: randomUUID(),
+        proposals: [
+          { payload: { kind: "create", relativePath: "设定集/作品简介.md", markdown } },
+          { payload: { kind: "update", relativePath: "设定集/作品简介.md", markdown } },
+          { payload: { kind: "merge", targetPath: "设定集/作品简介.md", mergedFromPaths: ["设定集/readme.md"], markdown } },
+          { payload: { kind: "create", relativePath: "设定集/海港.md", markdown: "# 海港\n" } },
+        ],
+      })
+      expect(result.map(({ payload, status }) => ({ payload, status }))).toEqual([
+        { payload: { kind: "create", relativePath: "设定集/海港.md", markdown: "# 海港\n" }, status: "approved" },
+      ])
+      expect(await runtime.readWorkDescription()).toBe("原简介。")
+      expect(await runtime.readMarkdown("设定集/海港.md")).toBe("# 海港\n")
+      await invoke(harness, "workspace.save", {
+        projectId: harness.projectId, workspaceRootRef: harness.workspaceRootRef,
+        relativePath: "设定集/作品简介.md", content: "# 作品简介\n\n作者手改。\n",
+      })
+      expect(await runtime.readWorkDescription()).toBe("作者手改。")
+    })
+  })
+
   it("rejects pending proposals without writing workspace files", async () => {
     await withHarness(async (harness) => {
       const runtime = await harness.container.getRuntime(harness.projectId, harness.workspaceRootRef)

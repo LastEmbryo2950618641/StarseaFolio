@@ -4,6 +4,17 @@ import type { PhaseRequestEnvelope, VisibleModelContextMessage } from "@starseaf
 import { ModelContextAppender } from "../src/index.js"
 
 describe("ModelContextAppender", () => {
+  it("sends the explicitly selected metadata target with its story context", () => {
+    const request = { ...createRequest(), phase: "work_naming" as const }
+    const workNaming = {
+      target: "description", currentDisplayName: "海港来信", currentDescription: "这是原简介。",
+      avoidNames: [], volumeNames: ["逆潮"], chapterHeadings: ["旧信"], synopsisExcerpts: ["少年追查海港旧信。"], recentDiscussion: [],
+    }
+    const source = createModelRequest([], {})
+    const delta = new ModelContextAppender().createDelta(request, { ...source, input: { ...source.input, workNaming } }, [])
+    expect(delta).toMatchObject({ input: { workNaming } })
+  })
+
   it("preserves revision prose, deduplicates it, and appends edited prose within the same turn", () => {
     const appender = new ModelContextAppender()
     const request = { ...createRequest(), phase: "revision_review" as const }

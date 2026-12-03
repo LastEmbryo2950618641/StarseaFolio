@@ -108,6 +108,7 @@ function selectCoreTurnInput(
     "allowWorkspaceChapterReads",
     "presentation",
     "projectSettings",
+    "workNaming",
   ].flatMap((key): [string, unknown][] => input[key] === undefined ? [] : [[key, input[key]]])
   if (input.synopsisDiscuss !== undefined) {
     entries.push(["synopsisDiscuss", slimSynopsisDiscuss(input.synopsisDiscuss, previousInputs)])

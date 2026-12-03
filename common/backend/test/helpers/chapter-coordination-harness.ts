@@ -76,12 +76,13 @@ export async function openChapterHarness(
     model: options?.model ?? new FakeAiModelAdapter(randomUUID),
   })
   const facade = new BackendFacade(container)
-  await facade.handle({
+  const created = await facade.handle({
     protocolVersion: PROTOCOL_VERSION,
     requestId: randomUUID(),
     method: "project.create",
     payload: { projectId, displayName, workspaceRootRef },
   })
+  if (!created.ok) throw new Error(`project.create failed: ${JSON.stringify(created.error)}`)
   if (options?.workStyleGateReady !== false) {
     const styleMarkdown = [
       "# 作品风格",

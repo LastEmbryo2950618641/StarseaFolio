@@ -1633,9 +1633,7 @@ export class ProjectRuntime {
       webResearch: createDefaultWebResearchPort(),
       readProjectSettings: () => this.readSettings(),
       readDisplayName: () => this.readDisplayName(),
-      renameDisplayName: (displayName) => this.renameDisplayName(displayName),
       readWorkDescription: () => this.readWorkDescription(),
-      saveWorkDescription: (description) => this.saveWorkDescription(description),
       readTurnMonitor: async () => {
         const row = await this.database.selectFrom("tasks")
           .select(["id", "status", "last_phase"])

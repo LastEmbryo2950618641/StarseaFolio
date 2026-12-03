@@ -308,8 +308,10 @@ html, body, #root, .app-chrome, .app-shell, .launcher {
 .work-name-overview { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-primary); }
 .work-name-current-title { color: var(--text); font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
 .work-name-description-heading { display: flex; align-items: center; justify-content: space-between; color: var(--text-muted); font-size: 11px; }
+.work-name-description-actions { display: flex; align-items: center; gap: 2px; }
 .work-name-description-heading button { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--text-muted); cursor: pointer; }
-.work-name-description-heading button:hover { color: var(--text); background: var(--bg-hover); }
+.work-name-description-heading button:hover:not(:disabled) { color: var(--text); background: var(--bg-hover); }
+.work-name-description-heading button:disabled { cursor: default; opacity: 0.55; }
 .work-name-description { margin: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
 .work-name-description-form { display: grid; gap: 8px; }
 .work-name-description-form textarea { width: 100%; resize: vertical; min-height: 100px; border: 1px solid var(--border); border-radius: 5px; padding: 8px; background: var(--bg-input); color: var(--text); line-height: 1.6; }
