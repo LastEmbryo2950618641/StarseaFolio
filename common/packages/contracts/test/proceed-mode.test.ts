@@ -65,6 +65,30 @@ describe("discuss proceed mode contracts", () => {
     })).toBe(true)
   })
 
+  it("接收讨论确认模式，拒绝旧模式作为确认模式", () => {
+    const payload = { projectId, workspaceRootRef, message: "继续讨论第一章" }
+    for (const confirmationMode of ["user_key", "user_all"]) {
+      const parsed = synopsisConversationSendPayloadSchema.parse({ ...payload, confirmationMode })
+      expect(parsed.confirmationMode).toBe(confirmationMode)
+      expect(parsed).not.toHaveProperty("agentMode")
+      expect(parsed).not.toHaveProperty("proceedMode")
+    }
+    for (const confirmationMode of ["auto", "plan", "accept_edits", "precise", "batch"]) {
+      expect(synopsisConversationSendPayloadSchema.safeParse({ ...payload, confirmationMode }).success).toBe(false)
+    }
+    const decision = synopsisConversationSendPayloadSchema.parse({
+      ...payload,
+      discussWriteDecision: {
+        confirmationId: "00000000-0000-4000-8000-000000000011",
+        decision: "approve",
+      },
+    })
+    expect(decision.discussWriteDecision).toEqual({
+      confirmationId: "00000000-0000-4000-8000-000000000011",
+      decision: "approve",
+    })
+  })
+
   it("accepts proceedMode on send payload and migrates legacy batchProceed", () => {
     const withMode = synopsisConversationSendPayloadSchema.parse({
       projectId,

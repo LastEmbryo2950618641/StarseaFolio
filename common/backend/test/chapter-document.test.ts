@@ -29,6 +29,17 @@ describe("chapter document title contract", () => {
       .toBe("# 第一章 世界种子\n\n正文从这里开始。")
   })
 
+  it("round-trips the exact separated body, even when its first line is the chapter heading", () => {
+    const heading = "第一章 雨夜旧站台"
+    for (const body of ["", "\n\r\n  缩进  \r\n\n", "# 第一章 雨夜旧站台\r\n\n# 手记\n末尾  ", "\uFEFF记录\r\n", "  "]) {
+      expect(readChapterBody(heading, assembleChapterDocument(heading, body))).toBe(body)
+    }
+    const body = "  记录\r\n\r\n# 手记\n末尾  \n"
+    expect(readChapterBody(heading, `\uFEFF# ${heading}\r\n\r\n${body}`)).toBe(body)
+    const other = `# 第二章 雨夜旧站台\r\n\r\n${body}`
+    expect(readChapterBody(heading, other)).toBe(other)
+  })
+
   it("does not infer a title from body text", () => {
     expect(assembleChapterDocument("第一章 灯火新生", "正文第一行不是标题。\n\n正文继续。"))
       .toBe("# 第一章 灯火新生\n\n正文第一行不是标题。\n\n正文继续。")

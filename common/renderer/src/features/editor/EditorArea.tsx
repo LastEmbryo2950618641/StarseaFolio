@@ -161,16 +161,14 @@ type Props = Readonly<{
   synopsisDraftRestore?: { text: string; token: number } | undefined
   pendingStagingPromotes?: readonly SynopsisStagingPromoteProposal[]
   onSynopsisSend(message: string, options?: Readonly<{
-    agentMode?: "auto" | "plan" | "accept_edits"
-    proceedMode?: "precise" | "single" | "batch" | "custom"
-    customProceedGates?: import("@starseafolio/contracts").DiscussCustomProceedGates
-    writePermissionMode?: "full" | "settings_write_confirm"
+    confirmationMode?: import("@starseafolio/contracts").DiscussConfirmationMode
     noProgressGuardEnabled?: boolean
     noProgressGuardLimit?: number
     setupAnswerTo?: string
     publishDraftVersionId?: string
     preciseAction?: "start_compose" | "discuss_only" | "publish"
     chapterSequence?: number
+    discussWriteDecision?: { confirmationId: string; decision: "approve" | "reject" }
   }>): Promise<void>
   onSynopsisStop?(): Promise<void>
   onSynopsisRefreshChoices(messageId: string): Promise<void>

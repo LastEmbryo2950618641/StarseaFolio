@@ -2148,6 +2148,39 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(onSchemaRepair).not.toHaveBeenCalled()
   })
 
+  it.each(["draft_written", "rejected"])("keeps the original author Markdown, call and %s receipt in order", async (status) => {
+    const author = "  把本站台的三段写入工作草稿。\n\n- 只写一次。  "
+    const path = "工作草稿/第1章.md"
+    const body = "一个独立的合成段落。\n".repeat(100)
+    const receipt = JSON.stringify({ protocol: "synopsis-tools-v1", name: "write_file", action: "invoke", path, status })
+    const request = createRequest({ phase: "synopsis_discuss", input: { userInput: author } })
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>()
+      .mockResolvedValueOnce({ content: status === "rejected" ? `已经写入。\n${body}` : null,
+        toolCalls: [{ id: "test-write-1", name: "write_file", arguments: JSON.stringify({ path, content: body }) }] })
+      .mockResolvedValueOnce({ content: "收到宿主回执。" })
+    const prompts = new NodePromptResourceAdapter(promptRoot)
+    const before = "# 作者消息前\n\n保留这段 **原始规则**。"
+    const after = "# 作者消息后\n\n保留这个 `收束标记`。"
+    vi.spyOn(prompts, "loadUserMessageBrackets").mockResolvedValueOnce({ before, after })
+      .mockResolvedValueOnce({ before: "新版前文", after: "新版后文" })
+    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+      { getSecret: () => Promise.resolve("test-key") }, prompts, { complete })
+    const opts = { authorMessage: author, outputMode: "text" as const, discussToolNames: ["write_file" as const] }
+    const first = (await adapter.execute(request, opts)).contextExchange!
+    const savedCall = first.responseMessage.content!
+    expect(JSON.parse(savedCall)).toEqual({ toolRequests: [{ id: "test-write-1", name: "write_file", action: "invoke" }] })
+    const second = await adapter.execute(request, { ...opts, contextMessages: [...first.requestMessages, first.responseMessage,
+      { role: "system" as const, kind: "phase_instruction" as const, content: receipt }].map((m, sequence) => ({ ...m, content: m.content!, messageId: randomUUID(), sequence })) })
+    const wire = complete.mock.calls[1]![0].messages
+    const i = wire.findIndex(m => m.content === author)
+    expect(wire.map(m => m.content).slice(i - 1, i + 2)).toEqual([before, author, after])
+    expect(wire.filter(m => m.content === author)).toHaveLength(1)
+    expect(second.contextExchange!.requestMessages.some(m => m.kind === "author_message" || m.kind === "author_bracket")).toBe(false)
+    const call = wire.findIndex(m => m.role === "assistant" && m.content === savedCall)
+    expect(call).toBeGreaterThan(i + 1)
+    expect(wire.findIndex(m => m.content === receipt)).toBeGreaterThan(call)
+  })
+
   it("accepts flat write_draft native tool args without nested arguments string", async () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({
       content: "正在写入草稿。",

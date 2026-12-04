@@ -42,7 +42,8 @@ export class CreativeSetupCoordinator {
     priorMessages: readonly SynopsisConversationMessage[]
     regenerate?: boolean
     generate: (state: CreativeSetupState) => Promise<InterviewReply>
-  }>): Promise<Readonly<{
+    confirmWrite?: (summary: string) => Promise<boolean>
+  }>): Promise<Readonly<{ declined: true; content: string }> | Readonly<{
     content: string
     choices: readonly SynopsisConversationChoice[]
     questionId: string
@@ -106,6 +107,9 @@ export class CreativeSetupCoordinator {
           const path = PROTAGONIST_SETTINGS_PATH
           const previous = await this.dependencies.workspace.readMarkdown(input.workspaceRootRef, path).catch(() => "")
           if (this.dependencies.workspace.updateCharacter === undefined) throw new Error("人物字段接口不可用，主角门禁未推进")
+          if (input.confirmWrite !== undefined && !(await input.confirmWrite("写入主角设定并更新设定集索引"))) {
+            return { declined: true as const, content: "已保留你确认的主角信息，未写入设定集。" }
+          }
           const complete = await this.dependencies.workspace.updateCharacter(input.workspaceRootRef, {
             relativePath: path, mode: previous ? "update" : "create",
             ...(previous ? { expectedContent: previous } : {}),
@@ -141,6 +145,9 @@ export class CreativeSetupCoordinator {
             storyline, storylineConfirmedAtMs: this.dependencies.now(),
           }
           const markdown = serializeVolumePlanningState(plan)
+          if (input.confirmWrite !== undefined && !(await input.confirmWrite(`写入「${input.volumeFolderName}」主线与支线规划`))) {
+            return { declined: true as const, content: "已保留你确认的主支线信息，未写入卷规划。" }
+          }
           await this.dependencies.workspace.saveUserMarkdown(input.workspaceRootRef, path, markdown)
           const saved = await this.dependencies.workspace.readMarkdown(input.workspaceRootRef, path)
           if (digest(saved) !== digest(markdown)) throw new Error("卷主支线写入核对失败，门禁未推进")

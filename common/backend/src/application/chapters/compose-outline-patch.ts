@@ -1,6 +1,6 @@
 import type { SynopsisDiscussArtifact } from "@starseafolio/prompt-contracts"
 
-import { normalizeNewlines } from "./markdown-search-replace.js"
+import { normalizeNewlines } from "./chapter-file-tools-port.js"
 
 export type ComposeOutlineBodyEdits = NonNullable<SynopsisDiscussArtifact["bodyEdits"]>
 type OutlineWriteAuthorization = Pick<NonNullable<SynopsisDiscussArtifact["planningWriteIntent"]>, "outline">

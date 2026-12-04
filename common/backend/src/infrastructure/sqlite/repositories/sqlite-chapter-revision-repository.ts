@@ -36,6 +36,7 @@ export class SqliteChapterRevisionRepository implements ChapterRevisionRepositor
       heading: input.heading,
       content_ref: input.contentRef,
       content_digest: input.contentDigest,
+      proposed_body_format: input.proposedBodyFormat,
       base_content_digest: input.baseContentDigest,
       input_mode: input.inputMode ?? "direct",
       submission_mode: input.submissionMode ?? null,
@@ -172,6 +173,7 @@ export class SqliteChapterRevisionRepository implements ChapterRevisionRepositor
     heading: string
     contentRef: string
     contentDigest: string
+    proposedBodyFormat: "exact"
     predecessorSourceId: string
     publishPath?: string
     updatedAtMs: number
@@ -184,6 +186,7 @@ export class SqliteChapterRevisionRepository implements ChapterRevisionRepositor
       heading: input.heading,
       content_ref: input.contentRef,
       content_digest: input.contentDigest,
+      proposed_body_format: input.proposedBodyFormat,
       review_id: null,
       decision: "pending",
       decision_id: null,
@@ -305,6 +308,7 @@ export class SqliteChapterRevisionRepository implements ChapterRevisionRepositor
       contentRef: row.content_ref,
       contentScopeId: row.content_scope_id ?? "",
       baseContentDigest: row.base_content_digest,
+      proposedBodyFormat: row.proposed_body_format,
       ...(finalization === undefined ? {} : { finalization: mapFinalization(finalization) }),
     }
   }

@@ -10,6 +10,12 @@ describe("discuss block notes", () => {
     })).toEqual(["chapterDraftProposal（5字）"])
   })
 
+  it("identifies structured outline patches as pending writes", () => {
+    expect(describeDiscussWrites({
+      bodyEdits: { target: "outline", ops: [{ oldText: "旧句", newText: "新句" }] },
+    })).toEqual(["bodyEdits（1处）"])
+  })
+
   it("tells the model a rejected write was not saved and must be submitted again", () => {
     const note = formatDiscussBlockNote({
       message: "同人原作还没有读进证据，请先 request_read。",

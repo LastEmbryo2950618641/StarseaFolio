@@ -42,10 +42,20 @@ export const synopsisConversationChoiceSchema = z.object({
     "promote_draft_to_body",
     "start_compose",
     "discuss_only",
+    "confirm_discuss_write",
+    "reject_discuss_write",
   ]),
+  /** Backend-issued identity for a pending tool/write confirmation. */
+  confirmationId: idSchema.optional(),
   chapterSequence: z.number().int().positive().optional(),
 })
 export type SynopsisConversationChoice = z.infer<typeof synopsisConversationChoiceSchema>
+
+export const discussWriteDecisionSchema = z.object({
+  confirmationId: idSchema,
+  decision: z.enum(["approve", "reject"]),
+})
+export type DiscussWriteDecision = z.infer<typeof discussWriteDecisionSchema>
 
 export const turnMonitorPhaseSnapshotSchema = z.object({
   phase: z.string().min(1),
@@ -178,7 +188,11 @@ export const synopsisConversationStreamRunSchema = z.object({
 })
 export type SynopsisConversationStreamRun = z.infer<typeof synopsisConversationStreamRunSchema>
 
-/** Claude Code–style discuss agent mode (composer selector). */
+/** Confirmation policy for discuss conversations. */
+export const discussConfirmationModeSchema = z.enum(["user_key", "user_all"])
+export type DiscussConfirmationMode = z.infer<typeof discussConfirmationModeSchema>
+
+/** @deprecated Legacy discuss mode accepted only for old payloads. */
 export const discussAgentModeSchema = z.enum(["auto", "plan", "accept_edits"])
 export type DiscussAgentMode = z.infer<typeof discussAgentModeSchema>
 

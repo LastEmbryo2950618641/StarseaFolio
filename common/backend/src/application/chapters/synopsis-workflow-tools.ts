@@ -9,7 +9,7 @@ import { characterUpdateSchema, conversationArchiveQuerySchema, type CharacterUp
 import { listPlatformSkills, resolveSkillDefinition } from "@starseafolio/prompt-contracts"
 import { digest } from "../../core/index.js"
 import { renderRuntimePrompt } from "../../core/runtime-prompt.js"
-import { ChapterPatchError, normalizeNewlines } from "./markdown-search-replace.js"
+import { ChapterPatchError, normalizeNewlines } from "./chapter-file-tools-port.js"
 import type { AIModelPort } from "../turns/ports/ai-model-port.js"
 import type { SynopsisBashResult } from "./synopsis-host-bash.js"
 
@@ -183,7 +183,8 @@ export type SynopsisWriteDraftChunkProgress = Readonly<{
 export type SynopsisWriteDraftResult = Readonly<{
   notices: readonly string[]
   chunk?: SynopsisWriteDraftChunkProgress
-  /** Present when a draft version was appended (full or final chunk). */
+  /** A complete write returns the saved version, including when identical bytes reused it. */
+  unchanged?: true
   revisionTaskId?: string
   chapterId?: string
   draftVersionId?: string
@@ -491,7 +492,7 @@ export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, ar
   return JSON.stringify({
     protocol,
     instruction: chapterFileTools.length === 0 ? instruction
-      : `${instruction}\n当前章文件工具 read_file、write_file、edit_file 按目录中各工具的 files 授权，可直接 invoke。`,
+      : `${instruction}\n当前章文件工具 ${chapterFileTools.map((tool) => tool.name).join("、")} 按目录中各工具的 files 授权，可直接 invoke。`,
     ...(callbacks.chapterFiles === undefined ? {} : { chapterFiles: callbacks.chapterFiles }),
     ...(callbacks.readConversationArchive !== undefined && archiveNotice !== undefined
       ? { notice: archiveNotice } : {}),
@@ -617,11 +618,16 @@ function requiredText(args: Record<string, unknown>, key: string): string {
   return value.trim()
 }
 
-/** File body: non-empty after trim, but preserve intentional trailing newlines. */
-function requiredMarkdownBody(args: Record<string, unknown>, key: string): string {
+/** Validate without altering draft bytes, including line endings and indentation. */
+function requiredRawBody(args: Record<string, unknown>, key: string): string {
   const value = args[key]
   if (typeof value !== "string" || value.trim().length === 0) throw new Error(`${key} 必须为非空字符串`)
-  return value.replaceAll("\r\n", "\n")
+  return value
+}
+
+/** Planning tools historically return LF Markdown and preserve its terminal newline. */
+function requiredMarkdownBody(args: Record<string, unknown>, key: string): string {
+  return requiredRawBody(args, key).replaceAll("\r\n", "\n")
 }
 
 function requiredTargetStage(args: Record<string, unknown>): "synopsis" | "outline" {
@@ -753,7 +759,7 @@ async function invokeChapterFileTool(
   if (mode === "full" && (args.chunkIndex !== undefined || args.done !== undefined)) {
     throw new Error("chunkIndex 和 done 仅在 chunk 模式下可用")
   }
-  const content = requiredMarkdownBody(args, "content")
+  const content = file.kind === "draft" ? requiredRawBody(args, "content") : requiredMarkdownBody(args, "content")
   if (file.kind !== "draft") {
     if (mode === "chunk") throw new Error("仅草稿支持 chunk 分块模式")
     const writePlanning = file.kind === "synopsis" ? callbacks.writeSynopsis! : callbacks.writeOutline!
@@ -813,6 +819,7 @@ export async function executeSynopsisTool(input: Readonly<{
   listDrafts: () => Promise<readonly SynopsisDraftReference[]>
   /** False until the user confirms the draft. Host publication does not use this tool. */
   allowPublish?: boolean
+  authorizeInvoke?: (request: SynopsisToolRequest) => Promise<boolean>
 }>): Promise<Record<string, unknown>> {
   const { request, context, callbacks } = input
   const envelope = { protocol, name: request.name, action: request.action, chapterSequence: context.chapterSequence }
@@ -831,6 +838,15 @@ export async function executeSynopsisTool(input: Readonly<{
         ...(request.name === "load_skill" ? { skills: listPlatformSkills().map(({ id, name, summary }) => ({ id, name, summary })) } : {}),
         ...(request.name === "publish_draft" ? { drafts: await input.listDrafts() } : {}) }
     }
+    const authorize = async () => {
+      const allowed = await input.authorizeInvoke?.(request)
+      context.signal?.throwIfAborted()
+      return allowed !== false
+    }
+    const writeTool = request.action === "invoke" && ["write_file", "edit_file", "character_update", "rename_chapter",
+      "write_synopsis", "write_outline", "write_draft", "edit_draft", "chapter_workflow", "restage_chapter", "bash",
+      "memory_write", "original_work_download"].includes(request.name)
+    const refused = { ...envelope, status: "error", code: "operation_not_authorized", message: "当前操作未获授权，未执行；不要以其他工具重复尝试。" }
     if (isChapterFileTool(request.name)) {
       const args = parseArguments(request.arguments, Object.keys(descriptions[request.name].parameters))
       if (typeof args.path !== "string" || args.path.trim().length === 0) throw new Error("path 必须为非空字符串")
@@ -839,6 +855,7 @@ export async function executeSynopsisTool(input: Readonly<{
       if (file === undefined) {
         return { ...envelope, path, status: "error", code: "file_not_allowed", message: "当前章工具目录未授权对此路径执行该操作" }
       }
+      if (writeTool && !(await authorize())) return { ...refused, path }
       const outcome = await invokeChapterFileTool(request.name, file, args, context, callbacks)
       context.signal?.throwIfAborted()
       return { ...envelope, path, ...outcome }
@@ -848,6 +865,7 @@ export async function executeSynopsisTool(input: Readonly<{
     if (request.name !== "todo_write" && !hasVisibleToolDescription(input.visibleMessages, request.name)) {
       return { ...envelope, status: "error", code: "describe_required", message: DESCRIBE_REQUIRED_MESSAGE }
     }
+    if (writeTool && !(await authorize())) return refused
     if (request.name === "character_update") {
       const update = characterUpdateSchema.parse(JSON.parse(request.arguments ?? "{}"))
       if (callbacks.updateCharacter === undefined) throw new Error("人物字段工具不可用")
@@ -881,7 +899,7 @@ export async function executeSynopsisTool(input: Readonly<{
       const done = args.done === true || args.done === "true"
       const result = await callbacks.writeDraft({
         ...context,
-        body: requiredMarkdownBody(args, "body"),
+        body: requiredRawBody(args, "body"),
         mode,
         ...(args.heading === undefined ? {} : { heading: requiredText(args, "heading") }),
         ...(chunkIndex === undefined ? {} : { chunkIndex }),

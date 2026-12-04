@@ -6,10 +6,9 @@ import {
   windowCreationDeskMessages,
 } from "./creation-desk-render-budget.js"
 import {
-  type DiscussAgentMode,
+  type DiscussConfirmationMode,
   type DiscussFocusKind,
   type DiscussProceedStage,
-  type DiscussWritePermissionMode,
   type SynopsisConversationMessage,
   type SynopsisConversationSession,
   type SynopsisConversationStreamSnapshot,
@@ -53,24 +52,15 @@ import {
 } from "./tool-run-label.js"
 import { ContextUsagePanel } from "./ContextUsagePanel.js"
 import {
-  DISCUSS_AGENT_MODE_OPTIONS,
-  loadDiscussAgentMode,
-  persistDiscussAgentMode,
+  DISCUSS_CONFIRMATION_MODE_OPTIONS,
+  isDiscussConfirmationMode,
+  loadDiscussConfirmationMode,
+  persistDiscussConfirmationMode,
 } from "./discuss-agent-mode.js"
 import {
-  DISCUSS_WRITE_PERMISSION_OPTIONS,
-  loadDiscussWritePermissionMode,
-  persistDiscussWritePermissionMode,
-} from "./discuss-write-permission.js"
-import {
-  displayGateAuto,
   displayStageForProceedStage,
-  loadProceedMode,
-  persistProceedMode,
   PROCEED_DISPLAY_STAGE_LABELS,
   PROCEED_DISPLAY_STAGE_ORDER,
-  PROCEED_MODE_OPTIONS,
-  type ProceedMode,
 } from "./proceed-mode.js"
 import {
   clampNoProgressGuardLimit,
@@ -91,7 +81,7 @@ import { type DiscussFocusChapterOption } from "./synopsis-path.js"
 import { useDeductionGoals } from "./use-deduction-goals.js"
 import { SynopsisChoiceComposerProvider, useChoiceDraft } from "./SynopsisChoiceComposerContext.js"
 import { SynopsisChoiceGroup } from "./SynopsisChoiceGroup.js"
-import { choiceContribution, choiceIdentity, latestSetupQuestionId, directSynopsisChoiceOptions, isDirectSynopsisChoice, isLegacyPreciseShortcut, type DirectSynopsisChoiceOptions } from "./synopsis-choice-state.js"
+import { choiceContribution, choiceIdentity, latestSetupQuestionId, directSynopsisChoiceOptions, type DirectSynopsisChoiceOptions } from "./synopsis-choice-state.js"
 import {
   formatChapterIngestDetail,
   useChapterIngestActivity,
@@ -153,15 +143,14 @@ type Props = Readonly<{
   running: boolean
   pendingStagingPromotes?: readonly SynopsisStagingPromoteProposal[]
   onSend(message: string, options?: Readonly<{
-    agentMode?: DiscussAgentMode
-    proceedMode?: ProceedMode
-    writePermissionMode?: DiscussWritePermissionMode
+    confirmationMode?: DiscussConfirmationMode
     noProgressGuardEnabled?: boolean
     noProgressGuardLimit?: number
     setupAnswerTo?: string
     publishDraftVersionId?: string
     preciseAction?: "start_compose" | "discuss_only" | "publish"
     chapterSequence?: number
+    discussWriteDecision?: { confirmationId: string; decision: "approve" | "reject" }
   }>): Promise<void>
   onStop?(): Promise<void>
   onRefreshChoices(messageId: string): Promise<void>
@@ -196,11 +185,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
   const writingSettingsOpen = useWorkbenchStore((state) => state.writingSettingsOpen)
   const [advancedMenuOpen, setAdvancedMenuOpen] = useState(false)
   const [todoOpen, setTodoOpen] = useState(false)
-  const [agentMode, setAgentMode] = useState<DiscussAgentMode>(() => loadDiscussAgentMode())
-  const [proceedMode, setProceedMode] = useState<ProceedMode>(() => loadProceedMode())
-  const [writePermissionMode, setWritePermissionMode] = useState<DiscussWritePermissionMode>(
-    () => loadDiscussWritePermissionMode(),
-  )
+  const [confirmationMode, setConfirmationMode] = useState(loadDiscussConfirmationMode)
   const [noProgressGuard, setNoProgressGuard] = useState(() => loadNoProgressGuardPrefs())
   const [lastProceedProgress, setLastProceedProgress] = useState<SynopsisConversationStreamSnapshot["proceedProgress"]>()
   const [goalsOpen, setGoalsOpen] = useState(false)
@@ -276,9 +261,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
     setShowJumpToLatest(false)
     const setupAnswerTo = selection === undefined ? latestSetupQuestionId(props.messages) : undefined
     await props.onSend(message, {
-      agentMode,
-      proceedMode,
-      writePermissionMode,
+      confirmationMode,
       noProgressGuardEnabled: noProgressGuard.enabled,
       noProgressGuardLimit: noProgressGuard.limit,
       ...(setupAnswerTo === undefined ? {} : { setupAnswerTo }),
@@ -286,13 +269,11 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
     })
     await goals.refresh()
   }, [
-    agentMode,
+    confirmationMode,
     goals.refresh,
     noProgressGuard,
-    proceedMode,
     props.messages,
     props.onSend,
-    writePermissionMode,
   ])
 
   const visibleTodos = resolveDiscussTodos(props.stream, props.messages)
@@ -407,8 +388,8 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
     .find((message) => message.role === "assistant" && (message.choices?.length ?? 0) > 0)
   const latestChoiceMessageId = latestChoiceMessage?.messageId
   const latestAssistantId = visibleMessages.findLast((message) => message.role === "assistant")?.messageId
-  const publishSelections = (proceedMode === "batch" ? visibleMessages : []).flatMap((message) => (message.choices ?? []).flatMap((choice) => (
-    choice.action === "promote_draft_to_body" && choice.publishDraftVersionId !== undefined
+  const publishSelections = visibleMessages.flatMap((message) => (message.choices ?? []).flatMap((choice) => (
+    choice.action === "promote_draft_to_body" && choice.chapterSequence === undefined && choice.publishDraftVersionId !== undefined
       ? [{
           identity: choiceIdentity(props.workspaceRootRef, message, choice, 0),
           text: choiceContribution(choice),
@@ -498,8 +479,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
                   : "在对话框输入你对本书小小的构思，你的智能助手--结衣会帮助你的。"}</p>
                 {!isRail
                   ? <span className="creation-desk-empty-hint">
-                      {PROCEED_MODE_OPTIONS.find((option) => option.value === proceedMode)?.hint
-                        ?? "选择推进模式后，结衣会按停点矩阵自动或停等。"}
+                      {DISCUSS_CONFIRMATION_MODE_OPTIONS.find((option) => option.value === confirmationMode)?.hint}
                     </span>
                   : null}
               </div>
@@ -523,7 +503,6 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
                   choicesRefreshing={choicesRefreshing}
                   isLatestChoiceMessage={message.messageId === latestChoiceMessageId}
                   isLatestAssistant={message.messageId === latestAssistantId}
-                  proceedMode={proceedMode}
                   focusSequence={chapterSequence}
                   onDirectChoice={sendMessage}
                   focusLocked={props.focusLocked === true}
@@ -629,25 +608,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
                     </div>
                   : null}
               <div className="creation-desk-proceed-panel">
-                <select
-                  className="creation-desk-proceed-mode"
-                  aria-label="推进模式"
-                  title={PROCEED_MODE_OPTIONS.find((option) => option.value === proceedMode)?.hint ?? "推进模式"}
-                  data-testid="creation-desk-proceed-mode"
-                  value={proceedMode}
-                  onChange={(event) => {
-                    const next = event.target.value as ProceedMode
-                    setProceedMode(next)
-                    persistProceedMode(next)
-                  }}
-                >
-                  {PROCEED_MODE_OPTIONS.map((option) => (
-                    <option key={option.value} value={option.value}>{option.label}</option>
-                  ))}
-                </select>
                 <ProceedStageBar
-                  mode={proceedMode}
-                  agentMode={agentMode}
                   reviewingDraft={props.stream?.toolRuns.some((run) => run.name === "review_draft_style" && run.status === "running") === true}
                   {...((() => {
                     const progress = props.stream?.proceedProgress ?? lastProceedProgress
@@ -766,15 +727,10 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
           activeModelProfileId={props.activeModelProfileId}
           onActiveModelIdChange={props.onActiveModelIdChange}
           onReasoningEffortChange={props.onReasoningEffortChange}
-          agentMode={agentMode}
-          onAgentModeChange={(mode) => {
-            setAgentMode(mode)
-            persistDiscussAgentMode(mode)
-          }}
-          writePermissionMode={writePermissionMode}
-          onWritePermissionModeChange={(mode) => {
-            setWritePermissionMode(mode)
-            persistDiscussWritePermissionMode(mode)
+          confirmationMode={confirmationMode}
+          onConfirmationModeChange={(mode) => {
+            setConfirmationMode(mode)
+            persistDiscussConfirmationMode(mode)
           }}
           todos={visibleTodos}
           todoOpen={todoOpen}
@@ -793,7 +749,6 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
             persistNoProgressGuardPrefs(clamped)
           }}
           onSend={(message, versionId) => sendMessage(message, versionId === undefined ? undefined : { publishDraftVersionId: versionId })}
-           allowStartTurn={proceedMode === "batch"}
           publishSelections={publishSelections}
           onStartTurn={props.onStartTurn}
           chapterWorkflowEnabled={props.chapterWorkflowEnabled === true}
@@ -825,10 +780,8 @@ type ComposerInputProps = Readonly<{
   activeModelProfileId: string
   onActiveModelIdChange(modelId: string): void
   onReasoningEffortChange(effort: ReasoningEffort): void
-  agentMode: DiscussAgentMode
-  onAgentModeChange(mode: DiscussAgentMode): void
-  writePermissionMode: DiscussWritePermissionMode
-  onWritePermissionModeChange(mode: DiscussWritePermissionMode): void
+  confirmationMode: DiscussConfirmationMode
+  onConfirmationModeChange(mode: DiscussConfirmationMode): void
   todos: readonly SynopsisConversationTodo[]
   todoOpen: boolean
   todoMenuRef: React.RefObject<HTMLDivElement | null>
@@ -840,7 +793,6 @@ type ComposerInputProps = Readonly<{
   onNoProgressGuardChange(next: NoProgressGuardPrefs): void
   publishSelections: readonly Readonly<{ identity: string; text: string; versionId: string }>[]
   onSend(message: string, publishDraftVersionId?: string): Promise<void>
-  allowStartTurn: boolean
   onStop?(): Promise<void>
   onStartTurn(): void
   chapterWorkflowEnabled?: boolean
@@ -1011,40 +963,19 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
             {[["none", "无"], ["minimal", "最小"], ["low", "低"], ["medium", "中"], ["high", "高"], ["xhigh", "极高"], ["max", "最大"]].map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
         </label>
-        <label><span>模式</span>
-          <select aria-label="讨论模式" data-testid="creation-desk-agent-mode" value={props.agentMode}
-            onChange={(event) => { props.onAgentModeChange(event.target.value as DiscussAgentMode) }}>
-            {DISCUSS_AGENT_MODE_OPTIONS.map((option) => <option key={option.value} value={option.value} title={option.hint}>{option.label}</option>)}
+        <label><span>确认模式</span>
+          <select aria-label="确认模式" data-testid="creation-desk-confirmation-mode" value={props.confirmationMode}
+            title={DISCUSS_CONFIRMATION_MODE_OPTIONS.find((option) => option.value === props.confirmationMode)?.hint}
+            onChange={(event) => {
+              const mode = event.target.value
+              if (isDiscussConfirmationMode(mode)) props.onConfirmationModeChange(mode)
+            }}>
+            {DISCUSS_CONFIRMATION_MODE_OPTIONS.map((option) => <option key={option.value} value={option.value} title={option.hint}>{option.label}</option>)}
           </select>
         </label>
       </div>
   const advancedContent = <div className="creation-desk-advanced-panel" role={mobile ? undefined : "menu"} data-testid="creation-desk-advanced-menu">
     {mobile ? modelControls : null}
-    <div
-      className="creation-desk-write-permission"
-      data-testid="creation-desk-write-permission"
-      onClick={(event) => { event.stopPropagation() }}
-      onKeyDown={(event) => { event.stopPropagation() }}
-    >
-      <label>
-        <span>权限模式</span>
-        <select
-          aria-label="权限模式"
-          data-testid="creation-desk-write-permission-mode"
-          value={props.writePermissionMode}
-          onChange={(event) => {
-            props.onWritePermissionModeChange(event.target.value as DiscussWritePermissionMode)
-          }}
-        >
-          {DISCUSS_WRITE_PERMISSION_OPTIONS.map((option) => (
-            <option key={option.value} value={option.value} title={option.hint}>{option.label}</option>
-          ))}
-        </select>
-      </label>
-      <p className="creation-desk-advanced-hint">
-        {DISCUSS_WRITE_PERMISSION_OPTIONS.find((option) => option.value === props.writePermissionMode)?.hint}
-      </p>
-    </div>
     <div
       className="creation-desk-no-progress-guard"
       data-testid="creation-desk-no-progress-guard"
@@ -1090,7 +1021,6 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
         默认关闭。开启后：工作区无实质进展、Todo/工具空转、步骤连续失败达到此次数后硬停；关闭则不因空转硬停（预算上限仍生效）。
       </p>
     </div>
-    {props.allowStartTurn ? <>
     <p className="creation-desk-advanced-hint">先补齐剧情梗概与细纲，再开始正文</p>
     {props.chapterWorkflowEnabled !== true
       ? <p className="creation-desk-advanced-hint" data-testid="creation-desk-start-turn-disabled">正文推演工具已在项目设置中关闭；讨论 Agent 可用 chapterDraftProposal 写草稿</p>
@@ -1098,7 +1028,6 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
           disabled={props.running || props.busy} onClick={() => { props.onCloseAdvancedMenu(); props.onStartTurn() }}>
           <span><Play size={15} aria-hidden="true" />{props.running ? "正文推演工具运行中" : "调用正文推演工具"}</span><small>根据当前梗概生成新草稿</small>
         </button>}
-    </> : null}
   </div>
 
   return <div className={`creation-desk-composer${props.compact === true ? " is-compact" : ""}${isMinimal ? " is-minimal" : ""}`}>
@@ -1246,7 +1175,6 @@ const CreationDeskMessage = memo(function CreationDeskMessage(props: Readonly<{
   choicesRefreshing: boolean
   isLatestChoiceMessage: boolean
   isLatestAssistant: boolean
-  proceedMode: ProceedMode
   focusSequence: number
   onDirectChoice(message: string, selection: DirectSynopsisChoiceOptions): Promise<void>
   focusLocked: boolean
@@ -1266,19 +1194,19 @@ const CreationDeskMessage = memo(function CreationDeskMessage(props: Readonly<{
   const choices = useMemo(() => (
     (message.choices ?? []).filter((choice) => (
       (!props.focusLocked || choice.action !== "set_focus")
-      && (props.proceedMode === "precise"
-        ? !isDirectSynopsisChoice(choice) && !isLegacyPreciseShortcut(choice)
-        : choice.action !== "start_compose" && choice.action !== "discuss_only")
+      && choice.action !== "start_compose" && choice.action !== "discuss_only"
+      && choice.action !== "confirm_discuss_write" && choice.action !== "reject_discuss_write"
+      && (choice.action !== "promote_draft_to_body" || choice.chapterSequence === undefined)
       && (props.chapterWorkflowEnabled === true || choice.action !== "start_turn")
     ))
-  ), [message.choices, props.chapterWorkflowEnabled, props.focusLocked, props.proceedMode])
-  // Host-owned direct controls become one-click actions instead of editor text. They only
-  // apply to the focused chapter: a stale binding is never offered again.
+  ), [message.choices, props.chapterWorkflowEnabled, props.focusLocked])
+  // 结构化阶段动作只适用于当前焦点章节，切换后不再展示过期动作。
   const directChoices = useMemo(() => (message.choices ?? []).flatMap((choice) => {
-    if (choice.chapterSequence !== props.focusSequence) return []
-    const selection = directSynopsisChoiceOptions(choice, props.proceedMode)
+    const isWriteConfirmation = choice.action === "confirm_discuss_write" || choice.action === "reject_discuss_write"
+    if (!isWriteConfirmation && choice.chapterSequence !== props.focusSequence) return []
+    const selection = directSynopsisChoiceOptions(choice)
     return selection === undefined ? [] : [{ choice, selection }]
-  }), [message.choices, props.focusSequence, props.proceedMode])
+  }), [message.choices, props.focusSequence])
   const segments = useMemo(() => {
     if (message.role !== "assistant") return []
     return timelineFromMessage({
@@ -1341,7 +1269,7 @@ const CreationDeskMessage = memo(function CreationDeskMessage(props: Readonly<{
       {message.role === "assistant" && message.error !== undefined
         ? <p className="creation-desk-message-error" role="status">{message.error}</p>
         : null}
-      {message.role === "assistant" && props.proceedMode === "precise" && props.isLatestAssistant
+      {message.role === "assistant" && props.isLatestAssistant
         && directChoices.length > 0
         ? <div className="synopsis-conversation-choices" data-testid="creation-desk-direct-choices">
             {directChoices.map(({ choice, selection }) => <button
@@ -1826,8 +1754,6 @@ function ThinkingTailPreviewNote(props: Readonly<{ fullText: string }>): React.J
 }
 
 function ProceedStageBar(props: Readonly<{
-  mode: ProceedMode
-  agentMode: DiscussAgentMode
   activeStage?: DiscussProceedStage
   activeStatus?: "waiting" | "running" | "done"
   reviewingDraft?: boolean
@@ -1841,15 +1767,9 @@ function ProceedStageBar(props: Readonly<{
     <ol
       className={`creation-desk-proceed-stages readonly`}
       data-testid="creation-desk-proceed-stages"
-      data-mode={props.mode}
       aria-label="当前推进阶段"
     >
       {PROCEED_DISPLAY_STAGE_ORDER.map((stage, index) => {
-        const auto = displayGateAuto({
-          stage,
-          mode: props.mode,
-          agentMode: props.agentMode,
-        })
         const isActive = activeDisplay === stage
         const isDone = activeIndex >= 0 && index < activeIndex
         const status = isActive ? (props.reviewingDraft ? "running" : props.activeStatus ?? "running") : undefined
@@ -1859,23 +1779,26 @@ function ProceedStageBar(props: Readonly<{
             ? " is-done"
             : " is-todo"
         const label = PROCEED_DISPLAY_STAGE_LABELS[stage]
-        // Past materials show 完成; current shows 当前; future shows gate mode.
-        const gateText = isActive ? (props.reviewingDraft ? "文风审核中" : "当前") : isDone ? "完成" : auto ? "自动" : "停等"
+        const statusLabel = props.reviewingDraft && isActive ? "文风审核中"
+          : status === "waiting" ? "待确认"
+          : status === "running" ? "进行中"
+          : status === "done" || isDone ? "完成"
+          : "未开始"
         const content = <>
           <span className="creation-desk-proceed-stage-label">{label}</span>
-          <span className="creation-desk-proceed-stage-gate">{gateText}</span>
+          <span className="creation-desk-proceed-stage-gate">{statusLabel}</span>
         </>
         return (
-          <li key={stage} className={`creation-desk-proceed-step${stateClass}${auto ? " auto" : " stop"}`}>
+          <li key={stage} className={`creation-desk-proceed-step${stateClass}`}>
             {index > 0 ? <span className="creation-desk-proceed-connector" aria-hidden="true" /> : null}
             <span
-                  className="creation-desk-proceed-stage"
-                  data-testid={`creation-desk-proceed-stage-${stage}`}
-                  aria-current={isActive ? "step" : undefined}
-                  title={isActive ? `${label} · 当前阶段` : `${label} · ${auto ? "自动" : "停等"}`}
-                >
-                  {content}
-                </span>
+              className="creation-desk-proceed-stage"
+              data-testid={`creation-desk-proceed-stage-${stage}`}
+              aria-current={isActive ? "step" : undefined}
+              title={`${label} · ${statusLabel}`}
+            >
+              {content}
+            </span>
           </li>
         )
       })}

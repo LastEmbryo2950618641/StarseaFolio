@@ -94,6 +94,23 @@ export type ChapterRevisionServiceDependencies = Readonly<{
   }>): Promise<void>
 }>
 
+type SavedDraftVersion = RevisionDraftVersion & Readonly<{ unchanged?: true }>
+type StartChapterDraftInput = Readonly<{
+  projectId: ProjectId
+  workspaceRootRef: string
+  chapterSequence: number
+  heading: string
+  body: string
+  volumeFolderName?: string
+  source: "agent" | "manual" | "workflow"
+  messageId?: string
+  /** 仅允许保存到已有焦点章；不改变正式发布的前置条件。 */
+  workingDraftOnly?: boolean
+  reuseUnchanged?: true
+  parentVersionId?: string
+  signal?: AbortSignal
+}>
+
 type AppendDraftVersionInput = Readonly<{
   revisionTaskId: string
   source: RevisionDraftVersionSource
@@ -103,6 +120,7 @@ type AppendDraftVersionInput = Readonly<{
   messageId?: string
   expectedBase?: Pick<RevisionDraftVersion, "versionId" | "heading" | "bodyDigest">
   beforeSave?: () => Promise<void>
+  reuseUnchanged?: true
 }>
 
 export class ChapterRevisionService {
@@ -151,21 +169,16 @@ export class ChapterRevisionService {
     return index === undefined ? undefined : this.findDisplayRevision(input.projectId, index.chapterId)
   }
 
-  public async startForChapterSequence(input: Readonly<{
-    projectId: ProjectId
-    workspaceRootRef: string
-    chapterSequence: number
-    heading: string
-    body: string
-    volumeFolderName?: string
-    source: "agent" | "manual" | "workflow"
-    messageId?: string
-    /** 仅允许保存到已有焦点章；不改变正式发布的前置条件。 */
-    workingDraftOnly?: boolean
-  }>): Promise<RevisionDraftVersion> {
+  public async startForChapterSequence(input: StartChapterDraftInput): Promise<SavedDraftVersion> {
     if (!Number.isSafeInteger(input.chapterSequence) || input.chapterSequence < 1) {
       throw new RevisionInvalidStateError("Chapter sequence must be a positive integer")
     }
+    // Before first publication there is no revision ID to lock yet. Serialize discovery/creation
+    // by chapter; subsequent appends still use the revision lock shared with manual edits.
+    return this.serializeDraftWrite(`chapter:${input.projectId}:${String(input.chapterSequence)}`, () => this.startChapterDraftLocked(input))
+  }
+
+  private async startChapterDraftLocked(input: StartChapterDraftInput): Promise<SavedDraftVersion> {
     if (input.workingDraftOnly !== true) {
       await this.assertChapterWorkflowGate(input.projectId, input.workspaceRootRef, input.chapterSequence)
       if (input.chapterSequence > await this.dependencies.chapterIndex.nextSequence(input.projectId)) {
@@ -174,11 +187,18 @@ export class ChapterRevisionService {
     }
     const index = (await this.dependencies.chapterIndex.list(input.projectId)).find((chapter) => chapter.sequence === input.chapterSequence)
     let revision: ChapterRevision | undefined
+    input.signal?.throwIfAborted()
     if (index !== undefined) {
-      revision = await this.start({
-        ...input, chapterId: index.chapterId, baseSourceId: index.currentSourceId,
-        inputMode: input.source === "manual" ? "direct" : "agent",
-      }, { workingDraftOnly: input.workingDraftOnly === true })
+      revision = await this.dependencies.revisions.findActiveForChapter(input.projectId, index.chapterId)
+      if (revision === undefined) {
+        // The baseline is the published chapter, not the incoming working draft.
+        const official = await this.read(input.projectId, index.chapterId)
+        revision = await this.start({
+          projectId: input.projectId, workspaceRootRef: input.workspaceRootRef, chapterId: index.chapterId,
+          baseSourceId: official.sourceId, heading: official.heading, body: official.body,
+          inputMode: input.source === "manual" ? "direct" : "agent",
+        }, { workingDraftOnly: input.workingDraftOnly === true })
+      }
     } else {
       revision = (await this.dependencies.revisions.listUnpublished(input.projectId))
         .find((draft) => draft.chapterSequence === input.chapterSequence)
@@ -187,6 +207,8 @@ export class ChapterRevisionService {
       if (input.workingDraftOnly === true && await this.dependencies.chapterSynopsis.findPlanningHeading(input) === undefined) {
         throw new RevisionInvalidStateError(`第 ${String(input.chapterSequence)} 章不存在，不能保存工作草稿`)
       }
+      if (input.parentVersionId !== undefined) throw new RevisionInvalidStateError("Parent draft version is not in this revision")
+      input.signal?.throwIfAborted()
       const revisionTaskId = this.dependencies.createId()
       const scopeId = this.dependencies.createId()
       const proposedSourceId = await this.dependencies.idAllocator.next(input.projectId, "source")
@@ -205,7 +227,7 @@ export class ChapterRevisionService {
         revisionTaskId, projectId: input.projectId, chapterId, chapterSequence: input.chapterSequence,
         publishPath: deriveChapterPublishPath(heading, input.volumeFolderName ?? DEFAULT_VOLUME_FOLDER_NAME), isInitialPublication: true,
         // This is a draft-chain anchor, never a fabricated official document.
-        baseSourceId: proposedSourceId, proposedSourceId, heading, contentDigest: digest(content),
+        baseSourceId: proposedSourceId, proposedSourceId, heading, contentDigest: digest(content), proposedBodyFormat: "exact",
         inputMode: input.source === "manual" ? "direct" : "agent", decision: "pending",
         graphSyncStatus: "not_started", status: "editing", createdAtMs: nowMs, updatedAtMs: nowMs,
         contentRef, contentScopeId: scopeId, baseContentDigest: "",
@@ -227,6 +249,9 @@ export class ChapterRevisionService {
     }
     return this.appendDraftVersion({
       revisionTaskId: revision.revisionTaskId, source: input.source, heading: input.heading, body: input.body,
+      ...(input.reuseUnchanged ? { reuseUnchanged: true } : {}),
+      ...(input.parentVersionId === undefined ? {} : { parentVersionId: input.parentVersionId }),
+      ...(input.signal === undefined ? {} : { beforeSave: async () => { input.signal?.throwIfAborted() } }),
       ...(input.messageId === undefined ? {} : { messageId: input.messageId }),
     })
   }
@@ -365,6 +390,7 @@ export class ChapterRevisionService {
       predecessorSourceId: current.sourceId,
       heading,
       contentDigest: digest(content),
+      proposedBodyFormat: "exact",
       inputMode: input.inputMode ?? "direct",
       decision: "pending",
       graphSyncStatus: "not_started",
@@ -413,30 +439,35 @@ export class ChapterRevisionService {
     return version
   }
 
-  public async appendDraftVersion(input: AppendDraftVersionInput): Promise<RevisionDraftVersion> {
+  public async appendDraftVersion(input: AppendDraftVersionInput): Promise<SavedDraftVersion> {
     return this.serializeDraftWrite(input.revisionTaskId, () => this.appendDraftVersionLocked(input))
   }
 
-  private async appendDraftVersionLocked(input: AppendDraftVersionInput): Promise<RevisionDraftVersion> {
+  private async appendDraftVersionLocked(input: AppendDraftVersionInput): Promise<SavedDraftVersion> {
     if (input.source === "baseline") {
       throw new RevisionInvalidStateError("Baseline draft versions are created when the revision starts")
     }
     const revision = await this.requireRevision(input.revisionTaskId)
     assertEditable(revision)
     const listed = await this.ensureBaselineDraft(input.revisionTaskId)
+    const latest = listed.at(-1)
     if (input.expectedBase !== undefined) {
-      const latest = listed.at(-1)
       if (latest?.versionId !== input.expectedBase.versionId || latest.heading !== input.expectedBase.heading
         || latest.bodyDigest !== input.expectedBase.bodyDigest
-        || revision.contentDigest !== digest(assembleChapterDocument(latest.heading, latest.body))) {
+        || !matchesProposed(revision, latest)) {
         throw new RevisionConflictError("审核期间草稿已变更，请以最新版本为准")
       }
-      await input.beforeSave?.()
     }
-    const parentVersionId = input.expectedBase?.versionId ?? input.parentVersionId ?? listed.at(-1)?.versionId
-    if (input.parentVersionId !== undefined) {
-      const parent = listed.find((item) => item.versionId === input.parentVersionId)
-      if (parent === undefined) throw new RevisionInvalidStateError("Parent draft version is not in this revision")
+    const parentVersionId = input.expectedBase?.versionId ?? input.parentVersionId ?? latest?.versionId
+    if (input.parentVersionId !== undefined && !listed.some((item) => item.versionId === input.parentVersionId)) {
+      throw new RevisionInvalidStateError("Parent draft version is not in this revision")
+    }
+    await input.beforeSave?.()
+    const heading = normalizeChapterHeading(input.heading)
+    // Reuse only the current working text, never an earlier matching version or an outdated proposal.
+    if (input.reuseUnchanged === true && latest !== undefined && latest.heading === heading && latest.body === input.body
+      && matchesProposed(revision, latest)) {
+      return { ...latest, unchanged: true }
     }
     const stored = await this.dependencies.draftVersions.append({
       versionId: this.dependencies.createId(),
@@ -445,7 +476,7 @@ export class ChapterRevisionService {
       ...(parentVersionId === undefined ? {} : { parentVersionId }),
       source: input.source,
       ...(input.messageId === undefined ? {} : { messageId: input.messageId }),
-      heading: normalizeChapterHeading(input.heading),
+      heading,
       body: input.body,
       createdAtMs: this.dependencies.now(),
     })
@@ -584,6 +615,7 @@ export class ChapterRevisionService {
       heading: normalizedHeading,
       contentRef,
       contentDigest: digest(normalizedContent),
+      proposedBodyFormat: "exact",
       predecessorSourceId: current.proposedSourceId,
       publishPath: deriveChapterPublishPath(normalizedHeading,
         extractVolumeFolderNameFromPath(current.publishPath ?? base?.publishPath ?? "") ?? DEFAULT_VOLUME_FOLDER_NAME),
@@ -615,8 +647,7 @@ export class ChapterRevisionService {
     if (input.draftVersionId !== undefined) {
       const draft = await this.readDraftVersion(input.draftVersionId)
       if (draft.revisionTaskId !== revision.revisionTaskId) throw new RevisionConflictError("Draft version belongs to a different revision")
-      const content = assembleChapterDocument(draft.heading, draft.body)
-      const matchesWorkingDraft = digest(content) === revision.contentDigest
+      const matchesWorkingDraft = matchesProposed(revision, draft)
       if (input.requireLatestDraft === true && (!draft.isLatest || !matchesWorkingDraft)) {
         throw new RevisionConflictError("这份草稿已变更，请核对当前版本后重新确认")
       }
@@ -745,8 +776,7 @@ export class ChapterRevisionService {
     if (input.draftVersionId !== undefined) {
       const draft = await this.readDraftVersion(input.draftVersionId)
       if (draft.revisionTaskId !== revision.revisionTaskId) throw new RevisionConflictError("Draft version belongs to a different revision")
-      const content = assembleChapterDocument(draft.heading, draft.body)
-      const matchesWorkingDraft = digest(content) === revision.contentDigest
+      const matchesWorkingDraft = matchesProposed(revision, draft)
       if (input.requireLatestDraft === true && (!draft.isLatest || !matchesWorkingDraft)) {
         throw new RevisionConflictError("这份草稿已变更，请核对当前版本后重新确认")
       }
@@ -1145,6 +1175,12 @@ export class ChapterRevisionService {
     if (revision === undefined) throw new RevisionNotFoundError(revisionTaskId)
     return revision
   }
+}
+
+function matchesProposed(revision: StoredChapterRevision, draft: Pick<RevisionDraftVersion, "heading" | "body">): boolean {
+  // 旧任务仅在组装不可变文档时归一化；同一版本在 SQLite 内的正文仍可能保留原貌。
+  const body = revision.proposedBodyFormat === "legacy_normalized" ? draft.body.replaceAll("\r\n", "\n").trim() : draft.body
+  return revision.contentDigest === digest(assembleChapterDocument(draft.heading, body))
 }
 
 function estimateTokenCount(value: string): number {

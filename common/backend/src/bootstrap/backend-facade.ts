@@ -687,13 +687,21 @@ export class BackendFacade {
           ...(payload.writePermissionMode === undefined
             ? {}
             : { writePermissionMode: payload.writePermissionMode }),
+          ...(payload.confirmationMode === undefined ? {} : { confirmationMode: payload.confirmationMode }),
+          ...(payload.discussWriteDecision === undefined ? {} : { discussWriteDecision: payload.discussWriteDecision }),
         })
         const assistant = [...result.messages].reverse().find((message) => message.role === "assistant")
-        await runtime.mirrorDiscussTurnToFolio({
-          userText: payload.message,
-          assistantText: assistant?.content ?? "",
-          ...(assistant?.error === undefined ? {} : { error: assistant.error }),
-        }).catch(() => undefined)
+        if (!assistant?.choices?.some((choice) => choice.action === "confirm_discuss_write")) {
+          const userText = payload.discussWriteDecision === undefined ? payload.message
+            : [...result.messages].reverse().find((message) => message.role === "user" && !message.hidden)?.content
+          if (userText !== undefined) {
+            await runtime.mirrorDiscussTurnToFolio({
+              userText,
+              assistantText: assistant?.content ?? "",
+              ...(assistant?.error === undefined ? {} : { error: assistant.error }),
+            }).catch(() => undefined)
+          }
+        }
         return result
       }
       case "synopsis.conversation.refreshChoices": {

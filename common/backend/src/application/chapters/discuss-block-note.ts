@@ -11,8 +11,13 @@ export function describeDiscussWrites(source: unknown): string[] {
   }
   text("synopsisBody")
   text("outlineBody")
-  if (Array.isArray(record.bodyEdits) && record.bodyEdits.length > 0) {
-    labels.push(`bodyEdits（${String(record.bodyEdits.length)}处）`)
+  text("chapterTitle")
+  text("volumeFolderName")
+  if (record.titleAlignTarget !== undefined) labels.push("统一章标题")
+  const bodyEdits = record.bodyEdits
+  const edits = Array.isArray(bodyEdits) ? bodyEdits : (bodyEdits as { ops?: unknown } | undefined)?.ops
+  if (Array.isArray(edits) && edits.length > 0) {
+    labels.push(`bodyEdits（${String(edits.length)}处）`)
   }
   const proposal = record.chapterDraftProposal
   if (proposal !== null && typeof proposal === "object") {
@@ -33,8 +38,8 @@ export function describeDiscussWrites(source: unknown): string[] {
   if (Array.isArray(record.presentationWrites) && record.presentationWrites.length > 0) {
     labels.push(`presentationWrites（${String(record.presentationWrites.length)}份）`)
   }
-  if (record.arcPlan !== undefined) labels.push("arcPlan")
-  if (record.volumeSynopsis !== undefined) labels.push("volumeSynopsis")
+  if (record.arcPlan !== undefined || record.arcPlanMarkdown !== undefined) labels.push("卷大纲")
+  if (record.volumeSynopsis !== undefined || record.volumeSynopsisMarkdown !== undefined) labels.push("卷梗概")
   if (record.volumePlanMeta !== undefined) labels.push("volumePlanMeta")
   if (Array.isArray(record.goalProposals) && record.goalProposals.length > 0) {
     labels.push(`goalProposals（${String(record.goalProposals.length)}条）`)

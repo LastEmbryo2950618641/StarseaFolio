@@ -10,17 +10,20 @@ export function normalizeChapterHeading(value: string): string {
   return normalized
 }
 
-export function assembleChapterDocument(heading: string, content: string): string {
-  const normalizedHeading = normalizeChapterHeading(heading)
-  const body = content.replaceAll("\r\n", "\n").trim()
-  return body.length === 0 ? `# ${normalizedHeading}` : `# ${normalizedHeading}\n\n${body}`
+export function assembleChapterDocument(heading: string, body: string): string {
+  const title = `# ${normalizeChapterHeading(heading)}`
+  return body.length === 0 ? title : `${title}\n\n${body}`
+}
+
+/** Remove only a recognized first-line H1 and its one Markdown separator, never body whitespace. */
+export function unwrapChapterDocument(content: string, headings: readonly string[]): string | undefined {
+  const header = /^\uFEFF?#[ \t]+([^\r\n]*)(?:\r\n|\n|\r|$)/u.exec(content)
+  if (header === null || !headings.includes(header[1]!.trimEnd())) return undefined
+  return content.slice(header[0].length).replace(/^(?:\r\n|\n|\r)/u, "")
 }
 
 export function readChapterBody(heading: string, content: string): string {
-  const normalized = content.replaceAll("\r\n", "\n").trim()
-  const prefix = `# ${normalizeChapterHeading(heading)}`
-  if (normalized === prefix) return ""
-  return normalized.startsWith(`${prefix}\n`) ? normalized.slice(prefix.length).trimStart() : normalized
+  return unwrapChapterDocument(content, [normalizeChapterHeading(heading)]) ?? content
 }
 
 export function countDraftBodyCharacters(body: string): number {

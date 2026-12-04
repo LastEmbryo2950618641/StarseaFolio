@@ -9,6 +9,7 @@ import Database from "better-sqlite3"
 import { PROTOCOL_VERSION } from "@starseafolio/contracts"
 
 import type { AIModelPort } from "../../src/application/turns/ports/ai-model-port.js"
+import type { ChapterFileToolsPort } from "../../src/application/chapters/chapter-file-tools-port.js"
 import {
   answerCreativeSetupQuestion,
   initialCreativeSetupState,
@@ -63,7 +64,12 @@ export type VolumePlanningHarness = Readonly<{
 
 export async function openChapterHarness(
   displayName = "Conversation Test",
-  options?: Readonly<{ model?: AIModelPort; workStyleGateReady?: boolean; creativeSetupReady?: boolean }>,
+  options?: Readonly<{
+    model?: AIModelPort
+    workStyleGateReady?: boolean
+    creativeSetupReady?: boolean
+    chapterFileTools?: ChapterFileToolsPort
+  }>,
 ): Promise<ChapterHarness> {
   const root = mkdtempSync(join(tmpdir(), "worldseed-chapter-harness-"))
   const workspaceRootRef = join(root, "workspace")
@@ -74,6 +80,7 @@ export async function openChapterHarness(
     applicationDataRoot,
     promptPackageRoot,
     model: options?.model ?? new FakeAiModelAdapter(randomUUID),
+    ...(options?.chapterFileTools === undefined ? {} : { chapterFileTools: options.chapterFileTools }),
   })
   const facade = new BackendFacade(container)
   const created = await facade.handle({

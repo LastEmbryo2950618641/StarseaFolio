@@ -55,8 +55,8 @@ describe("creative setup real model boundary", () => {
         return Promise.resolve({ content: "<volume-start/>", usage: { prompt_tokens: 100, completion_tokens: 50 } })
       }
       completions.push(input.messages.map(message => ({ ...message })))
-      expect(input.messages.some(message => message.content.includes("用户最新明确的创作或修订指令"))).toBe(true)
-      expect(input.messages.some(message => message.content.includes("同步更新受影响的设定、卷信息、梗概和大纲"))).toBe(true)
+      expect(input.messages.some(message => message.role === "system"
+        && message.content.includes("按作者本轮明确的目标、范围和宿主发放的权限交付"))).toBe(true)
       const discussion = latestDiscussion(input.messages)
       const setup = discussion.creativeSetup
       let artifact: Record<string, unknown>

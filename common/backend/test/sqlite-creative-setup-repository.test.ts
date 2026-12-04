@@ -155,7 +155,7 @@ describe("SQLite creative setup repository", () => {
     const migrated = await open(path)
     const after = await migrated.selectFrom("schema_migrations").selectAll().orderBy("version").execute()
     expect(after.slice(0, 57)).toEqual(before)
-    expect(after.at(-1)).toMatchObject({ version: 58, name: "058_creative_setup_states" })
+    expect(after[57]).toMatchObject({ version: 58, name: "058_creative_setup_states" })
     expect(await new SqliteCreativeSetupRepository(migrated).find("project-a", "protagonist")).toBeUndefined()
     expect(await migrated.selectFrom("creative_setup_states").selectAll().execute()).toEqual([])
     const columns = await sql<{ name: string; pk: number }>`PRAGMA table_info(creative_setup_states)`.execute(migrated)

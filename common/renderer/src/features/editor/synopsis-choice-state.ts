@@ -1,38 +1,32 @@
 import type { SynopsisConversationChoice, SynopsisConversationMessage } from "@starseafolio/contracts"
-import type { ProceedMode } from "./proceed-mode.js"
 
 export type DirectSynopsisChoiceOptions = Readonly<
   | { preciseAction: "start_compose" | "discuss_only"; chapterSequence: number }
-  | { preciseAction?: "publish"; publishDraftVersionId: string; chapterSequence?: number }
+  | { preciseAction: "publish"; publishDraftVersionId: string; chapterSequence: number }
+  | { publishDraftVersionId: string }
+  | { discussWriteDecision: { confirmationId: string; decision: "approve" | "reject" } }
 >
-
-export function isDirectSynopsisChoice(choice: SynopsisConversationChoice): boolean {
-  return choice.action === "start_compose" || choice.action === "discuss_only"
-    || choice.action === "promote_draft_to_body"
-}
 
 export function directSynopsisChoiceOptions(
   choice: SynopsisConversationChoice,
-  mode: ProceedMode,
 ): DirectSynopsisChoiceOptions | undefined {
-  const { action, chapterSequence, publishDraftVersionId } = choice
-  if (action === "promote_draft_to_body" && publishDraftVersionId !== undefined) {
+  const { action, chapterSequence, publishDraftVersionId, confirmationId } = choice
+  if ((action === "confirm_discuss_write" || action === "reject_discuss_write") && confirmationId !== undefined) {
     return {
-      ...(chapterSequence !== undefined || mode === "precise" ? { preciseAction: "publish" } : {}),
-      publishDraftVersionId,
-      ...(chapterSequence === undefined ? {} : { chapterSequence }),
+      discussWriteDecision: {
+        confirmationId,
+        decision: action === "confirm_discuss_write" ? "approve" : "reject",
+      },
     }
   }
-  if (chapterSequence !== undefined && (action === "start_compose" || action === "discuss_only")) {
+  if (chapterSequence === undefined) return undefined
+  if (action === "promote_draft_to_body" && publishDraftVersionId !== undefined) {
+    return { preciseAction: "publish", publishDraftVersionId, chapterSequence }
+  }
+  if (action === "start_compose" || action === "discuss_only") {
     return { preciseAction: action, chapterSequence }
   }
   return undefined
-}
-
-export function isLegacyPreciseShortcut(choice: SynopsisConversationChoice): boolean {
-  return choice.action === "confirm_synopsis" || choice.action === "start_turn" || choice.action === "set_focus"
-    || (choice.action === "continue_discuss"
-      && /^(?:用这份梗概写细纲|按细纲写正文|按章推演|开始批量推演|批量推演本卷)$/u.test(choice.label.trim()))
 }
 
 export type ChoiceVariant = Readonly<{

@@ -72,6 +72,7 @@ import {
   assembleChapterDocument,
   normalizeChapterHeading,
   readChapterBody,
+  unwrapChapterDocument,
   pickPreferredVolumeFolderName,
   parseChapterSequenceFromLabel,
   parseOutlineMarkdownPath,
@@ -193,10 +194,9 @@ import {
   shouldStopTodoWriteLoop,
 } from "./synopsis-discuss-guards.js"
 import { normalizeThinkingDisplayText } from "./synopsis-thinking-text.js"
-import { applySearchReplace, ChapterPatchError } from "./markdown-search-replace.js"
+import { ChapterPatchError, type ChapterEditFailure } from "./chapter-file-tools-port.js"
+import type { ChapterFileToolsPort } from "./chapter-file-tools-port.js"
 import {
-  chapterPatchFailureResult,
-  chapterPatchIdentity,
   executeSynopsisTool,
   isSynopsisToolAvailable,
   DESCRIBE_REQUIRED_MESSAGE,
@@ -305,6 +305,7 @@ const volumeBoundaryMarker = (action: VolumeBoundaryAction): string => `<volume-
 
 export type SynopsisConversationServiceDependencies = SynopsisWorkflowToolCallbacks & Readonly<{
   chapters: ChapterResolveService
+  chapterFileTools: ChapterFileToolsPort
   revisions?: ChapterRevisionService
   chapterSynopsis: ChapterSynopsisService
   conversation: SqliteSynopsisConversationRepository
@@ -334,9 +335,32 @@ export type SynopsisConversationServiceDependencies = SynopsisWorkflowToolCallba
   now: () => number
 }>
 
+type DiscussConfirmationDecision = import("@starseafolio/contracts").DiscussWriteDecision
+type DiscussConfirmationCheckpoint = (summary: string) => Promise<boolean>
+type DiscussSendResponse = Readonly<{
+  respond: (result: SynopsisConversationSendResult) => void
+  fail: (error: unknown) => void
+}>
+type DiscussPendingConfirmation = Readonly<{
+  id: string
+  workspaceRootRef: string
+  sessionId: string
+  chapterSequence: number
+  messageId: string
+  respond: (approved: boolean, response?: DiscussSendResponse) => void
+}>
+const pendingDiscussConfirmations = new Map<ProjectId, DiscussPendingConfirmation>()
+const activeDiscussSends = new Set<ProjectId>()
+
+type SynopsisConversationSendInput = Parameters<SynopsisConversationService["sendTurn"]>[0]
+
 export class SynopsisConversationService {
 
   public constructor(private readonly dependencies: SynopsisConversationServiceDependencies) {}
+
+  private async writeChapterFile(content: string, signal?: AbortSignal): Promise<string> {
+    return this.dependencies.chapterFileTools.write(content, signal)
+  }
 
   public async list(input: Readonly<{
     projectId: ProjectId
@@ -739,7 +763,83 @@ export class SynopsisConversationService {
     return advisory === undefined ? {} : { budgetAdvisory: advisory }
   }
 
-  public async send(input: Readonly<{
+  public async send(input: SynopsisConversationSendInput & { discussWriteDecision?: DiscussConfirmationDecision }): Promise<SynopsisConversationSendResult> {
+    const pending = pendingDiscussConfirmations.get(input.projectId)
+    if (input.discussWriteDecision !== undefined) {
+      if (pending === undefined || pending.id !== input.discussWriteDecision.confirmationId
+        || pending.workspaceRootRef !== input.workspaceRootRef) {
+        throw new SynopsisInvalidStateError("确认请求已失效，请重新发起原操作。")
+      }
+      const session = await this.dependencies.conversation.findActiveSession(input.projectId)
+      if (pendingDiscussConfirmations.get(input.projectId) !== pending) {
+        throw new SynopsisInvalidStateError("确认请求已处理。")
+      }
+      pendingDiscussConfirmations.delete(input.projectId)
+      try {
+        await this.dependencies.conversation.updateMessageChoices(pending.messageId, [])
+      } catch (error) {
+        pending.respond(false)
+        throw error
+      }
+      if (session?.sessionId !== pending.sessionId || session.chapterSequence !== pending.chapterSequence) {
+        markSynopsisSendCancelled(input.projectId)
+        pending.respond(false)
+        throw new SynopsisInvalidStateError("确认请求的焦点章节已变化。")
+      }
+      const approved = input.discussWriteDecision.decision === "approve"
+      return new Promise((respond, fail) => {
+        pending.respond(approved, { respond, fail })
+      })
+    }
+    if (activeDiscussSends.has(input.projectId)) {
+      throw new SynopsisInvalidStateError(pending === undefined ? "讨论仍在运行。" : "请先处理当前待确认操作。")
+    }
+    activeDiscussSends.add(input.projectId)
+    return new Promise((respond, fail) => {
+      let response: DiscussSendResponse = { respond, fail }
+      const checkpoint = async (session: SynopsisConversationSession, summary: string): Promise<boolean> => {
+        input.signal?.throwIfAborted()
+        const id = this.dependencies.createId()
+        const content = `等待确认：${summary}`
+        const choices = [
+          { label: "确认执行", action: "confirm_discuss_write", confirmationId: id },
+          { label: "取消操作", action: "reject_discuss_write", confirmationId: id },
+        ] satisfies SynopsisConversationChoice[]
+        const messageId = this.dependencies.createId()
+        const latestMessage = (await this.dependencies.conversation.listMessagesForProject(input.projectId)).at(-1)
+        const createdAtMs = Math.max(this.dependencies.now(), (latestMessage?.createdAtMs ?? -1) + 1)
+        const message = { messageId, projectId: input.projectId, sessionId: session.sessionId,
+          role: "assistant" as const, content, choices, createdAtMs }
+        await this.dependencies.conversation.appendMessage(message)
+        const currentSession = await this.withVolumeLifecycle(input.workspaceRootRef, session)
+        const messages = [...await this.dependencies.conversation.listMessagesForProject(input.projectId)]
+        return new Promise<boolean>((resolve) => {
+          const complete = (approved: boolean, nextResponse?: DiscussSendResponse) => {
+            input.signal?.removeEventListener("abort", cancel)
+            if (nextResponse !== undefined) response = nextResponse
+            resolve(approved)
+          }
+          const cancel = () => {
+            if (pendingDiscussConfirmations.get(input.projectId)?.id === id) pendingDiscussConfirmations.delete(input.projectId)
+            void this.dependencies.conversation.updateMessageChoices(messageId, []).catch(() => undefined)
+            complete(false)
+          }
+          pendingDiscussConfirmations.set(input.projectId, { id, workspaceRootRef: input.workspaceRootRef, sessionId: session.sessionId,
+            chapterSequence: session.chapterSequence, messageId, respond: complete })
+          input.signal?.addEventListener("abort", cancel, { once: true })
+          synopsisConversationStreamHub.complete(input.projectId, this.dependencies.now(), { content })
+          response.respond({ session: currentSession, messages })
+          if (input.signal?.aborted) cancel()
+        })
+      }
+      this.sendTurn(input, checkpoint).then(
+        (result) => { activeDiscussSends.delete(input.projectId); response.respond(result) },
+        (error: unknown) => { activeDiscussSends.delete(input.projectId); response.fail(error) },
+      )
+    })
+  }
+
+  private async sendTurn(input: Readonly<{
     projectId: ProjectId
     workspaceRootRef: string
     message: string
@@ -787,19 +887,23 @@ export class SynopsisConversationService {
     agentMode?: import("@starseafolio/contracts").DiscussAgentMode
     /** full (default) auto-applies 设定集; settings_write_confirm keeps confirm gate. */
     writePermissionMode?: import("@starseafolio/contracts").DiscussWritePermissionMode
-  }>): Promise<SynopsisConversationSendResult> {
+    confirmationMode?: import("@starseafolio/contracts").DiscussConfirmationMode
+  }>, checkpoint: (session: SynopsisConversationSession, summary: string) => Promise<boolean>): Promise<SynopsisConversationSendResult> {
     const focusLocked = input.focusLocked === true
     const batchAutomation = input.automation === "batch_chapter"
     // 精准推进：renderer 显式发送 proceedMode=precise。缺省 proceedMode 的旧调用
     // （包括 legacy batchProceed=false 映射出的 precise）保持旧 classifier 语义。
     const preciseHostAction = batchAutomation ? undefined : input.preciseAction
+    const confirmationMode = input.confirmationMode ?? "user_key"
+    const managedConfirmation = !batchAutomation && (input.confirmationMode !== undefined
+      || (input.proceedMode === undefined && input.batchProceed === undefined && input.agentMode === undefined))
     const preciseMode = !batchAutomation
-      && (input.proceedMode === "precise" || preciseHostAction !== undefined)
-    const agentMode = input.agentMode ?? "auto"
-    const writePermissionMode = input.writePermissionMode
+      && (managedConfirmation || input.proceedMode === "precise" || preciseHostAction !== undefined)
+    const agentMode = managedConfirmation ? "auto" : input.agentMode ?? "auto"
+    const writePermissionMode = managedConfirmation ? undefined : input.writePermissionMode
     const proceedMode: DiscussProceedMode = batchAutomation
       ? "batch"
-      : resolveDiscussProceedMode({
+      : managedConfirmation ? "precise" : resolveDiscussProceedMode({
         ...(input.proceedMode === undefined ? {} : { proceedMode: input.proceedMode }),
         ...(input.batchProceed === undefined ? {} : { batchProceed: input.batchProceed }),
       })
@@ -848,13 +952,19 @@ export class SynopsisConversationService {
       throw new SynopsisInvalidStateError("这组精准操作已过期：焦点章节已变化，请刷新后重试。")
     }
     clearSynopsisSendCancellation(input.projectId)
+    const confirmChange: DiscussConfirmationCheckpoint = async (summary) => {
+      const approved = await checkpoint(session, summary)
+      if (isSynopsisSendCancelled(input.projectId) || input.signal?.aborted) throw new SynopsisSendCancelledError()
+      return approved
+    }
+    const confirmWrite = managedConfirmation && confirmationMode === "user_all" ? confirmChange : undefined
     const volume = await this.readFocusedVolume(input.workspaceRootRef, session)
     const boundaryAction = !volume.started ? "start"
       : volume.atCap && volume.state?.endedAtMs === undefined ? "end"
       : volume.state?.endedAtMs !== undefined && volume.state.revisionStartedAtMs === undefined ? "revise"
       : undefined
     if (boundaryAction !== undefined) {
-      return this.runVolumeBoundary(input, session, volume, boundaryAction)
+      return this.runVolumeBoundary(input, session, volume, boundaryAction, managedConfirmation ? confirmChange : undefined, confirmWrite)
     }
     await this.hydrateDiscussUsage(input.projectId)
     const priorMessages = await this.dependencies.conversation.listMessages(session.sessionId)
@@ -983,6 +1093,7 @@ export class SynopsisConversationService {
           volumeFolderName: extractVolumeFolderNameFromPath(session.synopsisPath) ?? DEFAULT_VOLUME_FOLDER_NAME,
           chapterSequence: session.chapterSequence, message: input.message, priorMessages,
           ...(input.setupAnswerTo === undefined || batchAutomation ? {} : { setupAnswerTo: input.setupAnswerTo }),
+          ...(confirmWrite === undefined ? {} : { confirmWrite }),
           generate: async (creativeSetup) => {
             const result = await this.runSynopsisDiscuss({
               projectId: input.projectId, workspaceRootRef: input.workspaceRootRef, sessionId: session.sessionId,
@@ -991,7 +1102,9 @@ export class SynopsisConversationService {
               activeGoals: [], chapterProgress: [], hookScheduleAudit: {
                 requireCompleteHookSchedules: true, incompleteHooks: [], completeCount: 0, incompleteCount: 0,
               },
-              model: input.model, creativeSetup, allowWorkflowTools: false, allowChapterWorkflowTools: false,
+              model: input.model, creativeSetup,
+              ...(managedConfirmation ? { confirmationMode, confirmStage: confirmChange } : {}),
+              ...(confirmWrite === undefined ? {} : { confirmWrite }),
               ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
               ...(input.signal === undefined ? {} : { signal: input.signal }),
               maxModelCalls: Math.min(input.maxModelCalls ?? 3, 3),
@@ -1008,21 +1121,25 @@ export class SynopsisConversationService {
           },
         })
         if (gateReply !== undefined) {
-          if (!gateReply.cached) {
+          if ("declined" in gateReply || !gateReply.cached) {
             await this.dependencies.conversation.appendMessage({
               messageId: this.dependencies.createId(), projectId: input.projectId, sessionId: session.sessionId,
               role: "user", content: input.message, createdAtMs: this.dependencies.now(),
             })
             await this.dependencies.conversation.appendMessage({
               messageId: this.dependencies.createId(), projectId: input.projectId, sessionId: session.sessionId,
-              role: "assistant", content: gateReply.content, choices: [...gateReply.choices], createdAtMs: this.dependencies.now() + 1,
+              role: "assistant", content: gateReply.content,
+              ...("declined" in gateReply ? {} : { choices: [...gateReply.choices] }),
+              createdAtMs: this.dependencies.now() + 1,
             })
           }
           const usage = synopsisConversationStreamHub.readCumulativeUsage(input.projectId)
           synopsisConversationStreamHub.complete(input.projectId, this.dependencies.now(), { content: gateReply.content })
           synopsisConversationStreamHub.clear(input.projectId)
           return { session: await this.withVolumeLifecycle(input.workspaceRootRef, session), messages: [...await this.dependencies.conversation.listMessagesForProject(input.projectId)],
-            awaitingSetupInput: { questionId: gateReply.questionId, scope: gateReply.scope, field: gateReply.field },
+            ...("declined" in gateReply ? {} : {
+              awaitingSetupInput: { questionId: gateReply.questionId, scope: gateReply.scope, field: gateReply.field },
+            }),
             ...(usage === undefined ? {} : { usage }) }
         }
       }
@@ -1120,24 +1237,29 @@ export class SynopsisConversationService {
         const parsedScope = discussTurnWriteScopeSchema.safeParse(normalizedScope)
         if (parsedScope.success) {
           const routed = parsedScope.data
-          const { startCompose, reviewCompose, ...requestedWrites } = routed
+          const { startCompose, composeRequestQuote, reviewCompose, ...requestedWrites } = routed
           const hasMaterialRequest = requestedWrites.synopsis !== undefined || requestedWrites.outline !== undefined
             || requestedWrites.draft === "write"
           const requestsReview = reviewCompose === true
           readOnlyCompose = requestsReview && inChapterRequirements && completePlanning && readyDraft !== undefined
-          const wantsCompose = !requestsReview && startCompose === true && agentMode !== "plan"
+          // Prior turns explain references but cannot supply the author's current request to compose.
+          const hasCurrentComposeRequest = startCompose === true && !requestsReview
+            && Object.keys(requestedWrites).length === 0
+            && composeRequestQuote !== undefined && input.message.includes(composeRequestQuote)
+          const ungroundedCompose = startCompose === true && !hasCurrentComposeRequest
+          const wantsCompose = hasCurrentComposeRequest && agentMode !== "plan"
           confirmCompose = preciseMode && wantsCompose
           automaticCompose = !preciseMode && wantsCompose
-          directMaterialEdit = agentMode !== "plan" && !requestsReview && !wantsCompose && hasMaterialRequest
+          directMaterialEdit = agentMode !== "plan" && !requestsReview && startCompose !== true && hasMaterialRequest
             && Object.keys(requestedWrites).every((key) => ["synopsis", "outline", "draft", "chapterTitle"].includes(key))
-          confirmPublish = preciseMode && agentMode !== "plan" && !requestsReview && !wantsCompose
+          confirmPublish = preciseMode && agentMode !== "plan" && !requestsReview && startCompose !== true
             && requestedWrites.publish === true && Object.keys(requestedWrites).length === 1
-          if (requestsReview || confirmCompose || confirmPublish) {
+          if (requestsReview || ungroundedCompose || confirmCompose || confirmPublish) {
             writeScope = {}
           } else if (automaticCompose) {
             writeScope = { synopsis: synopsisReady ? "rewrite" : "create", outline: outlineReadyAtStart ? "rewrite" : "create", draft: "write" }
           } else {
-            writeScope = preciseMode ? restrictPreciseInStageScope(requestedWrites) : requestedWrites
+            writeScope = preciseMode && !managedConfirmation ? restrictPreciseInStageScope(requestedWrites) : requestedWrites
           }
           runtimeLog("info", "synopsis-conversation", "planning_write_scope.resolved", {
             projectId: input.projectId, sessionId: session.sessionId, chapterSequence: session.chapterSequence,
@@ -1387,6 +1509,8 @@ export class SynopsisConversationService {
           : {}),
         agentMode,
         ...(writePermissionMode === undefined ? {} : { writePermissionMode }),
+        ...(managedConfirmation ? { confirmationMode, confirmStage: confirmChange } : {}),
+        ...(confirmWrite === undefined ? {} : { confirmWrite }),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
         ...(input.chapterIntent === undefined ? {} : { chapterIntent: input.chapterIntent }),
         ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
@@ -1452,6 +1576,30 @@ export class SynopsisConversationService {
         }
       }
       const planningWriteIntent = assist.planningWriteIntent
+      let declinedContent = false
+      if (managedConfirmation && workStyleGateReadyAtStart && volumePlanningGateWasReady
+        && writeScope !== undefined && Object.keys(writeScope).length === 0) {
+        delete assist.stagingDelta
+        delete assist.stagingPromote
+        delete assist.presentationWrites
+        delete assist.goalProposals
+        delete assist.creationDeskSettings
+      }
+      if (confirmWrite !== undefined) {
+        const { focusChange: _focus, appendedDraft: _savedDraft, ...pendingContent } = assist
+        const pendingWrites = describeDiscussWrites(pendingContent)
+        if (pendingWrites.length > 0 && !(await confirmWrite(`写入创作内容：${pendingWrites.join("、")}`))) {
+          for (const key of [
+            "synopsisBody", "outlineBody", "chapterTitle", "volumeFolderName", "titleAlignTarget", "bodyEdits",
+            "chapterDraftProposal", "chapterDraftProposals", "volumeChapterPlans", "appendedDraft", "stagingDelta",
+            "stagingPromote", "presentationWrites", "arcPlan", "arcPlanMarkdown", "volumeSynopsis",
+            "volumeSynopsisMarkdown", "volumePlanMeta", "goalProposals", "creationDeskSettings", "focusChange",
+          ]) delete (assist as Record<string, unknown>)[key]
+          assist.continueTurn = false
+          declinedContent = true
+          assist.content = "已取消本轮拟议的创作内容写入。"
+        }
+      }
       // In complete compose, the model chooses when to hand off to independent review.
       const runStyleReview = shouldReviewComposedDraft && (!fullCompose || assist.requestDraftStyleReview === true)
       if (runStyleReview) {
@@ -1573,7 +1721,10 @@ export class SynopsisConversationService {
         // (materials-only resolve would otherwise stay on 草稿 while old 细纲/草稿 remain).
         const rewriteSynopsis = planningWriteIntent?.synopsis === "rewrite"
           || writeScope?.synopsis === "rewrite"
-        if (rewriteSynopsis && !independentMaterials && assist.outlineBody === undefined && assist.appendedDraft === undefined) {
+        const synopsisRestageChangesStage = outlineReadyAtStart || readyDraft !== undefined || chapterBodyMarkdown !== undefined
+        if (rewriteSynopsis && !independentMaterials && assist.outlineBody === undefined && assist.appendedDraft === undefined
+          && (!managedConfirmation || (synopsisRestageChangesStage
+            && await confirmChange("回退到梗概阶段，清除旧细纲和工作草稿")))) {
           try {
             await this.dependencies.chapterSynopsis.restageChapter({
               projectId: input.projectId,
@@ -1997,7 +2148,7 @@ export class SynopsisConversationService {
               opsApplied: 0,
             })
           } else {
-            const applied = applySearchReplace(currentOutline, assist.bodyEdits.ops)
+            const applied = await editChapterFileResult(this.dependencies.chapterFileTools, currentOutline, assist.bodyEdits.ops, input.signal)
             if (!applied.ok) {
               writeNotices.push(`${applied.reason}；细纲未改盘。请重贴锚点或改吐全量 outlineBody。`)
               this.emitDiscussEdit(input.projectId, {
@@ -2071,7 +2222,9 @@ export class SynopsisConversationService {
           })
         } else {
           if (!independentMaterials && assist.appendedDraft === undefined && assist.chapterDraftProposal === undefined
-            && (planningWriteIntent?.outline === "rewrite" || writeScope?.outline === "rewrite")) {
+            && (planningWriteIntent?.outline === "rewrite" || writeScope?.outline === "rewrite")
+            && (!managedConfirmation || ((readyDraft !== undefined || chapterBodyMarkdown !== undefined)
+              && await confirmChange("回退到细纲阶段，清除旧工作草稿")))) {
             await this.dependencies.chapterSynopsis.restageChapter({
               projectId: input.projectId,
               workspaceRootRef: input.workspaceRootRef,
@@ -2185,6 +2338,7 @@ export class SynopsisConversationService {
           chapterDraftProposal: _blockedProposal,
           chapterDraftProposals: _blockedProposals,
           appendedDraft: _blockedAppended,
+          reusedDraft: _blockedReuse,
           continueTurn: _blockedContinue,
           ...assistWithoutBodyWrites
         } = assist
@@ -2203,18 +2357,24 @@ export class SynopsisConversationService {
       const assistantMessageId = this.dependencies.createId()
       const draftVolume = extractVolumeFolderNameFromPath(synopsisPath) ?? DEFAULT_VOLUME_FOLDER_NAME
       const deferredDraftSequences: number[] = []
-      let draftApply: Awaited<ReturnType<SynopsisConversationService["applyDiscussChapterDraft"]>> =
-        draftAssist.chapterDraftProposal === undefined && draftAssist.appendedDraft !== undefined
-          ? { appended: draftAssist.appendedDraft }
-          : await this.applyDiscussChapterDraft({
-            projectId: input.projectId,
-            workspaceRootRef: input.workspaceRootRef,
-            chapterSequence: session.chapterSequence,
-            volumeFolderName: draftVolume,
-            ...(draftAssist.chapterDraftProposal === undefined ? {} : { proposal: draftAssist.chapterDraftProposal }),
-            ...(independentMaterials ? { workingDraftOnly: true, validateBody: (body: string) => assertDiscussDraftLength(session.chapterSequence, body, input.presentation) } : {}),
-            messageId: assistantMessageId,
-          })
+      let draftApply: Awaited<ReturnType<SynopsisConversationService["applyDiscussChapterDraft"]>>
+      if (draftAssist.chapterDraftProposal === undefined && draftAssist.appendedDraft !== undefined) {
+        draftApply = { appended: draftAssist.appendedDraft }
+      } else if (draftAssist.chapterDraftProposal === undefined && draftAssist.reusedDraft !== undefined) {
+        const { versionId, label } = draftAssist.reusedDraft
+        draftApply = { unchanged: true, versionId, notice: `草稿未变（仍为 ${label}）` }
+      } else {
+        draftApply = await this.applyDiscussChapterDraft({
+          projectId: input.projectId,
+          workspaceRootRef: input.workspaceRootRef,
+          chapterSequence: session.chapterSequence,
+          volumeFolderName: draftVolume,
+          ...(draftAssist.chapterDraftProposal === undefined ? {} : { proposal: draftAssist.chapterDraftProposal }),
+          ...(independentMaterials ? { workingDraftOnly: true, validateBody: (body: string) => assertDiscussDraftLength(session.chapterSequence, body, input.presentation) } : {}),
+          messageId: assistantMessageId,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+      }
       if (draftApply.notice !== undefined) writeNotices.push(draftApply.notice)
       let draftSaveBlocked = draftApply.blocked === true
       if (draftApply.deferredSequence !== undefined) deferredDraftSequences.push(draftApply.deferredSequence)
@@ -2232,6 +2392,7 @@ export class SynopsisConversationService {
               ...(entry.baseDraftVersionId === undefined ? {} : { baseDraftVersionId: entry.baseDraftVersionId }),
             },
             messageId: assistantMessageId,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
           })
           if (applied.notice !== undefined) writeNotices.push(applied.notice)
           draftSaveBlocked ||= applied.blocked === true
@@ -2312,6 +2473,8 @@ export class SynopsisConversationService {
           && !isCurrentUserFocusChange(draftAssist.focusChange, input.message)
         ) {
           writeNotices.push("当前推进模式不允许自动换章，且本轮未提供用户换章指令依据，焦点保持不变。用户明确要求换章时可直接执行。")
+        } else if (managedConfirmation && !(await confirmChange(`切换讨论焦点到第${String(draftAssist.focusChange.chapterSequence)}章`))) {
+          writeNotices.push("用户取消了焦点切换，当前章节保持不变。")
         } else {
           const targetSequence = draftAssist.focusChange.chapterSequence
           const nextSequence = await this.waitForChapterSequenceGate(input.projectId, targetSequence)
@@ -2590,6 +2753,7 @@ export class SynopsisConversationService {
           ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
           ...(input.signal === undefined ? {} : { signal: input.signal }),
           ...(input.deadlineMs === undefined ? {} : { deadlineAtMs: routeStartedAt + input.deadlineMs }),
+          ...(confirmWrite === undefined ? {} : { confirmWrite }),
         })
         styleReviewNeedsAttention = review.needsAttention
         if (review.appended !== undefined) {
@@ -2654,7 +2818,7 @@ export class SynopsisConversationService {
         && appliedFocusSequence !== undefined && assist.continueTurn === true
       // Proceed continues only on 入库 / setup events, or within-stage auto discussion —
       // never by treating a bare discuss turn as "advance to next unfinished material".
-      const shouldAutoContinue = discussResult.autoContinueBlocked !== true
+      const shouldAutoContinue = !declinedContent && discussResult.autoContinueBlocked !== true
         && !independentMaterials && !draftSaveBlocked && !styleReviewNeedsAttention
         && agentMode !== "plan" && !batchAutomation && !coldStartStyleNeedsChoice
         && (
@@ -2797,6 +2961,8 @@ export class SynopsisConversationService {
         if (hostTodos.some((todo) => todo.status === "pending")) autoContinue = undefined
       }
       const streamPeek = synopsisConversationStreamHub.peek(input.projectId, session.sessionId)
+      const latestMessage = managedConfirmation
+        ? (await this.dependencies.conversation.listMessagesForProject(input.projectId)).at(-1) : undefined
       const persistedThinking = normalizeThinkingDisplayText(
         assist.reasoningContent ?? (streamPeek.thinking.length === 0 ? undefined : streamPeek.thinking),
       )
@@ -2813,7 +2979,7 @@ export class SynopsisConversationService {
         ...(streamPeek.toolRuns.length === 0 ? {} : { toolRuns: streamPeek.toolRuns }),
         ...(streamPeek.todos.length === 0 ? {} : { todos: streamPeek.todos }),
         ...(persistedChoices === undefined ? {} : { choices: persistedChoices }),
-        createdAtMs: nowMs + 1,
+        createdAtMs: Math.max(nowMs, latestMessage?.createdAtMs ?? nowMs) + 1,
       })
       const createdProposals = assist.goalProposals === undefined || assist.goalProposals.length === 0
         ? []
@@ -2995,6 +3161,7 @@ export class SynopsisConversationService {
     readOnly?: true
     callBudgetAvailable: boolean
     allowEditSkillFollowUp?: boolean
+    confirmWrite?: DiscussConfirmationCheckpoint
     presentation?: SynopsisToolContext["presentation"]
     deadlineAtMs?: number
     signal?: AbortSignal
@@ -3099,15 +3266,18 @@ export class SynopsisConversationService {
         return { summary: `去 AI 味审核未生成可应用的局部修订，草稿仍为 ${input.draftLabel}。`, needsAttention: true }
       }
       run = start("edit_draft", { ...args, editCount: ops.length })
-      const replaced = applySearchReplace(draft.body, ops)
-      if (!replaced.ok) return fail(replaced.reason)
-      const body = stripHeadingFromDraftBody(draft.heading, replaced.content)
-      if (body.length === 0 || digest(body) === draft.bodyDigest) return fail("修订正文为空或没有实际改动")
       if (ops.some((op) => op.oldText === op.newText) || ops.length > 12
         || ops.reduce((total, op) => total + op.oldText.length, 0) >= draft.body.length) {
         return fail("补丁须为有效的局部修改")
       }
+      const edited = await editChapterFileResult(this.dependencies.chapterFileTools, draft.body, ops, signal)
+      if (!edited.ok) return fail(edited.reason)
+      const body = edited.content // The patch already targeted the separated body.
+      if (body.trim().length === 0 || digest(body) === draft.bodyDigest) return fail("修订正文为空或没有实际改动")
       assertDiscussDraftLength(input.chapterSequence, body, input.presentation)
+      if (input.confirmWrite !== undefined && !(await input.confirmWrite(`应用独立审核对${input.draftLabel}的 ${String(ops.length)} 处修改`))) {
+        return finish("completed", `用户取消了审核修改，保留草稿 ${input.draftLabel}。`, true)
+      }
       const stored = await revisions.appendDraftVersion({
         revisionTaskId: draft.revisionTaskId,
         source: "agent",
@@ -3127,7 +3297,7 @@ export class SynopsisConversationService {
         },
       })
       return {
-        ...finish("completed", `已按审核更新草稿（${input.draftLabel} → ${stored.label}，${String(replaced.appliedCount)} 处）。`, false),
+        ...finish("completed", `已按审核更新草稿（${input.draftLabel} → ${stored.label}，${String(ops.length)} 处）。`, false),
         appended: { revisionTaskId: stored.revisionTaskId, chapterId: (await revisions.readRevision(stored.revisionTaskId)).chapterId,
           draftVersionId: stored.versionId, draftLabel: stored.label },
       }
@@ -3165,6 +3335,12 @@ export class SynopsisConversationService {
     sessionId?: string
   }>): Promise<SynopsisConversationListResult> {
     markSynopsisSendCancelled(input.projectId)
+    const pending = pendingDiscussConfirmations.get(input.projectId)
+    if (pending !== undefined) {
+      pendingDiscussConfirmations.delete(input.projectId)
+      void this.dependencies.conversation.updateMessageChoices(pending.messageId, []).catch(() => undefined)
+      pending.respond(false)
+    }
     const session = input.sessionId === undefined
       ? await this.dependencies.conversation.findActiveSession(input.projectId)
       : await this.dependencies.conversation.findSession(input.sessionId)
@@ -3643,6 +3819,9 @@ export class SynopsisConversationService {
     volumePlanning?: VolumePlanningContext
     agentMode?: import("@starseafolio/contracts").DiscussAgentMode
     writePermissionMode?: import("@starseafolio/contracts").DiscussWritePermissionMode
+    confirmationMode?: import("@starseafolio/contracts").DiscussConfirmationMode
+    confirmStage?: DiscussConfirmationCheckpoint
+    confirmWrite?: DiscussConfirmationCheckpoint
     signal?: AbortSignal
     maxModelCalls?: number
     deadlineMs?: number
@@ -3681,6 +3860,7 @@ export class SynopsisConversationService {
     volumePlanMeta?: Readonly<{ targetChapterCount?: number | undefined; targetWordCount?: number | undefined; notes?: string | undefined }>
     creationDeskSettings?: CreationDeskSettingsUpdate
     appendedDraft?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
+    reusedDraft?: Readonly<{ versionId: string; label: string }>
     focusChange?: Readonly<NonNullable<SynopsisDiscussArtifact["focusChange"]>>
     continueTurn?: boolean
     autoContinueBlocked?: boolean
@@ -3745,14 +3925,16 @@ export class SynopsisConversationService {
       : buildComposeWorkStylePrompt(input.workStyleGate)
     const { discussAgentModePromptAppendix } = await import("./discuss-agent-mode.js")
     const { discussWritePermissionPromptAppendix } = await import("./discuss-write-permission.js")
-    const modeAppendix = focusedMaterialTurn
-      ? undefined
-      : discussAgentModePromptAppendix(input.agentMode ?? "auto", {
+    const modeAppendix = input.confirmationMode !== undefined
+      ? renderRuntimePrompt("discuss-agent-policy", input.confirmationMode === "user_all" ? "user-all" : "user-key")
+      : focusedMaterialTurn ? undefined : discussAgentModePromptAppendix(input.agentMode ?? "auto", {
           batchProceed: input.batchProceed === true || input.batchAutomation === true,
           ...(input.proceedMode === undefined ? {} : { proceedMode: input.proceedMode }),
           ...(input.customProceedGates === undefined ? {} : { customProceedGates: input.customProceedGates }),
         })
-    const writePermissionAppendix = discussWritePermissionPromptAppendix(input.writePermissionMode)
+    const writePermissionAppendix = input.confirmationMode === undefined
+      ? discussWritePermissionPromptAppendix(input.writePermissionMode)
+      : undefined
     const volumePlanningAppendix = buildVolumePlanningPromptAppendix(input.volumePlanning)
     const appendix = [
       intentAppendix,
@@ -4027,14 +4209,6 @@ export class SynopsisConversationService {
     let verifiedOutlinePatch: string | undefined
     const flushedPlanning: DiscussFlushedPlanning = {}
     let unavailableChapterToolAttempts = 0
-    // Bound failed patches per target and turn, independently of the optional general idle guard.
-    const patchRetryStates = new Map<string, {
-      failures: Map<string, { requestBase: string | undefined; actualBase: string | undefined; code: unknown }>
-      attempts: number
-      blocked: number
-      lastFailure: string
-      actualBase?: string | undefined
-    }>()
     const discussionOnlyScope = input.writeScope !== undefined && Object.keys(input.writeScope).length === 0
     let composeTodoCalls = 0
     let rejectedTodoCalls = 0
@@ -4132,14 +4306,13 @@ export class SynopsisConversationService {
       if (discarded.length === 0) return
       await noteDiscussBlock("held_writes_released", reason, { discarded })
     }
-    const persistedDraft = (): NonNullable<SynopsisConversationSendResult["appendedDraft"]> | undefined => (
-      latestToolDraft === undefined || latestToolDraftUnchanged ? undefined : {
-        revisionTaskId: latestToolDraft.revisionTaskId,
-        chapterId: latestToolDraft.chapterId,
-        draftVersionId: latestToolDraft.draftVersionId,
-        draftLabel: latestToolDraft.draftLabel,
-      }
-    )
+    const draftReceipt = (): Pick<Parameters<typeof finalizeDiscussReturn>[2], "reusedDraft" | "appendedDraft"> => {
+      if (latestToolDraft === undefined) return {}
+      const { revisionTaskId, chapterId, draftVersionId, draftLabel } = latestToolDraft
+      return latestToolDraftUnchanged
+        ? { reusedDraft: { versionId: draftVersionId, label: draftLabel } }
+        : { appendedDraft: { revisionTaskId, chapterId, draftVersionId, draftLabel } }
+    }
     const respondFromHost = (result: Parameters<typeof finalizeDiscussReturn>[2]) => {
       const response = finalizeDiscussReturn(input.projectId, latestBudgetAdvisory, {
         availableProseStylePaths,
@@ -4156,7 +4329,8 @@ export class SynopsisConversationService {
       return response
     }
     const stopDiscussLoop = async (reason: string) => {
-      const appendedDraft = persistedDraft()
+      const receipt = draftReceipt()
+      const { appendedDraft } = receipt
       const savedPlanningLabels = [
         flushedPlanning.synopsisBody === undefined ? undefined : "梗概",
         flushedPlanning.outlineBody === undefined ? undefined : "细纲",
@@ -4183,7 +4357,7 @@ export class SynopsisConversationService {
           ...(pendingWrites?.outlineBody === undefined ? {} : { outlineBody: pendingWrites.outlineBody }),
           ...(pendingWrites?.planningWriteIntent === undefined ? {} : { planningWriteIntent: pendingWrites.planningWriteIntent }),
         } : {}),
-        ...(appendedDraft === undefined ? {} : { appendedDraft }),
+        ...receipt,
         choices: [
           { label: "检查当前进度与阻塞原因", action: "continue_discuss" },
           { label: "根据已有材料重试当前步骤", action: "continue_discuss" },
@@ -4197,39 +4371,20 @@ export class SynopsisConversationService {
       ? undefined
       : await this.dependencies.readProjectSettings()
     const chapterWorkflowEnabled = projectSettingsForTools?.creationDesk.chapterWorkflowEnabled === true
-    const allowChapterWorkflowTools = input.allowChapterWorkflowTools
-      ?? input.allowWorkflowTools === true
     const executeWorkflowTool = this.dependencies.executeWorkflowTool
-    const workflowCallbacks: SynopsisWorkflowToolCallbacks = input.allowWorkflowTools !== true
-      ? {
-          // External reference research cannot confirm style or write story artifacts.
-          ...(input.creativeSetup !== undefined || this.dependencies.searchOriginalWork === undefined
-            ? {} : { searchOriginalWork: this.dependencies.searchOriginalWork }),
-          ...(input.creativeSetup !== undefined || this.dependencies.downloadOriginalWork === undefined
-            ? {} : { downloadOriginalWork: this.dependencies.downloadOriginalWork }),
-        }
-      : {
+    const workflowCallbacks: SynopsisWorkflowToolCallbacks = {
           ...(this.dependencies.updateCharacter === undefined ? {} : { updateCharacter: this.dependencies.updateCharacter }),
-          renameChapter: async (request) => this.executeRenameChapterTool(request),
-          ...(this.dependencies.revisions === undefined
-            || (input.writeScope !== undefined
-              && input.writeScope.draft !== "write"
-              && input.writeScope.advance !== true)
-            ? {}
-            : {
-                editDraft: async (request) => this.executeEditDraftTool(request),
-              }),
-          ...(input.writeScope !== undefined && input.writeScope.synopsis === undefined
-            ? {}
-            : {
+          renameChapter: (request) => this.executeRenameChapterTool(request),
+          ...(this.dependencies.revisions === undefined ? {} : { editDraft: (request) => this.executeEditDraftTool(request) }),
+          ...{
                 writeSynopsis: async (request): Promise<SynopsisWriteSynopsisResult> => {
-                  if (input.writeScope !== undefined && input.writeScope.synopsis === undefined) {
+                          if (input.writeScope !== undefined && input.writeScope.synopsis === undefined && input.confirmWrite === undefined) {
                     throw new SynopsisInvalidStateError("本轮未授权写入梗概。")
                   }
                   const base = pendingWrites?.synopsisBody ?? input.synopsisMarkdown
                   const markdown = request.mode === "patch"
-                    ? applyPlanningToolPatch(base, request.ops ?? [], request.baseDigest, "梗概")
-                    : (request.markdown ?? "").trim()
+                    ? await applyPlanningToolPatch(base, request.ops ?? [], request.baseDigest, "梗概", this.dependencies.chapterFileTools, request.signal)
+                    : await this.writeChapterFile((request.markdown ?? "").trim(), request.signal)
                   if (!hasPlanningContent(markdown, true)) {
                     throw new SynopsisInvalidStateError("write_synopsis 的 markdown 须为有效梗概内容。")
                   }
@@ -4245,13 +4400,10 @@ export class SynopsisConversationService {
                   })
                   return { markdown, charCount: markdown.replace(/\s+/gu, "").length }
                 },
-              }),
-          ...(input.writeScope !== undefined
-            && input.writeScope.outline === undefined
-            ? {}
-            : {
+              },
+          ...{
                 writeOutline: async (request): Promise<SynopsisWriteOutlineResult> => {
-                  if (input.writeScope !== undefined && input.writeScope.outline === undefined) {
+                          if (input.writeScope !== undefined && input.writeScope.outline === undefined && input.confirmWrite === undefined) {
                     throw new SynopsisInvalidStateError("本轮未授权写入细纲。")
                   }
                   const patch = request.mode === "patch" || (request.ops !== undefined && request.ops.length > 0)
@@ -4295,8 +4447,8 @@ export class SynopsisConversationService {
                     throw new SynopsisInvalidStateError("本轮仅授权局部修订细纲，请使用 mode=patch。")
                   }
                   const markdown = patch
-                    ? applyPlanningToolPatch(pendingWrites?.outlineBody ?? input.outlineMarkdown, request.ops ?? [], request.baseDigest, "细纲")
-                    : (request.markdown ?? "").trim()
+                    ? await applyPlanningToolPatch(pendingWrites?.outlineBody ?? input.outlineMarkdown, request.ops ?? [], request.baseDigest, "细纲", this.dependencies.chapterFileTools, request.signal)
+                    : await this.writeChapterFile((request.markdown ?? "").trim(), request.signal)
                   if (!hasPlanningContent(markdown, false)) {
                     throw new SynopsisInvalidStateError("write_outline 的 markdown 须为有效细纲内容。")
                   }
@@ -4329,16 +4481,11 @@ export class SynopsisConversationService {
                     ? { mode: "patch", ops: request.ops ?? [], charCount: markdown.replace(/\s+/gu, "").length }
                     : { mode: "full", markdown, charCount: markdown.replace(/\s+/gu, "").length }
                 },
-              }),
-          ...(this.dependencies.revisions === undefined
-            || (input.writeScope !== undefined
-              && input.writeScope.draft !== "write"
-              && input.writeScope.advance !== true)
-            ? {}
-            : {
+              },
+          ...(this.dependencies.revisions === undefined ? {} : {
                 writeDraft: async (request): Promise<SynopsisWriteDraftResult> => {
                   if (input.writeScope !== undefined && input.writeScope.draft !== "write"
-                    && input.writeScope.advance !== true) {
+                    && input.writeScope.advance !== true && input.confirmWrite === undefined) {
                     throw new SynopsisInvalidStateError("本轮未授权写入草稿。")
                   }
                   if (!independentMaterials) {
@@ -4352,7 +4499,14 @@ export class SynopsisConversationService {
                     })
                   }
                   const planningTitle = planningPaths === undefined ? undefined : parseSynopsisMarkdownPath(planningPaths.synopsis)?.title
-                  const heading = request.heading ?? (request.chunkIndex === undefined || request.chunkIndex === 0 ? planningTitle : undefined)
+                  let heading = request.heading
+                  if (heading === undefined && (request.chunkIndex === undefined || request.chunkIndex === 0)) {
+                    const current = await this.readLatestEditableDraft(input.projectId, input.chapterSequence)
+                    const official = current === undefined && input.chapterBodyMarkdown !== undefined
+                      ? await this.dependencies.chapterIndex.findBySequence(input.projectId, input.chapterSequence) : undefined
+                    heading = current?.heading ?? (official === undefined ? undefined
+                      : (await this.dependencies.revisions!.read(input.projectId, official.chapterId)).heading) ?? planningTitle
+                  }
                   const draftRequest = {
                     ...request,
                     ...(heading === undefined ? {} : { heading }),
@@ -4382,7 +4536,7 @@ export class SynopsisConversationService {
                       chunks: [`${request.body.trimEnd()}\n\n`],
                       nextIndex: 1,
                       receivedChars: error.count,
-                      ...(request.heading === undefined ? {} : { heading: request.heading }),
+                      ...(heading === undefined ? {} : { heading }),
                     }
                     return {
                       notices: [
@@ -4393,34 +4547,18 @@ export class SynopsisConversationService {
                   }
                 },
               }),
-           ...(allowChapterWorkflowTools && chapterWorkflowEnabled && executeWorkflowTool !== undefined
-             && (input.writeScope === undefined || (
-               (input.writeScope.draft === "write" || input.writeScope.advance === true)
-               && input.writeScope.synopsis === undefined && input.writeScope.outline === undefined
-             ))
-             ? { executeWorkflowTool: async (request) => {
-                 if (input.writeScope !== undefined && input.writeScope.volumeDrafts !== true
-                   && (request.chapterSequences ?? []).some((sequence) => sequence !== input.chapterSequence)) {
-                   throw new SynopsisInvalidStateError("本轮只授权为焦点章写草稿。")
-                 }
-                 return executeWorkflowTool(request)
-               } }
+          ...(chapterWorkflowEnabled && executeWorkflowTool !== undefined
+            ? { executeWorkflowTool: async (request) => {
+                if (input.writeScope?.volumeDrafts !== true
+                  && (request.chapterSequences ?? []).some((sequence) => sequence !== input.chapterSequence)) {
+                  throw new SynopsisInvalidStateError("当前调用只能为焦点章写草稿。")
+                }
+                return executeWorkflowTool(request)
+              } }
             : {}),
-          // Host also auto-restages on planningWriteIntent.synopsis/outline=rewrite.
-          // Expose the tool when writeScope allows restage, or when rewrite of an earlier
-          // stage is in scope (so the model can demote if host rewrite path is skipped).
-          ...(!allowChapterWorkflowTools || this.dependencies.restageChapter === undefined
-            || (scopedComposeIntent(input.writeScope)?.synopsis !== undefined && input.writeScope?.draft === "write")
-            || (input.writeScope !== undefined
-              && input.writeScope.restage !== true
-              && input.writeScope.synopsis !== "rewrite"
-              && input.writeScope.outline !== "rewrite")
-            ? {}
-            : { restageChapter: this.dependencies.restageChapter }),
-           ...(!allowChapterWorkflowTools || this.dependencies.runBash === undefined
-             || (input.writeScope !== undefined && input.writeScope.shell !== true)
-            ? {}
-            : { runBash: this.dependencies.runBash }),
+          ...(this.dependencies.restageChapter === undefined ? {} : { restageChapter: this.dependencies.restageChapter }),
+          ...(this.dependencies.publishDraft === undefined ? {} : { publishDraft: this.dependencies.publishDraft }),
+          ...(this.dependencies.runBash === undefined ? {} : { runBash: this.dependencies.runBash }),
           ...(this.dependencies.searchOriginalWork === undefined
             ? {}
             : { searchOriginalWork: this.dependencies.searchOriginalWork }),
@@ -4448,18 +4586,23 @@ export class SynopsisConversationService {
             }
           },
         }
-    const toolCallbacks: SynopsisWorkflowToolCallbacks = input.readOnlyCompose === true ? {} : {
+    const toolCallbacks: SynopsisWorkflowToolCallbacks = {
       ...workflowCallbacks,
-      ...(input.creativeSetup !== undefined ? {} : {
-        readConversationArchive: (query) => this.readConversationArchive(
-          { projectId: input.projectId, sessionId: input.sessionId }, query,
-        ),
-      }),
+      readConversationArchive: (query) => this.readConversationArchive(
+        { projectId: input.projectId, sessionId: input.sessionId }, query,
+      ),
     }
+    const boundSession = input.planningPaths === undefined
+      ? await this.dependencies.conversation.findSession(input.sessionId)
+      : undefined
     let planningPaths = input.planningPaths
+    if (boundSession?.chapterSequence === input.chapterSequence) {
+      const outline = siblingPlanningMarkdownPath(boundSession.synopsisPath, "outline")
+      if (outline !== undefined) planningPaths = { synopsis: boundSession.synopsisPath, outline }
+    }
     const draftPath = `工作草稿/第${String(input.chapterSequence)}章.md`
     const withChapterFiles = (callbacks: SynopsisWorkflowToolCallbacks): SynopsisWorkflowToolCallbacks => {
-      if (!focusedMaterialTurn || planningPaths === undefined) return callbacks
+      if (planningPaths === undefined) return callbacks
       return {
         ...callbacks,
         chapterFiles: [
@@ -4469,15 +4612,20 @@ export class SynopsisConversationService {
           { kind: "draft", path: draftPath, access: callbacks.writeDraft !== undefined ? "write"
             : callbacks.editDraft !== undefined ? "edit" : "read" },
         ],
-        readChapterFile: async ({ kind }) => {
+        readChapterFile: async ({ kind, signal }) => {
+          const tools = this.dependencies.chapterFileTools
           if (kind === "draft") {
             const draft = await this.readLatestEditableDraft(input.projectId, input.chapterSequence)
             if (draft === undefined) return { content: "", exists: false }
-            return { content: draft.body, exists: true, baseDigest: digest(draft.body), draftVersionId: draft.versionId, draftLabel: draft.label }
+            const content = await tools.read(draft.body, signal)
+            return { content, exists: true, baseDigest: digest(draft.body), draftVersionId: draft.versionId, draftLabel: draft.label }
           }
-          const content = kind === "synopsis" ? currentSynopsisMarkdown() : currentOutlineMarkdown()
-          const exists = content.length > 0
-          return { content, exists, ...(exists ? { baseDigest: digest(content) } : {}) }
+          const path = kind === "synopsis" ? planningPaths?.synopsis : planningPaths?.outline
+          const prospective = kind === "synopsis" ? pendingWrites?.synopsisBody : pendingWrites?.outlineBody
+          const snapshot = prospective ?? (path === undefined ? "" : await this.readSynopsisFile(input.workspaceRootRef, path))
+          if (snapshot.length === 0) return { content: "", exists: false }
+          const content = await tools.read(snapshot, signal)
+          return { content, exists: true, baseDigest: digest(snapshot) }
         },
       }
     }
@@ -4619,10 +4767,7 @@ export class SynopsisConversationService {
       if (pendingWrites !== undefined && !focusedMaterialTurn) {
         activeRepairHints.push(renderRuntimePrompt("discuss-repairs", "held-proposals"))
       }
-      const { writeTodos: _writeTodos, ...withoutTodos } = toolCallbacks
-      const visibleToolCallbacks = withChapterFiles(
-        independentMaterials && composeTodoCalls >= composeTodoCallLimit ? withoutTodos : toolCallbacks,
-      )
+      const visibleToolCallbacks = withChapterFiles(toolCallbacks)
       const contextWindowTokens = input.model.info?.contextWindowTokens ?? 64_000
       const triggerRatio = settings?.execution.contextCompactionThresholdRatio
         ?? defaultProjectSettings.execution.contextCompactionThresholdRatio
@@ -4807,10 +4952,8 @@ export class SynopsisConversationService {
           options: {
             authorMessage,
             includeProseRules: draftSkillLoaded,
-            ...(visibleToolCallbacks.chapterFiles === undefined ? {} : {
-              discussToolNames: DISCUSS_PROVIDER_TOOL_NAMES.filter((name) => name === "request_read"
-                || isSynopsisToolAvailable(name, visibleToolCallbacks)),
-            }),
+            discussToolNames: DISCUSS_PROVIDER_TOOL_NAMES.filter((name) => name === "request_read"
+              || isSynopsisToolAvailable(name, visibleToolCallbacks)),
             phasePrompt: (() => {
                const textToolFormat = [
                  "读取资料只使用接口提供的原生函数 request_read（直接传入 reads 数组参数对象 {\"reads\":[...]}，不加 action）；不在正文里输出 <tool-request> 或 <request_read> 来读取。已有资料足够则直接推进。",
@@ -4826,7 +4969,7 @@ export class SynopsisConversationService {
                  const instruction = action === "start" ? "开始当前卷，下一轮进入创作设定。"
                    : action === "end" ? "本卷已写满，请主动标记卷末以开启下一卷。"
                    : "根据本轮用户请求判断是否要修订已结卷内容，确实要修改时才标记。"
-                 const text = `【${VOLUME_BOUNDARY_LABEL[action]}门禁】${instruction} 独立一行输出 ${volumeBoundaryMarker(action)}。本轮不能修改文件或调用工具。`
+                 const text = `【${VOLUME_BOUNDARY_LABEL[action]}门禁】${instruction} 完成讨论后，若需转换阶段，独立一行输出 ${volumeBoundaryMarker(action)}。宿主负责处理确认。\n\n${textToolFormat}\n\n${phasePrompt.text}`
                  return { ...phasePrompt, text, digest: digest(text) }
                }
               if (input.refreshChoicesOnly) {
@@ -4969,7 +5112,10 @@ export class SynopsisConversationService {
           },
         })
         const artifact = execution.result.artifact
-        if (input.volumeBoundary !== undefined) {
+        if (input.volumeBoundary !== undefined && execution.result.requestedReads.length === 0
+          && typeof artifact === "object" && artifact !== null && !("toolRequest" in artifact)
+          && "assistantMessage" in artifact && typeof artifact.assistantMessage === "string"
+          && parseComposeToolRequest(artifact.assistantMessage).toolRequest === undefined) {
           const marker = volumeBoundaryMarker(input.volumeBoundary)
           const accepted = execution.result.outcome === "continue" && execution.result.requestedReads.length === 0
             && typeof artifact === "object" && artifact !== null && "assistantMessage" in artifact
@@ -5315,7 +5461,8 @@ export class SynopsisConversationService {
         }
         return await stopDiscussLoop("换章请求未通过核验：模型补正后仍未提供有效的本轮指令引用，或撤回了换章动作。章节焦点保持原位，没有写入草稿版本，也未应用该回复的章节改动。请检查本轮请求后重试。")
       }
-      if (input.creativeSetup !== undefined && parsedResult.outcome !== "request_read") {
+      if (input.creativeSetup !== undefined && parsedResult.outcome !== "request_read"
+        && !(toolArtifact.success && toolArtifact.data.toolRequest !== undefined)) {
         if (creativeOutput === undefined || (input.creativeSetup.status === "collecting" && (creativeOutput.choices?.length ?? 0) < 2)
           || (input.creativeSetup.status === "awaiting_write" && input.creativeSetup.scope === "protagonist"
             && creativeOutput.protagonistSupplementFields === undefined)) {
@@ -5427,7 +5574,7 @@ export class SynopsisConversationService {
           todoLoopRepairIssued = false
         }
         if (
-          !focusedMaterialTurn && toolAvailable && !isDiscussTodoBootstrapTool(toolRequest.name)
+          input.confirmationMode === undefined && !focusedMaterialTurn && toolAvailable && !isDiscussTodoBootstrapTool(toolRequest.name)
           && !discussTurnHasTodos(synopsisConversationStreamHub.peek(input.projectId, input.sessionId).todos)
           && todoRequiredRepairs < 2
           && remainingCalls > 0
@@ -5462,22 +5609,12 @@ export class SynopsisConversationService {
         }, this.dependencies.now())
         try {
           const todosBeforeTool = [...synopsisConversationStreamHub.peek(input.projectId, input.sessionId).todos]
+          let userDeclinedTool = false
           // Re-read after compaction: hidden descriptions no longer grant permission.
           const visibleMessages = toVisibleDiscussContextMessages(
             await this.dependencies.conversation.listDiscussContextMessages(input.sessionId),
           )
-          const patch = chapterPatchIdentity(toolRequest, visibleToolCallbacks)
-          const retry = patch === undefined ? undefined : patchRetryStates.get(patch.target)
-          const previous = patch === undefined ? undefined : retry?.failures.get(patch.operation)
-          const repeated = previous !== undefined && patch !== undefined
-            && (previous.code === "base_digest_mismatch"
-              ? patch.baseDigest === previous.requestBase
-              : previous.actualBase === undefined || previous.actualBase === retry?.actualBase)
-          const patchBlocked = toolAvailable && retry !== undefined && (repeated || retry.attempts >= 3)
-          const toolResult = patchBlocked ? chapterPatchFailureResult(toolRequest, input, visibleToolCallbacks, {
-            code: "edit_retry_blocked",
-            message: `${renderRuntimePrompt("discuss-repairs", "chapter-patch-retry-blocked", {}, undefined, true)} 最近一次失败：${retry.lastFailure}`,
-          }) : await executeSynopsisTool({
+          const toolResult = await executeSynopsisTool({
             request: toolRequest,
             context: {
               projectId: input.projectId,
@@ -5493,6 +5630,28 @@ export class SynopsisConversationService {
             },
             callbacks: visibleToolCallbacks,
             allowPublish: false,
+            authorizeInvoke: async (request) => {
+              if (input.readOnlyCompose === true || input.refreshChoicesOnly === true) return false
+              if (input.confirmationMode === undefined) return !discussionOnlyScope && input.agentMode !== "plan"
+              const scope = input.writeScope
+              const target = request.name === "write_file" || request.name === "edit_file"
+                ? visibleToolCallbacks.chapterFiles?.find((file) => file.path === parseToolFilePath(request.arguments))?.kind
+                : undefined
+              if (request.name !== "restage_chapter" && request.name !== "bash" && discussionOnlyScope
+                && input.confirmWrite === undefined) return false
+              if ((request.name === "rename_chapter" && scope?.chapterTitle !== true)
+                || ((request.name === "edit_draft" || request.name === "chapter_workflow" || target === "draft")
+                  && scope?.draft !== "write" && scope?.advance !== true)) {
+                if (input.confirmWrite === undefined) return false
+              }
+              const confirm = request.name === "restage_chapter" ? input.confirmStage : input.confirmWrite
+              if (confirm === undefined) return true
+              const args = request.arguments
+              const preview = args === undefined ? "" : `：${args.slice(0, 1000)}${args.length > 1000 ? "…" : ""}`
+              const approved = await confirm(`执行工具 ${request.name}${preview}`)
+              userDeclinedTool = !approved
+              return approved
+            },
             visibleMessages,
             contextSequenceBeforeTurn,
             listDrafts: async () => {
@@ -5510,34 +5669,6 @@ export class SynopsisConversationService {
             },
           })
           const toolFailed = toolResult.status === "error"
-          if (patch !== undefined && toolResult.code !== "describe_required" && toolResult.code !== "tool_unavailable") {
-            if (!toolFailed) {
-              patchRetryStates.delete(patch.target)
-            } else if (patchBlocked) {
-              retry.blocked += 1
-            } else {
-              const state = retry ?? { attempts: 0, blocked: 0, lastFailure: "", actualBase: undefined, failures: new Map() }
-              const actualBase = typeof toolResult.baseDigest === "string" ? toolResult.baseDigest : undefined
-              state.attempts += 1
-              state.lastFailure = typeof toolResult.message === "string" ? toolResult.message : "章节局部编辑失败。"
-              state.actualBase = actualBase
-              state.failures.set(patch.operation, { requestBase: patch.baseDigest, actualBase, code: toolResult.code })
-              patchRetryStates.set(patch.target, state)
-            }
-          }
-          const resolvedKind = visibleToolCallbacks.chapterFiles?.find((file) => file.path === toolResult.path)?.kind
-          if (toolResult.status === "file_read" && resolvedKind !== undefined) {
-            const baseline = toolResult.result as { baseDigest?: string }
-            const state = patchRetryStates.get(resolvedKind)
-            if (state?.actualBase !== undefined && baseline.baseDigest !== state.actualBase) {
-              // Reading the same body cannot reset the limit.
-              patchRetryStates.delete(resolvedKind)
-            }
-          } else if (!toolFailed) {
-            if (toolResult.status === "draft_written") patchRetryStates.delete("draft")
-            else if (toolResult.status === "synopsis_written") patchRetryStates.delete("synopsis")
-            else if (toolResult.status === "outline_written") patchRetryStates.delete("outline")
-          }
           if (toolResult.status === "skill_loaded" && toolResult.skillId === "outline-to-draft") draftSkillLoaded = true
           synopsisConversationStreamHub.upsertToolRun(input.projectId, {
             runId: toolRunId,
@@ -5576,11 +5707,7 @@ export class SynopsisConversationService {
               focusedDraftMarkdown = assembleChapterDocument(latestToolDraft.heading, latestToolDraft.body)
             }
             if (toolResult.status === "draft_written") {
-              const draftNotices = draftPayload.notices
-              const notices = Array.isArray(draftNotices)
-                ? draftNotices.filter((notice): notice is string => typeof notice === "string")
-                : []
-              latestToolDraftUnchanged = !sameVersionAlreadySaved && notices.some((notice) => notice.includes("草稿未变"))
+              latestToolDraftUnchanged = !sameVersionAlreadySaved && draftPayload.unchanged === true
               if (pendingWrites !== undefined) {
                 pendingWrites = retainDiscussWrites({
                   assistantMessage: ".",
@@ -5641,7 +5768,7 @@ export class SynopsisConversationService {
           const toolErrorMessage = typeof toolResult.message === "string" ? toolResult.message : ""
           if (!unavailableChapterTool && toolRequest.action === "invoke"
             && (targetsFileDraft || toolRequest.name === "write_draft" || toolRequest.name === "edit_draft" || toolRequest.name === "chapter_workflow")) {
-            if (toolFailed) {
+            if (toolFailed && toolResult.code !== "operation_not_authorized") {
               draftToolFailure = toolErrorMessage || "草稿工具执行失败。"
             } else if (toolResult.status === "draft_written" || toolResult.status === "draft_edited"
               || (toolResult.status === "draft_created" && latestToolDraft?.chapterSequence === input.chapterSequence)) {
@@ -5689,8 +5816,8 @@ export class SynopsisConversationService {
           }
           // The next model round must see the result it is expected to act on.
           storedContext = [...await this.dependencies.conversation.listDiscussContextMessages(input.sessionId)]
-          if (patchBlocked && retry.blocked >= 2) {
-            return await stopDiscussLoop(`同一章节材料反复编辑失败，已停止重试。本次补丁未执行。最后一次失败：${retry.lastFailure}`)
+          if (userDeclinedTool) {
+            return await stopDiscussLoop(`已取消工具 ${toolRequest.name} 的执行。`)
           }
           if (toolResult.code === "tool_unavailable" && unavailableChapterTool) {
             unavailableChapterToolAttempts += 1
@@ -5734,10 +5861,8 @@ export class SynopsisConversationService {
           } else if (!toolFailed && toolRequest.action === "invoke") {
             await recordStepOutcome(`tool:${toolRequest.name}:describe_no_progress`)
           }
-          if (patch === undefined || !toolFailed || toolResult.code === "describe_required") {
-            await recordStepOutcome(`tool:${toolRequest.name}:${toolRequest.action}`,
-              toolFailed ? toolErrorMessage || "工具执行失败" : undefined)
-          }
+          await recordStepOutcome(`tool:${toolRequest.name}:${toolRequest.action}`,
+            toolFailed ? toolErrorMessage || "工具执行失败" : undefined)
           if (!toolFailed && toolRequest.name === "todo_write" && toolRequest.action === "invoke") {
             await recordStepOutcome("todo_required")
             if (discussTodosAreSettled(synopsisConversationStreamHub.peek(input.projectId, input.sessionId).todos)) {
@@ -6226,26 +6351,14 @@ export class SynopsisConversationService {
                   ops: artifact.data.bodyEdits.ops,
                 },
               }),
-          ...mapArtifactChapterDraftProposal(
-            focusDraftAllowed
-              ? (artifact.data.chapterDraftProposal
-                ?? (latestToolDraftUnchanged && latestToolDraft !== undefined
-                  ? { base: "body" as const, heading: latestToolDraft.heading, body: latestToolDraft.body }
-                  : undefined))
-              : undefined,
-          ),
+          ...mapArtifactChapterDraftProposal(focusDraftAllowed ? artifact.data.chapterDraftProposal : undefined),
           ...mapArtifactChapterDraftProposals(allowedDraftProposals),
           ...mapArtifactVolumeChapterPlans(artifact.data.volumeChapterPlans),
           ...(artifact.data.volumePlanMeta === undefined ? {} : { volumePlanMeta: artifact.data.volumePlanMeta }),
           ...(artifact.data.creationDeskSettings === undefined
             ? {}
             : { creationDeskSettings: artifact.data.creationDeskSettings }),
-          ...(latestToolDraft === undefined || latestToolDraftUnchanged ? {} : { appendedDraft: {
-            revisionTaskId: latestToolDraft.revisionTaskId,
-            chapterId: latestToolDraft.chapterId,
-            draftVersionId: latestToolDraft.draftVersionId,
-            draftLabel: latestToolDraft.draftLabel,
-          } }),
+          ...draftReceipt(),
           ...mapArtifactFocusChange(artifact.data.focusChange),
           ...(artifact.data.continueTurn === true ? { continueTurn: true } : {}),
           ...(artifact.data.choices === undefined ? {} : { choices: artifact.data.choices }),
@@ -6399,26 +6512,14 @@ export class SynopsisConversationService {
                     ops: artifact.data.bodyEdits.ops,
                   },
                 }),
-            ...mapArtifactChapterDraftProposal(
-              focusDraftAllowed
-                ? (artifact.data.chapterDraftProposal
-                  ?? (latestToolDraftUnchanged && latestToolDraft !== undefined
-                    ? { base: "body" as const, heading: latestToolDraft.heading, body: latestToolDraft.body }
-                    : undefined))
-                : undefined,
-            ),
+            ...mapArtifactChapterDraftProposal(focusDraftAllowed ? artifact.data.chapterDraftProposal : undefined),
             ...mapArtifactChapterDraftProposals(allowedDraftProposals),
             ...mapArtifactVolumeChapterPlans(artifact.data.volumeChapterPlans),
             ...(artifact.data.volumePlanMeta === undefined ? {} : { volumePlanMeta: artifact.data.volumePlanMeta }),
             ...(artifact.data.creationDeskSettings === undefined
               ? {}
               : { creationDeskSettings: artifact.data.creationDeskSettings }),
-            ...(latestToolDraft === undefined || latestToolDraftUnchanged ? {} : { appendedDraft: {
-              revisionTaskId: latestToolDraft.revisionTaskId,
-              chapterId: latestToolDraft.chapterId,
-              draftVersionId: latestToolDraft.draftVersionId,
-              draftLabel: latestToolDraft.draftLabel,
-            } }),
+            ...draftReceipt(),
             ...mapArtifactFocusChange(artifact.data.focusChange),
             ...(artifact.data.continueTurn === true ? { continueTurn: true } : {}),
             ...(artifact.data.choices === undefined ? {} : { choices: artifact.data.choices }),
@@ -7236,7 +7337,7 @@ export class SynopsisConversationService {
     const chunks = [...(input.buffer?.chunks ?? []), body]
     const combined = chunks.join("")
     const draftHeading = normalizeDiscussDraftHeading(heading ?? "", "正文")
-    const receivedChars = countDraftBodyCharacters(stripHeadingFromDraftBody(draftHeading, combined))
+    const receivedChars = countDraftBodyCharacters(stripHeadingFromDraftBody(draftHeading, combined, input.request.chapterSequence))
     const nextIndex = chunkIndex + 1
     const nextBuffer = { chunks, nextIndex, receivedChars, ...(heading === undefined ? {} : { heading }) }
     const maximum = input.request.presentation?.maximumWordCount
@@ -7296,6 +7397,7 @@ export class SynopsisConversationService {
         body: input.body,
       },
       messageId: this.dependencies.createId(),
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
       validateBody: (body) => assertDiscussDraftLength(input.chapterSequence, body, input.presentation),
       ...(input.workingDraftOnly === true ? { workingDraftOnly: true } : {}),
     })
@@ -7305,24 +7407,14 @@ export class SynopsisConversationService {
     if (applied.blocked === true) {
       throw new SynopsisInvalidStateError(applied.notice ?? "草稿未写入。")
     }
-    const workspace = await revisions.getDraftWorkspace({
-      projectId: input.projectId,
-      chapterSequence: input.chapterSequence,
-    })
-    if (workspace === undefined) {
-      throw new SynopsisInvalidStateError(applied.notice ?? "草稿未写入。")
-    }
-    const listed = await revisions.listDraftVersions(workspace.revisionTaskId)
-    const version = applied.appended === undefined
-      ? [...listed.versions].reverse().find((item) => item.source !== "baseline") ?? listed.versions.at(-1)
-      : listed.versions.find((item) => item.versionId === applied.appended!.draftVersionId)
-        ?? listed.versions.at(-1)
-    if (version === undefined) {
-      throw new SynopsisInvalidStateError("草稿已写入但无法读取版本内容。")
-    }
+    const versionId = applied.appended?.draftVersionId ?? applied.versionId
+    if (versionId === undefined) throw new SynopsisInvalidStateError(applied.notice ?? "未收到草稿版本回执。")
+    // A concurrent edit can advance the chapter between save and readback; report this call's exact ID.
+    const version = await revisions.readDraftVersion(versionId)
     return {
-      revisionTaskId: workspace.revisionTaskId,
-      chapterId: workspace.chapterId,
+      revisionTaskId: version.revisionTaskId,
+      chapterId: applied.appended?.chapterId ?? (await revisions.readRevision(version.revisionTaskId)).chapterId,
+      ...(applied.unchanged === true ? { unchanged: true as const } : {}),
       draftVersionId: version.versionId,
       draftLabel: version.label,
       heading: version.heading,
@@ -7351,7 +7443,7 @@ export class SynopsisConversationService {
     if (input.baseDigest !== undefined && base.baseDigest !== input.baseDigest) {
       throw new ChapterPatchError("草稿已变化（baseDigest 不匹配）。", { ...base, code: "base_digest_mismatch" })
     }
-    const applied = applySearchReplace(latest.body, input.ops)
+    const applied = await editChapterFileResult(this.dependencies.chapterFileTools, latest.body, input.ops, input.signal)
     if (!applied.ok) {
       const { ok: _ok, reason, ...details } = applied
       throw new ChapterPatchError(reason, { ...base, ...details })
@@ -7359,8 +7451,8 @@ export class SynopsisConversationService {
     const heading = input.heading?.trim()
       ? normalizeChapterHeading(input.heading.trim().replace(/^第[零一二三四五六七八九十百千\d]+章\s*/u, "").trim() || input.heading.trim())
       : latest.heading
-    const body = stripHeadingFromDraftBody(heading, applied.content)
-    if (body.length === 0) throw new SynopsisInvalidStateError("修订后的正文为空，未写入草稿。")
+    const body = applied.content
+    if (body.trim().length === 0) throw new SynopsisInvalidStateError("修订后的正文为空，未写入草稿。")
     assertDiscussDraftLength(input.chapterSequence, body, input.presentation)
     const stored = await revisions.appendDraftVersion({
       revisionTaskId: latest.revisionTaskId,
@@ -7595,6 +7687,8 @@ export class SynopsisConversationService {
     session: SynopsisConversationSession,
     volume: Awaited<ReturnType<SynopsisConversationService["readFocusedVolume"]>>,
     action: VolumeBoundaryAction,
+    confirmStage?: DiscussConfirmationCheckpoint,
+    confirmWrite?: DiscussConfirmationCheckpoint,
   ): Promise<SynopsisConversationSendResult> {
     const now = this.dependencies.now()
     await this.hydrateDiscussUsage(input.projectId)
@@ -7611,7 +7705,9 @@ export class SynopsisConversationService {
           activeGoals: [], chapterProgress: [], hookScheduleAudit: {
             requireCompleteHookSchedules: true, incompleteHooks: [], completeCount: 0, incompleteCount: 0,
           },
-          model: input.model, allowWorkflowTools: false, allowChapterWorkflowTools: false, volumeBoundary: action,
+          model: input.model, volumeBoundary: action,
+          ...(confirmStage === undefined ? {} : { confirmationMode: input.confirmationMode ?? "user_key", confirmStage }),
+          ...(confirmWrite === undefined ? {} : { confirmWrite }),
           ...(input.signal === undefined ? {} : { signal: input.signal }),
           ...(input.deadlineMs === undefined ? {} : { deadlineMs: input.deadlineMs }),
           maxModelCalls: input.maxModelCalls ?? 2,
@@ -7619,26 +7715,30 @@ export class SynopsisConversationService {
         content = result.content
         if (isSynopsisSendCancelled(input.projectId) || input.signal?.aborted) throw new SynopsisSendCancelledError()
         if (result.volumeBoundaryAccepted) {
-          const latest = await this.readFocusedVolume(input.workspaceRootRef, session)
-          const next = transitionVolumeLifecycle(latest.state, {
-            volumeFolderName: volume.folder, action, atMs: this.dependencies.now(), legacyStarted: latest.started,
-          })
-          if (next === undefined || (action === "end" && !latest.atCap)) {
-            throw new SynopsisInvalidStateError("卷状态已变化，本轮没有写入，请重试。")
-          }
-          await saveVolumeLifecycleState(this.dependencies.workspace, input.workspaceRootRef, next)
-          accepted = true
-          if (action === "end") {
-            try {
-              const result = await this.setFocus({
-                projectId: input.projectId, workspaceRootRef: input.workspaceRootRef,
-                chapterSequence: await this.dependencies.chapters.nextChapterSequence(input.projectId), focusKind: "plot_synopsis",
-              })
-              focused = result.session
-              content += ` 已切至「${focused.volumeLifecycle?.volumeFolderName ?? "下一卷"}」。`
-            } catch (error) {
-              if (!(error instanceof VolumeRolloverConflictError)) throw error
-              content += ` ${error.message}`
+          if (confirmStage !== undefined && !(await confirmStage(`${action === "start" ? "开始" : action === "end" ? "结束" : "修订"}当前卷`))) {
+            content += " 用户取消了卷阶段转换。"
+          } else {
+            const latest = await this.readFocusedVolume(input.workspaceRootRef, session)
+            const next = transitionVolumeLifecycle(latest.state, {
+              volumeFolderName: volume.folder, action, atMs: this.dependencies.now(), legacyStarted: latest.started,
+            })
+            if (next === undefined || (action === "end" && !latest.atCap)) {
+              throw new SynopsisInvalidStateError("卷状态已变化，本轮没有写入，请重试。")
+            }
+            await saveVolumeLifecycleState(this.dependencies.workspace, input.workspaceRootRef, next)
+            accepted = true
+            if (action === "end") {
+              try {
+                const result = await this.setFocus({
+                  projectId: input.projectId, workspaceRootRef: input.workspaceRootRef,
+                  chapterSequence: await this.dependencies.chapters.nextChapterSequence(input.projectId), focusKind: "plot_synopsis",
+                })
+                focused = result.session
+                content += ` 已切至「${focused.volumeLifecycle?.volumeFolderName ?? "下一卷"}」。`
+              } catch (error) {
+                if (!(error instanceof VolumeRolloverConflictError)) throw error
+                content += ` ${error.message}`
+              }
             }
           }
         }
@@ -8152,9 +8252,11 @@ export class SynopsisConversationService {
     messageId: string
     validateBody?: (body: string) => void
     workingDraftOnly?: true
+    signal?: AbortSignal
   }>): Promise<Readonly<{
     appended?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
     unchanged?: true
+    versionId?: string
     notice?: string
     deferredSequence?: number
     blocked?: boolean
@@ -8163,6 +8265,20 @@ export class SynopsisConversationService {
     const revisions = this.dependencies.revisions
     if (revisions === undefined) {
       return { notice: "本章修订服务不可用，修订正文未写入草稿。", blocked: true }
+    }
+    const prepareBody = async (body: string, path: string) => {
+      try {
+        input.signal?.throwIfAborted()
+        const written = await this.writeChapterFile(body, input.signal)
+        input.signal?.throwIfAborted()
+        return { body: written } as const
+      } catch (error) {
+        input.signal?.throwIfAborted()
+        const reason = error instanceof Error ? error.message : String(error)
+        const notice = `草稿未保存：${reason}`
+        this.emitDiscussEdit(input.projectId, { path, kind: "draft", status: "failed", summary: notice })
+        return { notice, blocked: true } as const
+      }
     }
     const indexed = await this.dependencies.chapterIndex.findBySequence(input.projectId, input.chapterSequence)
     if (indexed === undefined) {
@@ -8185,23 +8301,34 @@ export class SynopsisConversationService {
       }
       const proposedHeading = normalizeDiscussDraftHeading(input.proposal.heading, "待命名")
       const shortHeading = proposedHeading.replace(/^第(?:\d+|[零一二三四五六七八九十百千万]+)章\s*/u, "")
-      const heading = `${formatChapterSequenceLabel(input.chapterSequence)} ${shortHeading}`
-      const body = stripHeadingFromDraftBody(proposedHeading, input.proposal.body)
+      const heading = `${formatChapterSequenceLabel(input.chapterSequence)} ${shortHeading}`.trimEnd()
+      const body = stripHeadingFromDraftBody(heading, input.proposal.body, input.chapterSequence)
       input.validateBody?.(body)
       if (body.trim().length === 0) return { notice: "正文为空，未写入草稿。", blocked: true }
+      const prepared = await prepareBody(body, deriveChapterPublishPath(heading, input.volumeFolderName ?? DEFAULT_VOLUME_FOLDER_NAME))
+      if ("blocked" in prepared) return prepared
       try {
         const stored = await revisions.startForChapterSequence({
           projectId: input.projectId,
           workspaceRootRef: input.workspaceRootRef,
           chapterSequence: input.chapterSequence,
           heading,
-          body,
+          body: prepared.body,
           volumeFolderName: input.volumeFolderName ?? DEFAULT_VOLUME_FOLDER_NAME,
           source: "agent",
           messageId: input.messageId,
+          reuseUnchanged: true,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+          ...(input.proposal.base === "draft" && input.proposal.baseDraftVersionId !== undefined
+            ? { parentVersionId: input.proposal.baseDraftVersionId } : {}),
           ...(input.workingDraftOnly === true ? { workingDraftOnly: true } : {}),
         })
         const draft = await revisions.readRevision(stored.revisionTaskId)
+        if (stored.unchanged) {
+          const notice = `草稿未变（仍为 ${stored.label}）`
+          this.emitDiscussEdit(input.projectId, { path: draft.publishPath ?? deriveChapterPublishPath(heading, input.volumeFolderName ?? DEFAULT_VOLUME_FOLDER_NAME), kind: "draft", status: "completed", summary: notice })
+          return { unchanged: true, notice, versionId: stored.versionId }
+        }
         this.emitDiscussEdit(input.projectId, {
           path: draft.publishPath ?? deriveChapterPublishPath(heading, input.volumeFolderName ?? DEFAULT_VOLUME_FOLDER_NAME),
           kind: "draft",
@@ -8246,56 +8373,34 @@ export class SynopsisConversationService {
       }
     }
     const current = await revisions.read(input.projectId, indexed.chapterId)
-    const heading = normalizeDiscussDraftHeading(input.proposal.heading, current.heading)
-    const body = stripHeadingFromDraftBody(heading, input.proposal.body)
+    const proposedHeading = normalizeDiscussDraftHeading(input.proposal.heading, current.heading)
+    const heading = proposedHeading === parseSynopsisTitleFromLabel(current.heading) ? current.heading : proposedHeading
+    const body = stripHeadingFromDraftBody(heading, input.proposal.body, input.chapterSequence)
     input.validateBody?.(body)
     if (body.trim().length === 0) {
       return { notice: "修订正文为空，未写入草稿。", blocked: true }
     }
-    const active = await revisions.findActiveRevision(input.projectId, indexed.chapterId)
-    const started = active ?? await revisions.start({
-      projectId: input.projectId,
-      workspaceRootRef: input.workspaceRootRef,
-      chapterId: indexed.chapterId,
-      baseSourceId: current.sourceId,
-      heading: current.heading,
-      body: current.body,
-      inputMode: "agent",
-    }, { workingDraftOnly: input.workingDraftOnly === true })
-    const listed = await revisions.listDraftVersions(started.revisionTaskId)
-    const latest = listed.versions.find((version) => version.isLatest) ?? listed.versions.at(-1)
-    if (latest !== undefined && latest.heading === heading && latest.body === body) {
-      const notice = `草稿未变（仍为 ${latest.label}）`
-      this.emitDiscussEdit(input.projectId, {
-        path: indexed.currentPublishPath,
-        kind: "draft",
-        status: "completed",
-        summary: notice,
-      })
-      return { unchanged: true, notice }
-    }
+    const prepared = await prepareBody(body, indexed.currentPublishPath)
+    if ("blocked" in prepared) return prepared
     this.emitDiscussEdit(input.projectId, {
       path: indexed.currentPublishPath,
       kind: "draft",
       status: "running",
       summary: "正在写入修订草稿",
     })
-    const stored = await revisions.appendDraftVersion({
-      revisionTaskId: started.revisionTaskId,
-      source: "agent",
-      heading,
-      body,
-      messageId: input.messageId,
+    input.signal?.throwIfAborted()
+    const stored = await revisions.startForChapterSequence({
+      projectId: input.projectId, workspaceRootRef: input.workspaceRootRef, chapterSequence: input.chapterSequence,
+      source: "agent", heading, body: prepared.body, messageId: input.messageId, reuseUnchanged: true,
+      ...(input.workingDraftOnly === true ? { workingDraftOnly: true } : {}),
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
       ...(input.proposal.base === "draft" && input.proposal.baseDraftVersionId !== undefined
         ? { parentVersionId: input.proposal.baseDraftVersionId }
         : {}),
     })
-    this.emitDiscussEdit(input.projectId, {
-      path: indexed.currentPublishPath,
-      kind: "draft",
-      status: "completed",
-      summary: `已写入草稿 ${stored.label}`,
-    })
+    const notice = stored.unchanged ? `草稿未变（仍为 ${stored.label}）` : `已写入草稿 ${stored.label}`
+    this.emitDiscussEdit(input.projectId, { path: indexed.currentPublishPath, kind: "draft", status: "completed", summary: notice })
+    if (stored.unchanged) return { unchanged: true, notice, versionId: stored.versionId }
     return {
       appended: {
         revisionTaskId: stored.revisionTaskId,
@@ -8835,6 +8940,7 @@ function finalizeDiscussReturn(
     requestDraftStyleReview?: true
     callsRemainingAfterHandoff?: number
     appendedDraft?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
+    reusedDraft?: Readonly<{ versionId: string; label: string }>
     reasoningContent?: string
     chapterTitle?: string
     titleAlignTarget?: "body" | "planning"
@@ -8891,6 +8997,7 @@ function finalizeDiscussReturn(
   autoContinueBlocked?: boolean
   requestDraftStyleReview?: true
   appendedDraft?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
+  reusedDraft?: Readonly<{ versionId: string; label: string }>
   reasoningContent?: string
   chapterTitle?: string
   titleAlignTarget?: "body" | "planning"
@@ -9316,16 +9423,12 @@ function buildFallbackDiscussChoices(input: Readonly<{
   ]
 }
 
-function stripHeadingFromDraftBody(heading: string, body: string): string {
-  try {
-    return readChapterBody(heading, body).trim()
-  } catch {
-    return body.replaceAll("\r\n", "\n").trim()
-  }
-}
-
-function countDiscussDraftCharacters(heading: string, body: string): number {
-  return countDraftBodyCharacters(stripHeadingFromDraftBody(normalizeDiscussDraftHeading(heading, "待命名"), body))
+function stripHeadingFromDraftBody(heading: string, content: string, chapterSequence: number): string {
+  const short = heading.replace(/^第(?:\d+|[零一二三四五六七八九十百千万]+)章\s*/u, "").trim()
+  const names = [heading, short, `${formatChapterSequenceLabel(chapterSequence)} ${short}`.trimEnd(), `第${chapterSequence}章 ${short}`.trimEnd()]
+  const body = unwrapChapterDocument(content, names.filter(Boolean))
+  // Only a complete Markdown document has an optional final file newline. A body-only write is literal.
+  return body === undefined ? content : body.replace(/(?:\r\n|[\r\n])$/u, "")
 }
 
 function discussDraftProposalLengthIssues(
@@ -9340,7 +9443,8 @@ function discussDraftProposalLengthIssues(
   ]
   const { minimumWordCount, maximumWordCount } = presentation
   return candidates.flatMap((proposal) => {
-    const count = countDiscussDraftCharacters(proposal.heading, proposal.body)
+    const heading = normalizeDiscussDraftHeading(proposal.heading, "待命名")
+    const count = countDraftBodyCharacters(stripHeadingFromDraftBody(heading, proposal.body, proposal.chapterSequence))
     return count < minimumWordCount || count > maximumWordCount
       ? [new DiscussDraftLengthError(proposal.chapterSequence, count, minimumWordCount, maximumWordCount).message]
       : []
@@ -9536,12 +9640,42 @@ function assessDiscussWriteScope(
   return issues
 }
 
-function applyPlanningToolPatch(
+async function editChapterFileResult(
+  tools: ChapterFileToolsPort,
   base: string,
-  ops: Parameters<typeof applySearchReplace>[1],
+  ops: readonly SynopsisEditDraftOp[],
+  signal?: AbortSignal,
+): Promise<{ ok: true; content: string; appliedCount: number } | ({ ok: false; reason: string } & ChapterEditFailure)> {
+  signal?.throwIfAborted()
+  try {
+    const content = await tools.edit(base, ops, signal)
+    signal?.throwIfAborted()
+    return { ok: true, content, appliedCount: ops.length }
+  } catch (error) {
+    signal?.throwIfAborted()
+    const reason = error instanceof Error ? error.message : String(error)
+    if (error instanceof ChapterPatchError) {
+      const { code, failedOpIndex, matchCount, nearbyText } = error.details
+      if (code !== "base_digest_mismatch" && code !== "edit_base_missing") {
+        return { ok: false, reason, code,
+          ...(failedOpIndex === undefined ? {} : { failedOpIndex }),
+          ...(matchCount === undefined ? {} : { matchCount }),
+          ...(nearbyText === undefined ? {} : { nearbyText }),
+        }
+      }
+    }
+    return { ok: false, reason, code: "file_tool_edit_failed" }
+  }
+}
+
+async function applyPlanningToolPatch(
+  base: string,
+  ops: readonly SynopsisEditDraftOp[],
   baseDigest: string | undefined,
   label: string,
-): string {
+  tools: ChapterFileToolsPort,
+  signal?: AbortSignal,
+): Promise<string> {
   if (base.trim().length === 0) {
     throw new ChapterPatchError(`${label}为空或不存在。`, { code: "edit_base_missing" })
   }
@@ -9549,7 +9683,7 @@ function applyPlanningToolPatch(
   if (baseDigest !== undefined && baseDigest !== currentDigest) {
     throw new ChapterPatchError(`${label}已变化（baseDigest 不匹配）。`, { code: "base_digest_mismatch", baseDigest: currentDigest })
   }
-  const applied = applySearchReplace(base, ops)
+  const applied = await editChapterFileResult(tools, base, ops, signal)
   if (!applied.ok) {
     const { ok: _ok, reason, ...details } = applied
     throw new ChapterPatchError(`${label}局部修改失败：${reason}`, { baseDigest: currentDigest, ...details })

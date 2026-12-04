@@ -7448,9 +7448,11 @@ a.project-rail-download {
   appearance: none;
   -webkit-appearance: none;
 }
-.creation-desk-model-quick label:nth-child(2) select,
-.creation-desk-model-quick label:nth-child(3) select {
+.creation-desk-model-quick label:nth-child(2) select {
   max-width: 88px;
+}
+.creation-desk-model-quick select[data-testid="creation-desk-confirmation-mode"] {
+  max-width: 170px;
 }
 .creation-desk-model-quick select:focus {
   border-color: var(--accent);

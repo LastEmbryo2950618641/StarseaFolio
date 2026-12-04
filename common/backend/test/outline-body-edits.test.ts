@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto"
+import { randomUUID } from "node:crypto"
 import { readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { PROTOCOL_VERSION, type PhaseRequestEnvelope } from "@starseafolio/contracts"
 import { synopsisDiscussArtifactSchema } from "@starseafolio/prompt-contracts"
 
-import { applySearchReplace } from "../src/application/chapters/markdown-search-replace.js"
+import { openCodeChapterFileTools } from "../src/infrastructure/filesystem/opencode-chapter-file-tools.js"
 import type { AIModelPort } from "../src/application/turns/ports/ai-model-port.js"
 import { textFixtureModel } from "./helpers/discuss-fixture-text.js"
 import { FakeAiModelAdapter } from "../src/infrastructure/models/fake-ai-model-adapter.js"
@@ -63,10 +63,6 @@ function outlinePathFromSynopsis(synopsisPath: string): string {
   return synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")
 }
 
-function digestText(value: string): string {
-  return createHash("sha256").update(value).digest("hex")
-}
-
 describe("synopsisDiscussArtifactSchema bodyEdits", () => {
   it("rejects outlineBody and bodyEdits in the same artifact", () => {
     const parsed = synopsisDiscussArtifactSchema.safeParse({
@@ -98,9 +94,11 @@ describe("synopsisDiscussArtifactSchema bodyEdits", () => {
 describe("outline bodyEdits integration", () => {
   it("writes full outline on confirm, then applies bodyEdits without wiping other sections", async () => {
     await withHarness(async (harness) => {
+      // This fixture exercises the legacy natural-language synopsis and outline flow.
       const base = {
         projectId: harness.projectId,
         workspaceRootRef: harness.workspaceRootRef,
+        proceedMode: "single",
       }
       await invoke(harness, "synopsis.conversation.start", base)
       const drafted = await invoke<{
@@ -191,22 +189,15 @@ describe("outline bodyEdits integration", () => {
       },
     }
     await withHarness(async (harness) => {
+      await prepareChapterPlanning(harness)
       const base = {
         projectId: harness.projectId,
         workspaceRootRef: harness.workspaceRootRef,
       }
-      await invoke(harness, "synopsis.conversation.start", base)
-      await invoke(harness, "synopsis.conversation.send", {
-        ...base,
-        message: "雨夜站台，林序追查名单",
-      })
-      const confirmed = await invoke<{
+      const current = await invoke<{
         session: { synopsisPath: string }
-      }>(harness, "synopsis.conversation.send", {
-        ...base,
-        message: "用这份梗概写细纲",
-      })
-      const outlineRel = outlinePathFromSynopsis(confirmed.session.synopsisPath)
+      }>(harness, "synopsis.conversation.list", base)
+      const outlineRel = outlinePathFromSynopsis(current.session.synopsisPath)
       const outlineAbs = join(harness.workspaceRootRef, outlineRel)
       const handEdited = `${readFileSync(outlineAbs, "utf8").trim()}\n\n> 作者手改标记\n`
       writeFileSync(outlineAbs, handEdited, "utf8")
@@ -395,13 +386,9 @@ describe("outline bodyEdits integration", () => {
     }, { model })
   })
 
-  it("fails loud without writing when oldText is missing", () => {
-    const source = "## 分场节拍\n场1：旧冲突\n## 信息边界\n可写：A\n"
-    const beforeDigest = digestText(source)
-    const result = applySearchReplace(source, [{ oldText: "不存在的锚点", newText: "新" }])
-    expect(result.ok).toBe(false)
-    if (result.ok) return
-    expect(result.reason).toContain("找不到要替换的原文")
-    expect(digestText(source)).toBe(beforeDigest)
+  it("reports a missing anchor from the chapter file adapter", async () => {
+    await expect(openCodeChapterFileTools.edit("## 分场节拍\n场1：旧冲突\n", [
+      { oldText: "不存在的锚点", newText: "新" },
+    ])).rejects.toMatchObject({ details: { code: "old_text_not_found", failedOpIndex: 0, matchCount: 0 } })
   })
 })

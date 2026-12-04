@@ -60,7 +60,7 @@ describe("SQLite migrations", () => {
     const workStyleGateColumns = await sql<{ name: string }>`PRAGMA table_info(work_style_gate_states)`.execute(database)
     const creativeSetupColumns = await sql<{ name: string; pk: number }>`PRAGMA table_info(creative_setup_states)`.execute(database)
 
-    expect(migrations.map((migration) => migration.version)).toEqual(Array.from({ length: 58 }, (_, index) => index + 1))
+    expect(migrations.map((migration) => migration.version)).toEqual(Array.from({ length: 59 }, (_, index) => index + 1))
     expect(tableNames).toEqual(expect.objectContaining(new Set([
       "projects",
       "project_manifests",

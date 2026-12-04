@@ -1,5 +1,13 @@
 # discuss-agent-policy
 
+## user-key
+
+【确认模式：仅确认阶段转换】各阶段可以使用宿主提供的工具和技能。按作者当前请求选择工具。普通讨论、解释和审阅只读取所需资料，不能写入创作材料、设定集或记忆，也不能执行可能修改工作区的命令。作者要求修改时可在阶段内直接用工具处理。阶段转换、换章、回退和发布由宿主确认。发布须使用绑定草稿版本的宿主操作。
+
+## user-all
+
+【确认模式：逐项确认】各阶段可以使用宿主提供的工具和技能。普通讨论、解释和审阅只读取所需资料。作者要求修改时提交具体的工具调用或结构化修改方案，由宿主在应用前请求确认。宿主会确认每次 Bash 调用，因为任意 Bash 命令都可能写入。阶段转换、换章、回退和发布也由宿主确认。用户拒绝后停止该操作，勿改用其他工具执行同一修改。待办属于会话过程记录。
+
 ## plan
 
 【讨论模式=Plan】本轮只做规划与讨论：可 request_read / list / memory_write / 说明步骤与风险；禁止写入 synopsisBody/outlineBody/bodyEdits/stagingDelta/presentationWrites/chapterDraftProposal，禁止 invoke chapter_workflow / publish_draft / restage_chapter / bash 修改类操作；须先 todo_write 建本轮计划清单，再展开说明（Claude Code 风格）。

@@ -377,9 +377,13 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       : buildOutputReminder(request, referenceView)
     const scope = { taskId: request.taskId, turnId: request.turnId, phase: request.phase }
     const authorMessages = currentAuthor === undefined ? [] : bracketUserMessage(currentAuthor, brackets)
+    // 工具续轮沿用原位置的作者消息，不把它追加为回执后的新命令。
+    const priorAuthor = textOutput && request.phase === "synopsis_discuss" && currentAuthor !== undefined
+      ? options?.contextMessages?.find((m) => m.turnId === request.turnId && m.role === "user"
+        && m.kind === "author_message" && m.content === currentAuthor) : undefined
     const requestMessages = [
       { kind: "phase_request", content: modelRequestText },
-      ...authorMessages,
+      ...(priorAuthor === undefined ? authorMessages : []),
       { kind: "phase_instruction", content: phasePrompt.text },
       { kind: "phase_protocol", content: protocolMessage },
       ...(outputContractPrefix === undefined ? [] : [{ kind: "phase_protocol" as const, content: outputContractPrefix }]),
@@ -388,7 +392,8 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     const exchange = requestMessages.map(({ kind, content }) => ({ ...scope, role: "user" as const, kind, content })) satisfies ModelContextMessageDraft[]
     const messages: DeepSeekMessage[] = [
       { role: "system", content: baseRules.text },
-      ...normalizeContextMessages(options?.contextMessages ?? [], request.turnId, currentAuthor !== undefined),
+      ...normalizeContextMessages(options?.contextMessages ?? [], request.turnId, currentAuthor !== undefined,
+        priorAuthor === undefined ? undefined : { messageId: priorAuthor.messageId, brackets }),
       ...exchange.map(({ role, content }) => ({ role, content })),
     ]
     if (ingestionSkill?.receipt !== undefined) {
@@ -632,7 +637,12 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
                 taskId: request.taskId,
                 turnId: request.turnId,
                 phase: request.phase,
-                content: raw,
+                // 这里只记请求，模型的伴随文本留在 artifact；执行结果由宿主回执给出。
+                content: toolCall === undefined ? raw : JSON.stringify({
+                  toolRequests: (readCalls.length > 0 ? readCalls : [toolCall]).map((call) => ({
+                    id: call.id, name: call.name, action: toolArgs?.action ?? "invoke",
+                  })),
+                }),
               },
             },
             usage: {
@@ -1206,8 +1216,17 @@ function normalizeContextMessages(
   contextMessages: readonly VisibleModelContextMessage[],
   currentTurnId: string,
   reattachingAuthor: boolean,
+  originalAuthor?: Readonly<{ messageId: string; brackets: UserMessageBrackets | undefined }>,
 ): DeepSeekMessage[] {
-  return contextMessages.flatMap((message) => {
+  return contextMessages.flatMap((message, index): readonly DeepSeekMessage[] => {
+    if (originalAuthor !== undefined && message.messageId === originalAuthor.messageId) {
+      // 作者可编辑前后 Markdown；重放时优先保留首轮实际发送的版本。
+      const adjacentBracket = (neighbor?: VisibleModelContextMessage) => neighbor?.turnId === currentTurnId
+        && neighbor.kind === "author_bracket" ? neighbor.content : undefined
+      const before = adjacentBracket(contextMessages[index - 1]) ?? originalAuthor.brackets?.before
+      const after = adjacentBracket(contextMessages[index + 1]) ?? originalAuthor.brackets?.after
+      return bracketUserMessage(message.content, { ...(before && { before }), ...(after && { after }) })
+    }
     if (message.kind === "system_rules" || message.kind === "phase_protocol" || message.kind === "author_bracket") return []
     if (message.kind === "phase_instruction" && message.phase !== undefined) return []
     if (message.kind === "phase_request" && message.content.startsWith(OUTPUT_CONTRACT_PREFIX)) return []

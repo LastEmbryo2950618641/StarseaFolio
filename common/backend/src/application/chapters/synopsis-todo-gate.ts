@@ -61,7 +61,7 @@ const CHAPTER_SEQ_IN_TODO = /第\s*(\d+)\s*章/u
 
 /** Todo bootstrap and read-only reference retrieval do not authorize story writes. */
 export function isDiscussTodoBootstrapTool(name: string): boolean {
-  return name === "todo_write" || name === "conversation_archive"
+  return name === "todo_write" || name === "conversation_archive" || name === "read_file"
     || name === "original_work_search" || name === "original_work_download"
 }
 

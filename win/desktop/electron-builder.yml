@@ -14,6 +14,8 @@ asarUnpack:
   - "**/*.node"
   - "**/better-sqlite3/**/*"
 extraResources:
+  - from: ../../common/backend/src/infrastructure/filesystem/vendor/opencode/LICENSE
+    to: licenses/opencode.txt
   - from: ../../common/tools/nikowenku-archive
     to: tools/nikowenku-archive
   - from: ../../common/packages/prompt-contracts/resources

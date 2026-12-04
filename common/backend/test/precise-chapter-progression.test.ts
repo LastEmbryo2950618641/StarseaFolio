@@ -9,6 +9,7 @@ import type { AIModelPort, DiscussTurnClassificationInput, TurnPhaseInput } from
 import { synopsisConversationStreamHub } from "../src/application/chapters/synopsis-conversation-stream-hub.js"
 import { serializeVolumePlanningState } from "../src/application/chapters/volume-planning-gate.js"
 import { digest } from "../src/core/index.js"
+import { openCodeChapterFileTools } from "../src/infrastructure/filesystem/opencode-chapter-file-tools.js"
 import { FakeAiModelAdapter } from "../src/infrastructure/models/fake-ai-model-adapter.js"
 import {
   confirmedVolumeStorylineFixture,
@@ -186,6 +187,96 @@ async function closeHarness(harness: ChapterHarness): Promise<void> {
 }
 
 describe("precise chapter progression", () => {
+  it("allows explicit edits within the default confirmation mode without pausing", async () => {
+    let round = 0
+    let path = ""
+    const replacement = "# 第一章 雨夜旧站台 剧情梗概\n\n她改从侧门进站，找到那封没有落款的信。"
+    const model = createPreciseModel({
+      classifier: () => ({ synopsis: "rewrite" }),
+      reply: () => round++ === 0 ? toolRequest("write_file", { path, content: replacement }) : "梗概已重写。",
+    })
+    const harness = await openChapterHarness("Default key-mode edit", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      path = (await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.list", {})).session.synopsisPath
+      const result = await send(harness, { message: "只改本章梗概，保留细纲。" })
+      expect(result.messages.at(-1)?.content).toContain("梗概已重写")
+      expect(result.messages.flatMap((message) => message.choices ?? [])).not.toContainEqual(
+        expect.objectContaining({ action: "confirm_discuss_write" }),
+      )
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, path)).toBe(replacement)
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it("requires a bound decision before a stage rollback in key mode", async () => {
+    let round = 0
+    const model = createPreciseModel({
+      classifier: () => ({ restage: true }),
+      reply: () => {
+        if (round++ === 0) return toolRequest("restage_chapter")
+        if (round === 2) return toolRequest("restage_chapter", { targetStage: "synopsis", reason: "作者要求回退" })
+        return "已处理回退请求。"
+      },
+    })
+    const harness = await openChapterHarness("Key-mode rollback decision", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const { session } = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.list", {})
+      const outlinePath = session.synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")
+      const read = () => harness.container.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)
+      const original = await read()
+      const waiting = await send(harness, { confirmationMode: "user_key", message: "请回退到梗概，并清除细纲。" })
+      const choice = waiting.messages.at(-1)?.choices?.find(({ action }) => action === "confirm_discuss_write")
+      expect(choice?.confirmationId).toBeDefined()
+      expect(await read()).toBe(original)
+      const result = await send(harness, {
+        message: "确认执行",
+        discussWriteDecision: { confirmationId: choice?.confirmationId, decision: "approve" },
+      })
+      expect(result.messages.at(-1)?.content).toContain("已处理回退请求")
+      await expect(read()).rejects.toThrow()
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it.each([true, false])("binds a chapter write to a single explicit decision (approved=%s)", async (approved) => {
+    let round = 0
+    let path = ""
+    const replacement = "# 第一章 雨夜旧站台 剧情梗概\n\n他在雨停之前走进无人认领的站台，取走了广播室遗留的车票。"
+    const model = createPreciseModel({
+      classifier: () => ({ synopsis: "rewrite" }),
+      reply: () => round++ === 0 ? toolRequest("write_file", { path, content: replacement }) : "本轮处理完成。",
+    })
+    const harness = await openChapterHarness("Explicit confirmation of chapter file writes", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      path = (await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.list", {})).session.synopsisPath
+      const read = () => harness.container.workspace.readMarkdown(harness.workspaceRootRef, path)
+      const original = await read()
+      let result = await send(harness, { confirmationMode: "user_all", message: "重写剧情梗概" })
+      const choice = result.messages.at(-1)?.choices?.find(({ action }) => action === "confirm_discuss_write")
+      expect(choice?.confirmationId).toBeDefined()
+      expect(await read()).toBe(original)
+      await expectSendRejects(harness, { message: "确认", discussWriteDecision: { confirmationId: randomUUID(), decision: "approve" } }, /确认请求已失效/u)
+      const decide = (confirmationId: string | undefined) => send(harness, {
+        message: approved ? "确认执行" : "取消操作", discussWriteDecision: { confirmationId, decision: approved ? "approve" : "reject" },
+      })
+      result = await decide(choice?.confirmationId)
+      const next = result.messages.at(-1)?.choices?.find(({ action }) => action === "confirm_discuss_write")
+      if (next !== undefined) result = await decide(next.confirmationId)
+      expect(await read()).toBe(approved ? replacement : original)
+      expect(result.messages.flatMap((message) => message.choices ?? []).some(({ confirmationId }) => confirmationId === choice?.confirmationId)).toBe(false)
+      await expectSendRejects(harness, {
+        message: "重复确认", discussWriteDecision: { confirmationId: choice?.confirmationId, decision: "approve" },
+      }, /确认请求已失效/u)
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
   it("writes and edits the chapter files by path, reads back pending changes, and refuses unlisted paths", async () => {
     let round = 0
     let synopsisPath = ""
@@ -267,7 +358,7 @@ describe("precise chapter progression", () => {
     }
   })
 
-  it.each(["corrected", "full-write", "repeat", "vary"] as const)("recovers or stops failed draft edits (%s)", async (mode) => {
+  it.each(["corrected", "full-write", "repeat", "vary"] as const)("returns failed draft edits and lets the model recover (%s)", async (mode) => {
     const draftPath = "工作草稿/第1章.md"
     const base = `${composeDraft}\n\n“都起来。”\n\n一屋子人起得参差不齐。`
     const after = base.replace("都起来。", "慢慢起来。")
@@ -305,17 +396,20 @@ describe("precise chapter progression", () => {
           case 4:
             if (mode === "corrected") return edit([{ oldText: "“都起来。”", newText: "“慢慢起来。”" }])
             if (mode === "vary") return edit([{ oldText: "还是找不到", newText: "改成这样" }])
-            expect(context).toContain('"code":"edit_retry_blocked"')
+            expect(context.match(/"code":"old_text_not_found"/gu)).toHaveLength(2)
             return mode === "full-write" ? toolRequest("write_file", { path: draftPath, content: after })
-              : toolRequest("edit_file", { path: draftPath, baseDigest: "different-digest", ops: staleOps })
+              : edit([{ oldText: "“都起来。”", newText: "“慢慢起来。”" }])
           case 5:
             if (mode === "vary") {
-              expect(context).toContain('"code":"edit_retry_blocked"')
-              return edit([{ oldText: "新的错误锚点", newText: "改成这样" }])
+              expect(context.match(/"code":"old_text_not_found"/gu)).toHaveLength(3)
+              return edit([{ oldText: "“都起来。”", newText: "“慢慢起来。”" }])
             }
-            expect(context).toContain(mode === "corrected" ? '"status":"draft_edited"' : '"status":"draft_written"')
+            expect(context).toContain(mode === "full-write" ? '"status":"draft_written"' : '"status":"draft_edited"')
             return "已调整原文。"
-          default: throw new Error("The failed edit loop should have stopped")
+          case 6:
+            expect(context).toContain('"status":"draft_edited"')
+            return "已调整原文。"
+          default: throw new Error("The scripted model already delivered the edit")
         }
       },
     })
@@ -328,13 +422,108 @@ describe("precise chapter progression", () => {
       editing = true
       const patched = await send(harness, { message: "把草稿这句改柔和一点", proceedMode: "precise", noProgressGuardEnabled: false })
       const versions = (await revisions.listDraftVersions(firstVersion.revisionTaskId)).versions.filter((version) => version.source !== "baseline")
-      const stop = mode === "repeat" || mode === "vary"
-      expect(versions.map((version) => version.body)).toEqual(stop ? [base] : [base, after])
-      expect(patched.messages.at(-1)?.content).toContain(stop ? "已停止重试" : "已调整原文")
+      expect(versions.map((version) => version.body)).toEqual([base, after])
+      expect(patched.messages.at(-1)?.content).toContain("已调整原文")
       expect(patched.autoContinue).toBeUndefined()
-      expect(step).toBe(mode === "repeat" ? 5 : 6)
-      if (stop) expect(patched.appendedDraft).toBeUndefined()
-      else expect(patched.appendedDraft?.draftVersionId).toBe(versions.at(-1)?.versionId)
+      expect(step).toBe(mode === "vary" ? 7 : 6)
+      expect(patched.appendedDraft?.draftVersionId).toBe(versions.at(-1)?.versionId)
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it("routes authorized draft reads, edits and writes through the injected file tools", async () => {
+    const draftPath = "工作草稿/第1章.md"
+    const proposed = composeDraft.replace("三遍", "一遍")
+    const after = proposed.replace("上了车", "下了车")
+    const calls: string[] = []
+    const writes: string[] = []
+    let editing = false
+    let step = 0
+    const model = createPreciseModel({
+      classifier: () => ({ draft: "write" }),
+      reply: ({ context }) => {
+        if (!editing) return composeAll
+        switch (step++) {
+          case 0: return toolRequest("read_file", { path: draftPath })
+          case 1: return toolRequest("edit_file", { path: "工作草稿/第2章.md", ops: [{ oldText: "三遍", newText: "一遍" }] })
+          case 2:
+            expect(context).toContain('"code":"file_not_allowed"')
+            return toolRequest("edit_file", { path: draftPath, ops: [{ oldText: "不存在", newText: "一遍" }] })
+          case 3:
+            expect(context).toContain('"code":"old_text_not_found"')
+            expect(context).toContain('"failedOpIndex":0,"matchCount":0')
+            expect(context).toContain('"appliedCount":0')
+            return toolRequest("edit_file", { path: draftPath, ops: [{ oldText: "三遍", newText: "一遍" }] })
+          case 4:
+            expect(context).toContain('"status":"draft_edited"')
+            return toolRequest("write_file", { path: draftPath, content: revisedDraft })
+          case 5:
+            expect(context).toContain("OpenCode Write: unavailable")
+            return toolRequest("write_file", { path: draftPath, content: after })
+          case 6:
+            expect(context).toContain('"status":"draft_written"')
+            return "本轮已修改。"
+          default: throw new Error("The scripted model already delivered the draft")
+        }
+      },
+    })
+    const harness = await openChapterHarness("Delegated chapter files", {
+      model,
+      chapterFileTools: {
+        async read(content) { calls.push("Read"); return content },
+        async write(content) {
+          calls.push("Write")
+          writes.push(content)
+          if (content === revisedDraft) throw new Error("OpenCode Write: unavailable")
+          return content
+        },
+        async edit(content, ops) {
+          calls.push("Edit")
+          expect(content).toBe(composeDraft)
+          return openCodeChapterFileTools.edit(content, ops)
+        },
+      },
+    })
+    try {
+      await prepareChapterPlanning(harness)
+      const initial = await send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      const firstVersion = initial.appendedDraft!
+      expect(writes).toEqual([composeSynopsis, composeOutline, composeDraft])
+      calls.length = 0
+      editing = true
+      const patched = await send(harness, { message: "修改本章草稿", proceedMode: "precise" })
+      const versionId = patched.appendedDraft?.draftVersionId
+      expect(versionId).toBeDefined()
+      expect(calls).toEqual(["Read", "Edit", "Edit", "Write", "Write"])
+      const versions = await harness.container.getCurrentRuntime()!.createChapterRevisionService().listDraftVersions(firstVersion.revisionTaskId)
+      expect(versions.versions.filter((item) => item.source !== "baseline").map((item) => item.body)).toEqual([composeDraft, proposed, after])
+      expect(versions.versions.at(-1)?.versionId).toBe(versionId)
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it("does not create a draft version when delegated Write rejects a direct draft proposal", async () => {
+    const model = createPreciseModel({ reply: () => composeAll })
+    const harness = await openChapterHarness("Rejected draft proposal", {
+      model,
+      chapterFileTools: {
+        async read(content) { return content },
+        async edit() { throw new Error("Unexpected edit") },
+        async write(content) {
+          if (content === composeDraft) throw new Error("OpenCode Write: unavailable")
+          return content
+        },
+      },
+    })
+    try {
+      await prepareChapterPlanning(harness)
+      const result = await send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      const revisions = harness.container.getCurrentRuntime()!.createChapterRevisionService()
+      expect(result.appendedDraft).toBeUndefined()
+      expect(result.messages.at(-1)?.content).toContain("OpenCode Write: unavailable")
+      expect(await revisions.getDraftWorkspace({ projectId: harness.projectId, chapterSequence: 1 })).toBeUndefined()
     } finally {
       await closeHarness(harness)
     }
@@ -846,31 +1035,296 @@ describe("precise chapter progression", () => {
     }
   })
 
-  it.each([false, true])("feeds back unavailable chapter tools without indefinite retries (repeat=%s)", async (repeat) => {
+  it("exposes the real focus chapter files in a plain read-only discussion without granting chapter writes", async () => {
+    const path = "工作草稿/第1章.md"
+    let round = 0
+    const model = createPreciseModel({ classifier: () => ({}), reply: ({ context, discussToolNames }) => {
+      expect(discussToolNames).toEqual(expect.arrayContaining([
+        "read_file", "write_file", "edit_file", "write_draft", "edit_draft", "write_outline", "write_synopsis", "rename_chapter", "load_skill", "bash",
+      ]))
+      expect(context).toContain(JSON.stringify({ kind: "draft", path, access: "write" }))
+      if (round++ === 0) return toolRequest("read_file", { path: "工作草稿/第2章.md" })
+      if (round === 2) {
+        expect(context).toContain('"code":"file_not_allowed"')
+        return toolRequest("read_file", { path })
+      }
+      expect(context).toContain(`"baseDigest":"${digest(composeDraft)}"`)
+      expect(context).toContain('"status":"file_read"')
+      return composeDraft
+    } })
+    const h = await openChapterHarness("Read only chapter paths", { model })
+    try {
+      await prepareChapterPlanning(h)
+      const revisions = h.container.getCurrentRuntime()!.createChapterRevisionService()
+      const original = await revisions.startForChapterSequence({ projectId: h.projectId, workspaceRootRef: h.workspaceRootRef,
+        chapterSequence: 1, heading: "第一章 雨夜旧站台", body: composeDraft, source: "manual", workingDraftOnly: true })
+      const sent = await send(h, { message: "只读当前章草稿，不要写入。", proceedMode: "precise" })
+      expect(sent.messages.at(-1)?.toolRuns?.map(({ name, status }) => [name, status])).toEqual([["read_file", "failed"], ["read_file", "completed"]])
+      expect(sent.messages.at(-1)?.content).toContain(composeDraft)
+      expect((await revisions.listDraftVersions(original.revisionTaskId)).versions.map(v => v.versionId)).toEqual([original.versionId])
+    } finally { await closeHarness(h) }
+  })
+
+  it.each([false, true])("reads the saved draft without a current compose quote (stale quote=%s)", async (staleQuote) => {
+    const path = "工作草稿/第1章.md"
+    const draft = "雨停了。\n\n站牌下面有一颗蓝色玻璃珠。\n\n汽笛响了一声。"
+    const write = "请用 write_file 写入本章草稿，不发布。"
+    const read = `请调用 read_file 读取本章真实工作草稿「${path}」，只回报完整第二段。不要写入。`
+    const classifyCalls: string[] = []
+    let writeRound = 0
+    let readRound = 0
+    let reviews = 0
+    const model = createPreciseModel({
+      classifyCalls,
+      classifier: (message, context) => {
+        if (message === write) return { draft: "write" }
+        expect(context.draftReady).toBe(true)
+        expect(context.recentMessages.some(item => item.content === write)).toBe(true)
+        return staleQuote ? { startCompose: true, composeRequestQuote: write } : { startCompose: true }
+      },
+      reply: ({ authorMessage, context, discussToolNames }) => {
+        if (authorMessage === write) return writeRound++ === 0
+          ? toolRequest("write_file", { path, content: draft }) : "已写入 v1。"
+        expect(authorMessage).toBe(read)
+        expect(discussToolNames).toEqual(expect.arrayContaining(["read_file", "write_file", "edit_file", "rename_chapter"]))
+        if (readRound++ === 0) return toolRequest("read_file", { path })
+        expect(context).toContain('"status":"file_read"')
+        expect(context).toContain(`"baseDigest":"${digest(draft)}"`)
+        return draft.split("\n\n")[1]
+      },
+      reviewDraftStyle: async () => {
+        reviews += 1
+        throw new Error("Reading one paragraph must not invoke style review")
+      },
+    })
+    const h = await openChapterHarness("Read draft after misleading compose classification", { model })
+    try {
+      await prepareChapterPlanning(h)
+      const written = await send(h, { message: write, proceedMode: "precise" })
+      expect(written.appendedDraft).toBeDefined()
+      const sent = await send(h, { message: read, proceedMode: "precise" })
+      const reply = sent.messages.at(-1)
+      expect(classifyCalls).toEqual([write, read])
+      expect(reply?.content).toBe(draft.split("\n\n")[1])
+      expect(reply?.choices?.some(choice => choice.action === "start_compose")).toBeFalsy()
+      expect(reply?.toolRuns?.map(({ name, status }) => [name, status])).toEqual([["read_file", "completed"]])
+      expect(reviews).toBe(0)
+      const saved = written.appendedDraft!
+      const revisions = h.container.getCurrentRuntime()!.createChapterRevisionService()
+      const result = await revisions.listDraftVersions(saved.revisionTaskId)
+      expect(result.versions.map(v => [v.versionId, v.body])).toEqual([[saved.draftVersionId, draft]])
+      expect(await invoke<unknown[]>(h, "chapter.list", {})).toEqual([])
+    } finally { await closeHarness(h) }
+  })
+
+  it("preserves the 0→1→1→2→2 draft chain across four separate key-confirmation turns", async () => {
+    const path = "工作草稿/第1章.md"
+    const oldText = "站牌下面有一颗蓝色玻璃珠。"
+    const newText = "站牌下面有一颗绿色玻璃珠。"
+    const original = `雨停了。\n\n${oldText}\n\n汽笛响了一声。`
+    const revised = original.replace(oldText, newText)
+    const messages = ["整写当前章工作草稿", "读取当前章工作草稿", "只局部修改当前章工作草稿", "再读当前章工作草稿"]
+    const rounds = new Map<string, number>()
+    const model = createPreciseModel({
+      classifier: (message) => message === messages[0] || message === messages[2] ? { draft: "write" } : {},
+      reply: ({ authorMessage, context }) => {
+        const message = authorMessage ?? ""
+        const round = rounds.get(message) ?? 0
+        rounds.set(message, round + 1)
+        if (message === messages[0]) return round === 0 ? toolRequest("write_file", { path, content: original }) : "已整写。"
+        if (round === 0) return toolRequest("read_file", { path })
+        if (message === messages[2]) {
+          if (round === 1) {
+            expect(context).toContain(`"baseDigest":"${digest(original)}"`)
+            return toolRequest("edit_file", { path, baseDigest: digest(original), ops: [{ oldText, newText }] })
+          }
+          return "已局改。"
+        }
+        expect(context).toContain(`"baseDigest":"${digest(message === messages[1] ? original : revised)}"`)
+        return message === messages[1] ? oldText : newText
+      },
+    })
+    const h = await openChapterHarness("Four separate draft file turns", { model })
+    try {
+      await prepareChapterPlanning(h)
+      const before = await invoke<SynopsisConversationSendResult>(h, "synopsis.conversation.list", {})
+      expect(before.session.draftVersionId).toBeUndefined()
+      const revisions = h.container.getCurrentRuntime()!.createChapterRevisionService()
+      const expected = [
+        { tools: ["write_file"], bodies: [original] }, { tools: ["read_file"], bodies: [original] },
+        { tools: ["read_file", "edit_file"], bodies: [original, revised] }, { tools: ["read_file"], bodies: [original, revised] },
+      ]
+      let taskId: string | undefined
+      let previousVersionId: string | undefined
+      for (const [index, step] of expected.entries()) {
+        const result = await send(h, { message: messages[index], confirmationMode: "user_key" })
+        taskId ??= result.appendedDraft?.revisionTaskId
+        expect(taskId).toBeDefined()
+        expect(result.messages.at(-1)?.toolRuns?.map(({ name, status }) => [name, status]))
+          .toEqual(step.tools.map((name) => [name, "completed"]))
+        const { versions } = await revisions.listDraftVersions(taskId!)
+        expect(versions.map(({ body }) => body)).toEqual(step.bodies)
+        const latest = versions.at(-1)
+        expect(result.session.draftVersionId).toBe(latest?.versionId)
+        if (index === 1 || index === 3) expect(latest?.versionId).toBe(previousVersionId)
+        if (index === 2) expect(latest?.parentVersionId).toBe(previousVersionId)
+        previousVersionId = latest?.versionId
+      }
+      expect(await invoke<unknown[]>(h, "chapter.list", {})).toEqual([])
+    } finally { await closeHarness(h) }
+  })
+
+  it("reuses the same unpublished working version on identical full writes but preserves real revisions", async () => {
+    const path = "工作草稿/第1章.md"
+    let round = 0
+    const model = createPreciseModel({ classifier: () => ({ draft: "write" }), reply: ({ context }) => {
+      switch (round++) {
+        case 0: case 1: return toolRequest("write_file", { path, content: composeDraft })
+        case 2:
+          expect(context).toContain("草稿未变（仍为 v1）")
+          return toolRequest("write_file", { path, content: revisedDraft })
+        default: return "已按要求修订。"
+      }
+    } })
+    const h = await openChapterHarness("Repeated full write before publication", { model })
+    try {
+      await prepareChapterPlanning(h)
+      const sent = await send(h, { message: "写入本章工作草稿再修订最后一句，不发布。", proceedMode: "precise" })
+      expect(round).toBe(4)
+      expect(sent.messages.at(-1)?.toolRuns?.filter(r => r.name === "write_file").map(r => r.status)).toEqual(["completed", "completed", "completed"])
+      const saved = sent.appendedDraft!
+      const revisions = h.container.getCurrentRuntime()!.createChapterRevisionService()
+      const { versions } = await revisions.listDraftVersions(saved.revisionTaskId)
+      expect(versions.map(v => [v.label, v.body])).toEqual([["v1", composeDraft], ["v2", revisedDraft]])
+      expect(versions[1]?.parentVersionId).toBe(versions[0]?.versionId)
+      expect(await invoke<unknown[]>(h, "chapter.list", {})).toEqual([])
+    } finally { await closeHarness(h) }
+  })
+
+  it("stores a full Markdown file's chapter heading once and preserves unrelated text on a local edit", async () => {
+    const path = "工作草稿/第1章.md", heading = "第一章 雨夜旧站台"
+    const body = "雨停了。\r\n\r\n站牌下面有一颗蓝色玻璃珠。\n\n# 站台日记\r\n远处响了一声汽笛。"
+    const edited = body.replace("蓝色", "绿色")
+    let round = 0
+    const model = createPreciseModel({ classifier: () => ({ draft: "write" }), reply: () => {
+      switch (round++) {
+        case 0: return toolRequest("write_file", { path, content: `# ${heading}\r\n\r\n${body}\n` })
+        case 1: return toolRequest("read_file", { path })
+        case 2: return toolRequest("edit_file", { path, baseDigest: digest(body), ops: [{ oldText: "蓝色", newText: "绿色" }] })
+        default: return "已核对并修改。"
+      }
+    } })
+    const h = await openChapterHarness("Markdown chapter title and byte-preserving patch", { model })
+    try {
+      await prepareChapterPlanning(h)
+      const sent = await send(h, { message: "先写工作草稿，读后只改颜色。", proceedMode: "precise" })
+      const revisions = h.container.getCurrentRuntime()!.createChapterRevisionService()
+      const { versions } = await revisions.listDraftVersions(sent.appendedDraft!.revisionTaskId)
+      const runs = sent.messages.at(-1)?.toolRuns ?? []
+      expect(runs.map(r => [r.name, r.status]), JSON.stringify(runs.map(r => [r.name, r.resultSummary]))).toEqual([
+        ["write_file", "completed"], ["read_file", "completed"], ["edit_file", "completed"],
+      ])
+      expect(versions.map(v => [v.heading, v.body])).toEqual([[heading, body], [heading, edited]])
+      expect(versions.map(v => v.bodyDigest)).toEqual([digest(body), digest(edited)])
+      const revision = await revisions.readRevision(sent.appendedDraft!.revisionTaskId)
+      expect(revision.proposedBody).toBe(edited)
+      expect(revision.contentDigest).toBe(digest(`# ${heading}\n\n${edited}`))
+      expect(versions[1]?.parentVersionId).toBe(versions[0]?.versionId)
+    } finally { await closeHarness(h) }
+  })
+
+  it("treats only the current chapter's first-line title as a document wrapper", async () => {
+    const heading = "第一章 雨夜旧站台", path = "工作草稿/第1章.md"
+    const body = "  雨停了。\r\n\n# 第一章 雨夜旧站台\n站牌下面有一颗蓝色玻璃珠。  \r\n"
+    const different = "# 第二章 雨夜旧站台\r\n\r\n" + body
+    const repeated = `# ${heading}\r\n\r\n${body}`
+    const ops = [{ oldText: "蓝色", newText: "绿色" }]
+    const requests = [
+      toolRequest("write_file", { path, content: `# 雨夜旧站台\n\n${body}\n` }),
+      toolRequest("write_file", { path, content: `# 第1章 雨夜旧站台\r\n\r\n${body}\r\n` }),
+      toolRequest("write_file", { path, content: different }),
+      toolRequest("write_file", { path, content: `# ${heading}\n\n${repeated}\n` }),
+      toolRequest("edit_file", { path, baseDigest: digest(repeated), ops }),
+    ]
+    let index = 0
+    const model = createPreciseModel({ classifier: () => ({ draft: "write" }), reply: () => requests[index++] ?? "已核对工作稿。" })
+    const h = await openChapterHarness("Only peel the chapter document wrapper at ingress", { model })
+    try {
+      await prepareChapterPlanning(h)
+      const sent = await send(h, { message: "按要求核对整写，再局部修改。", proceedMode: "precise" })
+      const revisions = h.container.getCurrentRuntime()!.createChapterRevisionService()
+      const { versions } = await revisions.listDraftVersions(sent.appendedDraft!.revisionTaskId)
+      expect(versions.map(v => [v.heading, v.body])).toEqual([body, different, repeated, repeated.replace("蓝色", "绿色")].map(b => [heading, b]))
+      expect(sent.messages.at(-1)?.toolRuns?.map(r => r.status)).toEqual(Array(5).fill("completed"))
+    } finally { await closeHarness(h) }
+  })
+
+  it.each(["user_key", "user_all"] as const)("runs Skills and handles shell calls during ordinary discussion (%s)", async (confirmationMode) => {
     const discussCalls: DiscussCall[] = []
-    const request = (name: string, action: string) => `<tool-request>\nname: ${name}\naction: ${action}\n${action === "invoke" ? "arguments: {}\n" : ""}</tool-request>`
+    const command = "echo WorldseedShellCheck"
     const model = createPreciseModel({
       classifier: () => ({}),
       discussCalls,
-      reply: () => discussCalls.length === 1 ? request("write_draft", "invoke")
-        : repeat ? request("edit_draft", "describe") : "这一段可以先讨论人物为什么改变决定。",
+      reply: ({ context, discussToolNames }) => {
+        expect(discussToolNames).toEqual(expect.arrayContaining(["bash", "load_skill", "read_file", "write_file", "edit_file"]))
+        switch (discussCalls.length) {
+          case 1: return toolRequest("load_skill")
+          case 2: return toolRequest("load_skill", { skillId: "synopsis-to-outline" })
+          case 3: return toolRequest("bash")
+          case 4: return toolRequest("bash", { command })
+          default:
+            expect(context).toContain('"status":"skill_loaded"')
+            expect(context).toContain('"stdout":"WorldseedShellCheck\\n"')
+            return "已核对工具回执。"
+        }
+      },
+    })
+    const harness = await openChapterHarness("Discussion tools independent of write classification", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      let result = await send(harness, { confirmationMode, message: "请加载细纲技能，然后在终端输出 WorldseedShellCheck。" })
+      if (confirmationMode === "user_all") {
+        const choice = result.messages.at(-1)?.choices?.find(({ action }) => action === "confirm_discuss_write")
+        expect(choice?.confirmationId).toBeDefined()
+        expect(discussCalls).toHaveLength(4)
+        result = await send(harness, {
+          message: "确认执行",
+          discussWriteDecision: { confirmationId: choice?.confirmationId, decision: "approve" },
+        })
+      }
+      expect(result.messages.at(-1)?.content).toBe("已核对工具回执。")
+      expect(result.messages.at(-1)?.toolRuns?.map(({ name, action, status }) => [name, action, status])).toEqual([
+        ["load_skill", "describe", "completed"], ["load_skill", "invoke", "completed"],
+        ["bash", "describe", "completed"], ["bash", "invoke", "completed"],
+      ])
+      expect(result.appendedDraft).toBeUndefined()
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it("describes write tools during ordinary discussion and refuses an unsolicited write", async () => {
+    const discussCalls: DiscussCall[] = []
+    const model = createPreciseModel({
+      classifier: () => ({}),
+      discussCalls,
+      reply: ({ context }) => {
+        if (discussCalls.length === 1) return toolRequest("write_draft")
+        if (discussCalls.length === 2) return toolRequest("write_file", { path: "工作草稿/第1章.md", content: composeDraft })
+        expect(context).toContain('"code":"operation_not_authorized"')
+        return "这一段可以先讨论人物为什么改变决定。"
+      },
     })
     const harness = await openChapterHarness("Discuss with empty write scope", { model })
     try {
       await prepareChapterPlanning(harness)
-      const sent = await send(harness, {
-        message: "聊聊这一段的方向", proceedMode: "precise", noProgressGuardEnabled: false,
-      })
-      expect(discussCalls).toHaveLength(2)
-      expect(discussCalls[0]?.prompt).toContain("本轮仅讨论，未授权写入或发布章节材料")
-      expect(discussCalls[0]?.prompt.split("## 创作台构思的回复协议")[0]).not.toContain("name: write_synopsis")
-      expect(discussCalls[0]?.context).not.toContain('"name":"write_draft","displayName"')
-      expect(discussCalls[1]?.context).toContain('"code":"tool_unavailable"')
-      expect(discussCalls[1]?.context).toContain("重试或改变参数都不会开放权限")
+      const sent = await send(harness, { message: "聊聊这一段的方向", confirmationMode: "user_key" })
+      expect(discussCalls).toHaveLength(3)
+      expect(discussCalls[0]?.discussToolNames).toContain("write_draft")
       const assistant = sent.messages.at(-1)
-      expect(assistant?.content).toContain(repeat ? "已停止重试" : "可以先讨论人物")
+      expect(assistant?.content).toContain("可以先讨论人物")
       expect(assistant?.toolRuns?.map((run) => [run.name, run.status])).toEqual([
-        ["write_draft", "failed"], ...(repeat ? [["edit_draft", "failed"]] : []),
+        ["write_draft", "completed"], ["write_file", "failed"],
       ])
       expect(sent.appendedDraft).toBeUndefined()
       expect(sent.autoContinue).toBeUndefined()
@@ -901,7 +1355,8 @@ describe("precise chapter progression", () => {
   it("keeps ordinary precise text inside the stage: AI may offer compose, but does not start missing materials or publish", async () => {
     const classifyCalls: string[] = []
     const model = createPreciseModel({
-      classifier: (message) => message.includes("完整构思") ? { startCompose: true } : {},
+      classifier: (message) => message.includes("完整构思")
+        ? { startCompose: true, composeRequestQuote: "请为这一章做完整构思" } : {},
       classifyCalls,
       reply: () => "我们先讨论这一章想写什么，暂不落盘。",
     })
@@ -1078,7 +1533,7 @@ describe("precise chapter progression", () => {
     const classifyCalls: string[] = []
     const discussCalls: DiscussCall[] = []
     const model = createPreciseModel({
-      classifier: () => ({ startCompose: true }),
+      classifier: () => ({ startCompose: true, composeRequestQuote: "整章重写，换成雨夜对峙开场" }),
       classifyCalls,
       discussCalls,
       reply: () => composeAll,

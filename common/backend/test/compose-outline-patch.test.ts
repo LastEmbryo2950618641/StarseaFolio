@@ -6,7 +6,7 @@ import {
   ComposeOutlinePatchError,
   parseComposeOutlinePatch,
 } from "../src/application/chapters/compose-outline-patch.js"
-import { applySearchReplace } from "../src/application/chapters/markdown-search-replace.js"
+import { openCodeChapterFileTools } from "../src/infrastructure/filesystem/opencode-chapter-file-tools.js"
 
 const authorized = { outline: "patch" } as const
 
@@ -38,16 +38,13 @@ describe("parseComposeOutlinePatch", () => {
     }).success).toBe(true)
   })
 
-  it("applies subsequent operations against the preceding result, including deletion", () => {
+  it("applies subsequent operations against the preceding result, including deletion", async () => {
     const bodyEdits = parseComposeOutlinePatch(patch(
       operation("- 旧约定", "- 新约定\n- 冗余伏笔"),
       operation("\n- 冗余伏笔", ""),
     ), authorized)
-    expect(applySearchReplace("# 细纲\n- 旧约定\n- 保留场景", bodyEdits.ops)).toEqual({
-      ok: true,
-      content: "# 细纲\n- 新约定\n- 保留场景",
-      appliedCount: 2,
-    })
+    await expect(openCodeChapterFileTools.edit("# 细纲\n- 旧约定\n- 保留场景", bodyEdits.ops))
+      .resolves.toBe("# 细纲\n- 新约定\n- 保留场景")
   })
 
   it("requires current-turn patch authorization", () => {

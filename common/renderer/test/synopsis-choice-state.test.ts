@@ -13,14 +13,25 @@ const message: SynopsisConversationMessage = {
 const choice: SynopsisConversationChoice = { label: "原始方向", action: "continue_discuss" }
 
 describe("host-issued confirmation buttons", () => {
-  it.each(["precise", "batch"] as const)("carries the bound action even if the UI is now in %s mode", (mode) => {
+  it("映射工具写入确认按钮为审批决策", () => {
+    const confirmationId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    expect(directSynopsisChoiceOptions({ label: "确认执行", action: "confirm_discuss_write", confirmationId })).toEqual({
+      discussWriteDecision: { confirmationId, decision: "approve" },
+    })
+    expect(directSynopsisChoiceOptions({ label: "取消操作", action: "reject_discuss_write", confirmationId })).toEqual({
+      discussWriteDecision: { confirmationId, decision: "reject" },
+    })
+  })
+
+  it("保留阶段动作的章节和草稿版本绑定", () => {
     for (const action of ["start_compose", "discuss_only"] as const) {
-      expect(directSynopsisChoiceOptions({ label: "确认", action, chapterSequence: 3 }, mode)).toEqual({ preciseAction: action, chapterSequence: 3 })
-      expect(directSynopsisChoiceOptions({ label: "确认", action }, mode)).toBeUndefined()
+      expect(directSynopsisChoiceOptions({ label: "确认", action, chapterSequence: 3 })).toEqual({ preciseAction: action, chapterSequence: 3 })
+      expect(directSynopsisChoiceOptions({ label: "确认", action })).toBeUndefined()
     }
-    expect(directSynopsisChoiceOptions({ label: "发布正文", action: "promote_draft_to_body", chapterSequence: 3, publishDraftVersionId: "draft-v2" }, mode))
+    expect(directSynopsisChoiceOptions({ label: "发布正文", action: "promote_draft_to_body", chapterSequence: 3, publishDraftVersionId: "draft-v2" }))
       .toEqual({ preciseAction: "publish", chapterSequence: 3, publishDraftVersionId: "draft-v2" })
-    expect(directSynopsisChoiceOptions({ label: "发布正文", action: "promote_draft_to_body", chapterSequence: 3 }, mode)).toBeUndefined()
+    expect(directSynopsisChoiceOptions({ label: "发布正文", action: "promote_draft_to_body", chapterSequence: 3 })).toBeUndefined()
+    expect(directSynopsisChoiceOptions({ label: "发布正文", action: "promote_draft_to_body", publishDraftVersionId: "draft-v2" })).toBeUndefined()
   })
 })
 

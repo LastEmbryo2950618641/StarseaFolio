@@ -10,6 +10,7 @@ export type StoredChapterRevision = ChapterRevision & Readonly<{
   contentRef: string
   contentScopeId: string
   baseContentDigest: string
+  proposedBodyFormat: "legacy_normalized" | "exact"
 }> 
 
 export interface ChapterRevisionRepository {
@@ -43,6 +44,7 @@ export interface ChapterRevisionRepository {
     heading: string
     contentRef: string
     contentDigest: string
+    proposedBodyFormat: "exact"
     predecessorSourceId: string
     publishPath?: string
     updatedAtMs: number

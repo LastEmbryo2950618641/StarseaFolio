@@ -31,11 +31,13 @@ import type { RegistryDatabase } from "../infrastructure/sqlite/database-types.j
 import { readBundledPromptMarkdown } from "../core/runtime-prompt.js"
 import { ProjectRuntime } from "./project-runtime.js"
 import { SharedPresentationLibrary } from "../infrastructure/filesystem/shared-presentation-library.js"
+import type { ChapterFileToolsPort } from "../application/chapters/chapter-file-tools-port.js"
 
 export type BackendContainerOptions = Readonly<{
   applicationDataRoot: string
   promptPackageRoot: string
   nikowenkuRuntimeDirectory?: string
+  chapterFileTools?: ChapterFileToolsPort
   model?: AIModelPort
   modelCatalog?: ModelCatalogPort
   modelProfiles?: ModelProfileStorePort
@@ -59,6 +61,7 @@ export class BackendContainer {
   private readonly promptPackageRoot: string
   private readonly applicationDataRoot: string
   private readonly nikowenkuRuntimeDirectory: string | undefined
+  private readonly chapterFileTools: ChapterFileToolsPort | undefined
   private readonly workspaceDefaults: WorkspaceDefaultDocuments | undefined
   private readonly promptLibrary: PromptLibraryService
   private cachedDefaults: Readonly<{ revision: number; defaults: WorkspaceDefaultDocuments }> | undefined
@@ -86,6 +89,7 @@ export class BackendContainer {
       resourcePath: (path) => this.promptLibrary.resourceOverridePath(path),
     })
     this.nikowenkuRuntimeDirectory = options.nikowenkuRuntimeDirectory
+    this.chapterFileTools = options.chapterFileTools
     this.model = options.model ?? createModelFromEnvironment(
       this.promptPackageRoot,
       this.promptLibrary,
@@ -218,6 +222,7 @@ export class BackendContainer {
       this.applicationDataRoot,
       this.nikowenkuRuntimeDirectory,
       this.promptLibrary,
+      this.chapterFileTools,
     )
     await this.currentRuntime.ensureSettingsLineageSeeded()
     await this.currentRuntime.rematerializeMissingPublishedBodies()

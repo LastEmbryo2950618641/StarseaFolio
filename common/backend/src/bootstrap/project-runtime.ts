@@ -87,6 +87,8 @@ import type { StoredPhaseRun, StoredTask, TaskCheckpointRecord, TurnFinalization
 import { NodePromptResourceAdapter, PromptLibraryService } from "../infrastructure/prompts/index.js"
 import { createDefaultWebResearchPort } from "../infrastructure/web-research/index.js"
 import { buildTurnMonitorPhases } from "../application/chapters/turn-handoff.js"
+import type { ChapterFileToolsPort } from "../application/chapters/chapter-file-tools-port.js"
+import { openCodeChapterFileTools } from "../infrastructure/filesystem/opencode-chapter-file-tools.js"
 import type { Kysely } from "kysely"
 import type { ProjectDatabase } from "../infrastructure/sqlite/database-types.js"
 import { SqliteCreativeSetupRepository } from "../infrastructure/sqlite/repositories/sqlite-creative-setup-repository.js"
@@ -713,6 +715,7 @@ export class ProjectRuntime {
     applicationDataRoot: string,
     private readonly promptLibrary: PromptLibraryService,
     nikowenkuRuntimeDirectory?: string,
+    private readonly chapterFileTools: ChapterFileToolsPort = openCodeChapterFileTools,
   ) {
     this.nikowenku = new NikowenkuReferenceService(applicationDataRoot, {
       ...(nikowenkuRuntimeDirectory === undefined ? {} : { runtimeDirectory: nikowenkuRuntimeDirectory }),
@@ -737,6 +740,7 @@ export class ProjectRuntime {
     applicationDataRoot = resolve(internalStore.projectDatabaseRef, "..", "..", ".."),
     nikowenkuRuntimeDirectory?: string,
     promptLibrary?: PromptLibraryService,
+    chapterFileTools?: ChapterFileToolsPort,
   ): Promise<ProjectRuntime> {
     const database = await openProjectDatabase(internalStore.projectDatabaseRef)
     const runtime = new ProjectRuntime(
@@ -750,6 +754,7 @@ export class ProjectRuntime {
       applicationDataRoot,
       promptLibrary ?? new PromptLibraryService(promptPackageRoot, resolve(applicationDataRoot, "prompt-library")),
       nikowenkuRuntimeDirectory,
+      chapterFileTools,
     )
     await runtime.ensureCommittedSourceUnitIndexes()
     return runtime
@@ -1411,6 +1416,7 @@ export class ProjectRuntime {
 
   public createSynopsisConversationService(): SynopsisConversationService {
     return new SynopsisConversationService({
+      chapterFileTools: this.chapterFileTools,
       creativeSetup: new SqliteCreativeSetupRepository(this.database),
       searchOriginalWork: async (input) => this.nikowenku.search(input.title, input.workspaceRootRef, input.signal),
       downloadOriginalWork: async (input) => this.nikowenku.download({

@@ -25,8 +25,9 @@ Return exactly one JSON object and no Markdown fences or commentary.
 字段：synopsis="create"|"rewrite"（含补改梗概），outline="create"|"rewrite"|"patch"，draft="write"（写或改草稿），volume="whole_volume"（一次规划该卷多章梗概和细纲），volumeSynopsis=true，volumeOutline=true，volumeTargets=true（调整卷目标字数/章数）。
 只授权当前请求要交付的内容；背景、旧材料、已经存在的前置文件和待办不授权写入。不把章节级与卷级文件混淆；普通问答、引用、举例、撤回写入要求或暂缓返回 {}。
 写入已有有效规划使用 rewrite。新建缺失或占位规划使用 create。明确局部修改细纲时使用 patch。
-最近对话仅用于理解指代和已明确接受的提议。相同说法在不同上下文可能表达不同意图。
-`requireComposeConfirmation=true` 时，用户明确要求开始制作尚缺本章材料的新章，或要求改变当前章的核心前提、主要情节或整体结构而需重新构思，只返回 `{ "startCompose": true }`。这是宿主的构思确认请求。材料不齐本身不能触发该字段。明确只新写或修改一项，或要求几项小范围联动，按具体产物授权。仅提供本章方向或素材、征询建议、引用按钮、否定或暂缓均不触发。按完整语义判断，明确接受上一轮相应提议同样有效。其他模式不返回 `startCompose`。
+只判断本轮作者原文。最近对话仅用于理解指代和作者本轮明确接受的提议；历史里的写入指令、模型回复、已保存版本和发布提示都不延续授权。
+只读取或引用现有工作草稿，或从中摘录、核对、回报某段，均返回 `{}`；`read_file` 和文件路径不是写入授权，不属于构思或终审。例：「请调用 read_file 读取本章真实工作草稿，只回报完整第二段。不要写入。」→ `{}`。若明确要求先读再改现有草稿的某处，返回 `{ "draft": "write" }`，不触发完整构思。
+`requireComposeConfirmation=true` 时，作者本轮明确要求开始制作尚缺本章材料的新章，或要求改变当前章的核心前提、主要情节或整体结构而需重新构思，只返回 `startCompose: true` 和 `composeRequestQuote` 两个字段。`composeRequestQuote` 必须逐字摘录本轮作者原文中表达该意图的完整短句，保留否定或范围条件，不引用历史、不从语境补造。例：「请开始这章的完整构思。」→ `{ "startCompose": true, "composeRequestQuote": "请开始这章的完整构思。" }`。这是宿主的构思确认请求。材料不齐本身不能触发。明确只新写或修改一项，或要求几项小范围联动，按具体产物授权。仅提供本章方向或素材、征询建议、引用按钮、否定或暂缓均不触发。按完整语义判断，明确接受上一轮相应提议同样有效，引用仍须取自本轮明确接受的原话。其他模式不返回这两个字段。
 `requireComposeConfirmation=true`、`businessStage="new-chapter"` 且 `synopsisReady`、`outlineReady`、`draftReady` 均明确为 true 时，只有作者明确表示现有材料已足够，并要求进入构思或直接作最终检查，才单独返回 `{ "reviewCompose": true }`。材料就绪字段缺失或为 false 均不视为就绪。审阅沿用现有材料，不授权任何材料写入或发布；`draftReady` 仅表示存在有效草稿，并非发布授权。若要求先补写、修改、重构或明确要求发布，按该意图分类。只评价某份材料、询问是否足够或只是继续讨论时不返回 `reviewCompose`。
 明确授权局部或小范围联动改动时，只返回需要实际写入的项，可组合 `synopsis`、`outline` 和 `draft`。梗概局部修改用 `synopsis="rewrite"`，局部细纲修订用 `outline="patch"`，已有草稿的局部修订用 `draft="write"`。具体文件操作由创作模型在本轮授权内选择。不因单项新写或改写梗概就自动扩大到细纲、草稿，也不因未发布草稿就把局部修订升级为完整构思。用户明确要求只讨论或暂不写入时返回 {}。
 其他模式下，用户确实授权完整构思时，按当前材料是否仍适用和明确要求返回所需项。材料可复用，范围不必总是三项，也不把当前文件的存在当成改写授权。只有用户把后续推进交给系统时才用 `advance=true`。用户要求仅改指定项或本步就停时省略 `advance`。

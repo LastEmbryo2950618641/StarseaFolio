@@ -135,6 +135,27 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
     expect(await sent()).toMatchObject([{ message: "输入区域测试\n".repeat(20).trim() }])
   })
 
+  it("默认发送关键确认，修改后发送并记住全部确认", async () => {
+    await page.goto(`${url}?desk`)
+    const mode = page.getByRole("combobox", { name: "确认模式" })
+    await mode.waitFor()
+    expect(await mode.locator("option").allTextContents()).toEqual(["User key confirmation", "User all confirmation"])
+    expect(await mode.inputValue()).toBe("user_key")
+    await draft().fill("先讨论人物动机")
+    await page.getByTestId("creation-desk-send").click()
+    expect((await sent())[0]?.options).toMatchObject({ confirmationMode: "user_key" })
+    await mode.selectOption("user_all")
+    await draft().fill("修改人物动机")
+    await page.getByTestId("creation-desk-send").click()
+    const options = (await sent())[1]?.options
+    expect(options).toMatchObject({ confirmationMode: "user_all" })
+    for (const key of ["agentMode", "proceedMode", "writePermissionMode", "customProceedGates"]) {
+      expect(options).not.toHaveProperty(key)
+    }
+    await page.reload()
+    expect(await mode.inputValue()).toBe("user_all")
+  })
+
   it("switches the discussion to the first chapter in the selected volume and updates the stage row", async () => {
     await page.goto(`${url}?desk`)
     const volume = page.getByRole("combobox", { name: "当前讨论焦点卷" })
@@ -148,14 +169,26 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
     expect(await stages.locator('[aria-current="step"]').textContent()).toBe("卷始")
   })
 
+  it("将后端写入确认按钮发送为审批决策", async () => {
+    await page.goto(`${url}?desk&confirmation=write`)
+    for (const [label, decision] of [["确认执行", "approve"], ["取消操作", "reject"]] as const) {
+      await page.getByRole("button", { name: label, exact: true }).click()
+      expect((await sent()).at(-1)).toMatchObject({
+        message: label,
+        options: { discussWriteDecision: { confirmationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", decision } },
+      })
+    }
+  })
+
   it.each([
     ["compose", "开始构思", { preciseAction: "start_compose", chapterSequence: 1 }],
     ["compose", "只讨论", { preciseAction: "discuss_only", chapterSequence: 1 }],
     ["publish", "发布正文", { preciseAction: "publish", chapterSequence: 1, publishDraftVersionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }],
   ] as const)("runs %s action %s without touching the editor", async (stage, label, options) => {
-    await page.goto(`${url}?desk&precise=${stage}`)
+    await page.goto(`${url}?desk&confirmation=${stage}`)
     await draft().fill("保留未发送的文字")
-    expect(await page.getByRole("combobox", { name: "推进模式" }).locator("option").allTextContents()).toEqual(["精准推进", "批量推进"])
+    expect(await page.getByRole("combobox", { name: "推进模式" }).count()).toBe(0)
+    expect(await page.getByTestId("creation-desk-proceed-stages").locator("button, select").count()).toBe(0)
     const action = page.getByRole("button", { name: label, exact: true })
     expect(await action.count()).toBe(1)
     await action.click()

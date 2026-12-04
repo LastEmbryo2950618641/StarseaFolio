@@ -184,6 +184,7 @@ export type ChapterRevisionTaskRow = {
   content_ref: string
   content_digest: string
   base_content_digest: string
+  proposed_body_format: "legacy_normalized" | "exact"
   submission_mode: "direct" | "reviewed" | null
   input_mode: "direct" | "agent"
   decision: "pending" | "submit" | "abandon"

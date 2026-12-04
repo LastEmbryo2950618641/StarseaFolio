@@ -260,7 +260,8 @@ describe("synopsis conversation", () => {
         batchProceed: false,
       })
       expect(sent.appendedDraft?.draftVersionId).toBeTruthy()
-      expect(draftGuideSeen).toBe(true)
+      // Discussion exposes the writing skill for explicit loading, without injecting the formal draft guide.
+      expect(draftGuideSeen).toBe(false)
       expect(sent.session.synopsisConfirmedAtMs).toBeUndefined()
     } finally {
       await harness.container.close()
@@ -429,6 +430,7 @@ describe("synopsis conversation", () => {
       }>(harness, "synopsis.conversation.send", {
         ...base,
         message: "用这份梗概写细纲",
+        proceedMode: "single",
       })
 
       const outlinePath = sent.session.synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")
@@ -494,6 +496,7 @@ describe("synopsis conversation", () => {
       }>(harness, "synopsis.conversation.send", {
         ...base,
         message: "按细纲写正文草稿",
+        proceedMode: "single",
       })
       expect(finalDiscussResponses).toBeGreaterThanOrEqual(2)
       expect(sent.appendedDraft?.revisionTaskId).toBeTruthy()
@@ -557,6 +560,7 @@ describe("synopsis conversation", () => {
       }>(harness, "synopsis.conversation.send", {
         ...base,
         message: "按细纲写正文草稿",
+        proceedMode: "single",
       })
 
       // One bounded draft-proposal retry in text mode; the retired JSON choices repair no longer adds a call.
@@ -703,6 +707,7 @@ describe("synopsis conversation", () => {
       const sent = await invoke<{ session: { synopsisPath: string } }>(harness, "synopsis.conversation.send", {
         ...base,
         message: "用这份梗概写细纲",
+        proceedMode: "single",
       })
 
       expect(calls).toBe(2)
@@ -736,6 +741,7 @@ describe("synopsis conversation", () => {
       }>(harness, "synopsis.conversation.send", {
         ...base,
         message: "用这份梗概写细纲",
+        proceedMode: "single",
       })
 
       const outlinePath = sent.session.synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")
@@ -757,6 +763,7 @@ describe("synopsis conversation", () => {
         projectId: harness.projectId,
         workspaceRootRef: harness.workspaceRootRef,
         message: "这一章从雨夜站台开始",
+        proceedMode: "single",
       })
       expect(sent.session.synopsisPath).toBe("章节正文/第一卷 待命名/第一章 世界种子 [剧情梗概].md")
       expect(sent.session.title).toBe("世界种子")
@@ -780,6 +787,7 @@ describe("synopsis conversation", () => {
         projectId: harness.projectId,
         workspaceRootRef: harness.workspaceRootRef,
         message: "这一章从雨夜站台开始",
+        proceedMode: "single",
       })
       expect(sent.messages.filter((message) => message.role === "user")).toHaveLength(1)
       expect(sent.messages.filter((message) => message.role === "assistant")).toHaveLength(1)
@@ -842,6 +850,7 @@ describe("synopsis conversation", () => {
         projectId: harness.projectId,
         workspaceRootRef: harness.workspaceRootRef,
         message: "使用这个重新写第一章的梗概",
+        proceedMode: "single",
       })
 
       expect((await harness.container.workspace.readMarkdown(
@@ -917,6 +926,7 @@ describe("synopsis conversation", () => {
         projectId: harness.projectId,
         workspaceRootRef: harness.workspaceRootRef,
         message: "使用这个重新写第一章的梗概",
+        proceedMode: "single",
       })
 
       const assistant = sent.messages.at(-1)?.content ?? ""
@@ -980,6 +990,7 @@ describe("synopsis conversation", () => {
         projectId: harness.projectId,
         workspaceRootRef: harness.workspaceRootRef,
         message: "用这份梗概写细纲",
+        proceedMode: "single",
       })
       expect(sent.proceedProgress?.stage).toBe("outline_discuss")
       const after = await invoke<{ proceedProgress?: { stage: string } }>(harness, "synopsis.conversation.list", {
@@ -1008,6 +1019,7 @@ describe("synopsis conversation", () => {
       }>(harness, "synopsis.conversation.send", {
         ...base,
         message: "这一章从雨夜站台开始",
+        proceedMode: "single",
       })
       const visibleAssistant = sent.messages.find((message) => message.role === "assistant" && message.hidden !== true)
       expect(visibleAssistant?.choices?.length ?? 0).toBeGreaterThan(0)
@@ -1059,6 +1071,7 @@ describe("synopsis conversation", () => {
       }>(harness, "synopsis.conversation.send", {
         ...base,
         message: "这一章从雨夜站台开始，林序要拿到登记簿",
+        proceedMode: "single",
       })
       expect(sent.pendingProposals?.length ?? 0).toBeGreaterThan(0)
       expect(sent.pendingProposals?.[0]?.kind).toBe("set_chapter_progress")
@@ -1412,6 +1425,7 @@ describe("synopsis conversation", () => {
         projectId: harness.projectId,
         workspaceRootRef: harness.workspaceRootRef,
         message: "这一章从雨夜站台开始",
+        proceedMode: "single",
       })
       const assistant = sent.messages.find((message) => message.role === "assistant")
       expect(assistant?.content).toContain("设定集索引")
@@ -1437,6 +1451,7 @@ describe("synopsis conversation", () => {
         projectId: harness.projectId,
         workspaceRootRef: harness.workspaceRootRef,
         message: "这一章从雨夜站台开始",
+        proceedMode: "single",
       })
       await seedCommittedChapter(harness)
       const focused = await invoke<{

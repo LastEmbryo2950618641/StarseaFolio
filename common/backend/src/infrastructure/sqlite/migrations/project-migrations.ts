@@ -1343,4 +1343,8 @@ export const projectMigrations = Object.freeze([
       PRIMARY KEY (project_id, scope)
     )`,
   ]),
+  defineSqlMigration<ProjectDatabase>(59, "059_revision_proposed_body_format", [
+    `ALTER TABLE chapter_revision_tasks ADD COLUMN proposed_body_format TEXT NOT NULL DEFAULT 'legacy_normalized'
+      CHECK (proposed_body_format IN ('legacy_normalized', 'exact'))`,
+  ]),
 ])

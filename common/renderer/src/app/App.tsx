@@ -22,6 +22,7 @@ import type {
   SynopsisConversationSendResult,
   SynopsisConversationStartResult,
   SynopsisConversationStreamSnapshot,
+  DiscussConfirmationMode,
   DiscussFocusKind,
   SynopsisConversationBudgetAdvisory,
   SynopsisConversationStreamUsage,
@@ -185,10 +186,7 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
   const sendSynopsisMessageRef = useRef<((
     message: string,
     options?: Readonly<{
-      agentMode?: "auto" | "plan" | "accept_edits"
-      proceedMode?: "precise" | "single" | "batch" | "custom"
-      customProceedGates?: import("@starseafolio/contracts").DiscussCustomProceedGates
-      writePermissionMode?: "full" | "settings_write_confirm"
+      confirmationMode?: DiscussConfirmationMode
       noProgressGuardEnabled?: boolean
       noProgressGuardLimit?: number
       autoContinued?: boolean
@@ -1698,10 +1696,7 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
       lockedChapterSequence?: number
       automation?: "batch_chapter"
       automationStep?: "volume_plan" | "volume_draft" | "chapter_plan" | "outline" | "draft"
-      agentMode?: "auto" | "plan" | "accept_edits"
-      proceedMode?: "precise" | "single" | "batch" | "custom"
-      customProceedGates?: import("@starseafolio/contracts").DiscussCustomProceedGates
-      writePermissionMode?: "full" | "settings_write_confirm"
+      confirmationMode?: DiscussConfirmationMode
       noProgressGuardEnabled?: boolean
       noProgressGuardLimit?: number
       autoContinued?: boolean
@@ -1709,18 +1704,10 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
       publishDraftVersionId?: string
       preciseAction?: "start_compose" | "discuss_only" | "publish"
       chapterSequence?: number
+      discussWriteDecision?: { confirmationId: string; decision: "approve" | "reject" }
     }>,
   ): Promise<boolean> => {
     if (options?.autoContinued !== true) synopsisAutoContinueCountRef.current = 0
-    const trimmedChoice = message.trim()
-    if (options?.automation === undefined && options?.proceedMode !== "precise" && options?.preciseAction === undefined && /开始批量推演|批量推演本卷/u.test(trimmedChoice)) {
-      startBatchDeduction({ mode: "volume_batch" })
-      return true
-    }
-    if (options?.automation === undefined && options?.proceedMode !== "precise" && options?.preciseAction === undefined && /按章推演/u.test(trimmedChoice) && !/批量/u.test(trimmedChoice)) {
-      startChapterOnceDeduction()
-      return true
-    }
     if (project === undefined || activeModelProfile === undefined) {
       setError("模型配置尚未加载完成，请稍候再发送")
       return false
@@ -1865,21 +1852,17 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
           ? {}
           : { lockedChapterSequence: options.lockedChapterSequence, lockedFocusKind: "chapter_body" as const }),
         ...(options?.automation === undefined ? {} : { automation: options.automation }),
-        ...(options?.proceedMode === undefined ? {} : { proceedMode: options.proceedMode }),
-        ...(options?.customProceedGates === undefined ? {} : { customProceedGates: options.customProceedGates }),
+        ...(options?.confirmationMode === undefined ? {} : { confirmationMode: options.confirmationMode }),
         ...(options?.noProgressGuardEnabled === undefined
           ? {}
           : { noProgressGuardEnabled: options.noProgressGuardEnabled }),
         ...(options?.noProgressGuardLimit === undefined
           ? {}
           : { noProgressGuardLimit: options.noProgressGuardLimit }),
-        ...(options?.agentMode === undefined ? {} : { agentMode: options.agentMode }),
-        ...(options?.writePermissionMode === undefined
-          ? {}
-          : { writePermissionMode: options.writePermissionMode }),
         ...(options?.publishDraftVersionId === undefined ? {} : { publishDraftVersionId: options.publishDraftVersionId }),
         ...(options?.preciseAction === undefined ? {} : { preciseAction: options.preciseAction }),
         ...(options?.chapterSequence === undefined ? {} : { chapterSequence: options.chapterSequence }),
+        ...(options?.discussWriteDecision === undefined ? {} : { discussWriteDecision: options.discussWriteDecision }),
         ...(options?.automationStep === undefined ? {} : { automationStep: options.automationStep }),
         ...(options?.setupAnswerTo === undefined || options?.autoContinued === true || options?.automation !== undefined
           ? {} : { setupAnswerTo: options.setupAnswerTo }),
@@ -1893,7 +1876,6 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
           // Batch / volume batch / auto-chain runs unattended; 停止 abandons.
           if (
             batchRunningRef.current
-            || options?.proceedMode === "batch"
             || options?.automation === "batch_chapter"
           ) {
             resolve("continue")
@@ -1968,12 +1950,7 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
         const continuation = sent.autoContinue.message
         setTimeout(() => {
           void sendSynopsisMessageRef.current?.(continuation, {
-            ...(options?.agentMode === undefined ? {} : { agentMode: options.agentMode }),
-            ...(options?.proceedMode === undefined ? {} : { proceedMode: options.proceedMode }),
-            ...(options?.customProceedGates === undefined ? {} : { customProceedGates: options.customProceedGates }),
-            ...(options?.writePermissionMode === undefined
-              ? {}
-              : { writePermissionMode: options.writePermissionMode }),
+            ...(options?.confirmationMode === undefined ? {} : { confirmationMode: options.confirmationMode }),
             ...(options?.noProgressGuardEnabled === undefined
               ? {}
               : { noProgressGuardEnabled: options.noProgressGuardEnabled }),
@@ -3072,15 +3049,6 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
       resumeSequence: batchStatus.chapterSequence,
       ...(batchStatus.volumeFolderName === undefined ? {} : { volumeFolderName: batchStatus.volumeFolderName }),
       skipOutlineGate: true,
-    })
-  }
-
-  const startChapterOnceDeduction = (): void => {
-    startBatchDeduction({
-      mode: "chapter_once",
-      resumeSequence: synopsisConversation.session?.chapterSequence
-        ?? browseChapterSequence
-        ?? 1,
     })
   }
 

@@ -9,6 +9,8 @@ import {
 } from "./deduction-goals.js"
 import { projectSettingsSchema } from "./project-settings.js"
 import {
+  discussConfirmationModeSchema,
+  discussWriteDecisionSchema,
   discussCustomProceedGatesSchema,
   discussFocusKindSchema,
   discussProceedModeSchema,
@@ -391,17 +393,11 @@ export const synopsisConversationSendPayloadSchema = projectSettingsReadPayloadS
    */
   automation: synopsisConversationAutomationSchema.optional(),
   automationStep: z.enum(["volume_plan", "volume_draft", "chapter_plan", "outline", "draft"]).optional(),
-  /**
-   * @deprecated Prefer `proceedMode`. Kept for older clients:
-   * true → batch, false/absent → resolved via proceedMode default (single).
-   */
+  /** @deprecated Older clients only. Use `confirmationMode` for interactive discussion. */
   batchProceed: z.boolean().optional(),
-  /**
-   * Creation-desk proceed mode:
-   * precise | single (default) | batch | custom.
-   */
+  /** @deprecated Older clients only. Use `confirmationMode` for interactive discussion. */
   proceedMode: discussProceedModeSchema.optional(),
-  /** Per-stage auto gates when proceedMode is custom (true = auto). */
+  /** @deprecated Per-stage auto gates for older clients using `proceedMode: custom`. */
   customProceedGates: discussCustomProceedGatesSchema.optional(),
   /**
    * When true (default), auto-continue stops after consecutive turns with no
@@ -410,7 +406,11 @@ export const synopsisConversationSendPayloadSchema = projectSettingsReadPayloadS
   noProgressGuardEnabled: z.boolean().optional(),
   /** Consecutive no-progress auto-continues before stop. Default 3; range 1–30. */
   noProgressGuardLimit: z.number().int().min(1).max(30).optional(),
-  /** Claude Code–style discuss mode: auto (default) | plan | accept_edits. */
+  /** Confirmation policy: user_key (default) asks at stage gates; user_all also asks before edits. */
+  confirmationMode: discussConfirmationModeSchema.optional(),
+  /** Decision for a backend-paused tool/write confirmation. */
+  discussWriteDecision: discussWriteDecisionSchema.optional(),
+  /** @deprecated Legacy discuss mode accepted for older clients. New UI never sends it. */
   agentMode: z.enum(["auto", "plan", "accept_edits"]).optional(),
   /**
    * Write permission: full (default) auto-applies 设定集 staging promotes;

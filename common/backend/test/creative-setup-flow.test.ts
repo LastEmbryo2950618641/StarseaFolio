@@ -104,8 +104,8 @@ function chapterWriteAttemptModel(inputs: Record<string, unknown>[], volumeFolde
   const model: AIModelPort = { ...base, execute: async (request, options) => {
     const response = await base.execute(request, options)
     const artifact = response.result.artifact as Record<string, unknown>
-    const tool = artifact["toolRequest"] as { action?: string; arguments?: string } | undefined
-    if (tool?.action === "invoke" && tool.arguments !== undefined) {
+    const tool = artifact["toolRequest"] as { name?: string; action?: string; arguments?: string } | undefined
+    if (tool?.name === "todo_write" && tool.action === "invoke" && tool.arguments !== undefined) {
       const args = JSON.parse(tool.arguments) as { todos: { status: string }[] }
       for (const todo of args.todos) todo.status = "completed"
       tool.arguments = JSON.stringify(args)
@@ -118,9 +118,9 @@ function chapterWriteAttemptModel(inputs: Record<string, unknown>[], volumeFolde
       } } }
     }
     return { ...response, result: { ...response.result, artifact: {
-      assistantMessage: "尝试直接写第一章。", synopsisBody: "# 第一章\n缺卷规划时不应写入这段内容。",
+      assistantMessage: `尝试直接写第一章。\n<volume-folder>${volumeFolderName}</volume-folder>`,
+      synopsisBody: "# 第一章\n缺卷规划时不应写入这段内容。",
       planningWriteIntent: { synopsis: "create" },
-      ...(volumeFolderName === undefined ? {} : { volumeFolderName }),
       choices: [{ label: "继续创作", action: "continue_discuss" }], finalSelfReview: "测试越过实际内容检查。",
     } } }
   } }

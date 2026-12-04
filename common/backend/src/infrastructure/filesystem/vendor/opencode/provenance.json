@@ -1,0 +1,11 @@
+{
+  "source": "https://github.com/anomalyco/opencode",
+  "version": "v1.18.29",
+  "commit": "16747470f976aca3d362ad730bcd3fe82ecc2c9a",
+  "files": [
+    "packages/opencode/src/tool/edit.ts",
+    "packages/opencode/src/tool/read.ts",
+    "packages/opencode/src/tool/write.ts"
+  ],
+  "adaptation": "The edit replacement matcher and read line-output limits are adapted into standard-library ESM JavaScript. Matching strategies and selection order are unchanged. Replacement text is literal even with replaceAll, and a fuzzy line match does not consume the CR of the following CRLF. Runtime-specific OpenCode integrations are omitted."
+}
