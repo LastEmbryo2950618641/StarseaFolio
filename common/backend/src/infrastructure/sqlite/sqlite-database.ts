@@ -14,7 +14,7 @@ export const SQLITE_BUSY_TIMEOUT_MS = 5000
 
 const require = createRequire(import.meta.url)
 
-function openNativeDatabase(path: string): SqliteDatabase {
+export function openNativeDatabase(path: string): SqliteDatabase {
   const pragmas = `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}; PRAGMA journal_mode = WAL;`
   if (process.platform !== "android" && process.env.WORLDSEED_SQLITE_DRIVER !== "node") {
     const Database = require("better-sqlite3") as typeof BetterSqlite3
@@ -62,10 +62,10 @@ export async function openRegistryDatabase(path: string): Promise<Kysely<Registr
   }
 }
 
-export async function openProjectDatabase(path: string): Promise<Kysely<ProjectDatabase>> {
+export async function openProjectDatabase(path: string, throughVersion = projectMigrations.length): Promise<Kysely<ProjectDatabase>> {
   const database = createSqliteDatabase<ProjectDatabase>(path)
   try {
-    await migrateSqliteDatabase(database, projectMigrations)
+    await migrateSqliteDatabase(database, projectMigrations.slice(0, throughVersion))
     return database
   } catch (error) {
     await database.destroy()

@@ -289,6 +289,35 @@ export async function readImageFile(sourcePath: string): Promise<string> {
   return bridge.readImageFile(sourcePath)
 }
 
+export function supportsBookTransfer(): boolean {
+  const bridge = getStarseaFolioBridge()
+  return !!bridge?.pickBookZip && !!bridge.saveBookZip
+}
+
+export async function exportBookZip(item: OpenProject): Promise<"saved" | "requested" | "cancelled"> {
+  const bridge = getStarseaFolioBridge()
+  if (!bridge?.saveBookZip) throw new Error("请使用支持整书迁移的本机客户端")
+  const coverDataUrl = await getBookCover(item.workspaceRootRef)
+  const { ticket } = await invokeBackend<{ ticket: string }>("project.exportZip", {
+    projectId: item.projectId, workspaceRootRef: item.workspaceRootRef, ...(coverDataUrl ? { coverDataUrl } : {}),
+  })
+  const name = item.displayName.replace(/[<>:"/\\|?*]/gu, "_").slice(0, 90).trim() || "书籍"
+  return bridge.saveBookZip(ticket, `${name}.zip`)
+}
+
+export async function restoreBookZip(workspaceRootRef: string): Promise<OpenProject | undefined> {
+  const bridge = getStarseaFolioBridge()
+  if (!bridge?.pickBookZip) throw new Error("请使用支持整书迁移的本机客户端")
+  const ticket = await bridge.pickBookZip()
+  if (!ticket) return undefined
+  const restored = await invokeBackend<OpenProject & { coverDataUrl?: string }>("project.importZip", { ticket, workspaceRootRef })
+  // The workspace copy is authoritative. Android additionally keeps its shelf thumbnail in IndexedDB.
+  if (restored.coverDataUrl && !(await getBookCover(restored.workspaceRootRef).catch(() => undefined))) {
+    await setBookCover({ workspaceRootRef: restored.workspaceRootRef, dataUrl: restored.coverDataUrl }).catch(() => undefined)
+  }
+  return restored
+}
+
 export async function getBookCover(workspaceRootRef: string): Promise<string | undefined> {
   const bridge = getStarseaFolioBridge()
   if (bridge === undefined || typeof bridge.getBookCover !== "function") return undefined

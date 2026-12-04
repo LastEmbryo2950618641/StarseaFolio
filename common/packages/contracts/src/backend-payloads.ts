@@ -85,6 +85,12 @@ export const projectRenamePayloadSchema = projectSettingsReadPayloadSchema.exten
 })
 export type ProjectRenamePayload = z.infer<typeof projectRenamePayloadSchema>
 
+export const BOOK_ZIP_MAX_BYTES = 64 * 1024 * 1024
+export const projectExportZipPayloadSchema = projectSettingsReadPayloadSchema.extend({
+  coverDataUrl: z.string().max(8 * 1024 * 1024).regex(/^data:image\/(?:png|jpeg|webp|gif|bmp);base64,[A-Za-z0-9+/]+=*$/u).optional(),
+})
+export const projectImportZipPayloadSchema = projectWorkspacePayloadSchema.extend({ ticket: idSchema })
+
 export const projectDeletePayloadSchema = projectSettingsReadPayloadSchema.extend({
   mode: z.enum(["keep_data", "include_data"]).default("include_data"),
 })
@@ -800,6 +806,8 @@ export type FolioActionDrainPayload = z.infer<typeof folioActionDrainPayloadSche
 
 export const backendPayloadSchemas = {
   "project.create": projectCreatePayloadSchema,
+  "project.exportZip": projectExportZipPayloadSchema,
+  "project.importZip": projectImportZipPayloadSchema,
   "project.open": projectWorkspacePayloadSchema,
   "project.list": projectListPayloadSchema,
   "project.rename": projectRenamePayloadSchema,

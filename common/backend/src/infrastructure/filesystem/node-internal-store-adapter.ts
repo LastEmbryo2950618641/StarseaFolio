@@ -15,7 +15,7 @@ import type {
 export class NodeInternalStoreAdapter implements InternalStorePort {
   private readonly applicationDataRoot: string
 
-  public constructor(applicationDataRoot: string) {
+  public constructor(applicationDataRoot: string, private readonly bookId?: ProjectId) {
     this.applicationDataRoot = resolve(applicationDataRoot)
   }
 
@@ -87,10 +87,30 @@ export class NodeInternalStoreAdapter implements InternalStorePort {
   }
 
   public async readDocument(contentRef: string): Promise<string> {
+    if (this.bookId !== undefined) {
+      // Historical manifests hash the original reference. Resolve its book/object identity,
+      // never its device-specific prefix (or a reference into another book).
+      const file = bookDocumentFilename(contentRef, this.bookId)
+      const store = buildStore(await realpath(this.applicationDataRoot), this.bookId)
+      const expected = join(store.documentsRef, file)
+      const path = await realpath(expected)
+      if (relative(expected, path) !== "") throw new Error("正文对象不能是链接")
+      return readFile(path, "utf8")
+    }
     const path = await realpath(resolve(contentRef))
     assertContained(this.applicationDataRoot, path)
     return readFile(path, "utf8")
   }
+}
+
+export function bookDocumentFilename(ref: string, projectId: string): string {
+  const parts = ref.replaceAll("\\", "/").split("/").slice(-5)
+  const file = parts[4] ?? ""
+  if (parts[0] !== "projects" || parts[1] !== projectId || parts[2] !== "objects" || parts[3] !== "documents"
+    || !file.endsWith(".md") || !storedObjectReferenceIdSchema.safeParse(file.slice(0, -3)).success) {
+    throw new Error("正文引用不属于这本书的文档对象")
+  }
+  return file
 }
 
 function isAlreadyExistsError(error: unknown): boolean {

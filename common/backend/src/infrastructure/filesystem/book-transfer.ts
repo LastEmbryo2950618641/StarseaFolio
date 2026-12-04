@@ -1,0 +1,89 @@
+import { randomUUID } from "node:crypto"
+import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises"
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
+import { BOOK_ZIP_MAX_BYTES, idSchema } from "@starseafolio/contracts"
+import type { ProjectRegistryRepository } from "../../application/projects/index.js"
+import { restoreBookTables } from "../sqlite/book-transfer-data.js"
+import { NodeInternalStoreAdapter } from "./node-internal-store-adapter.js"
+import { exportBookZip, parseBookZip } from "./book-transfer-zip.js"
+
+export function bookTransferPath(appRoot: string, direction: "in" | "out", ticket: string) {
+  return join(appRoot, "book-transfer", `${direction}-${idSchema.parse(ticket)}.zip`)
+}
+async function exclusiveDirectory(path: string) {
+  try { await mkdir(path) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("目标目录已存在。没有覆盖任何文件，请选择新的书籍目录或书库。")
+    throw error
+  }
+}
+const inside = (root: string, child: string) => { const p = relative(root, child); return !isAbsolute(p) && p !== ".." && !p.startsWith("..\\") && !p.startsWith("../") }
+
+export class BookTransferService {
+  constructor(private readonly appRoot: string, private readonly registry: ProjectRegistryRepository,
+    private readonly internal: NodeInternalStoreAdapter) {}
+
+  async export(input: { projectId: string; workspaceRootRef: string; coverDataUrl?: string | undefined }, beforeSnapshot?: () => Promise<void>) {
+    const book = await this.registry.findById(input.projectId)
+    if (!book || book.workspaceRootRef !== await realpath(input.workspaceRootRef)) throw new Error("导出的书籍和本机注册记录不一致")
+    const store = await this.internal.inspectProject(book.projectId, book.workspaceRootRef, book.internalStoreRef)
+    const zip = await exportBookZip(book.workspaceRootRef, store, input.coverDataUrl, beforeSnapshot)
+    const ticket = randomUUID(), file = bookTransferPath(this.appRoot, "out", ticket)
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 })
+    await writeFile(file, zip, { flag: "wx", mode: 0o600 })
+    return { ticket, bytes: zip.length }
+  }
+
+  async import(input: { ticket: string; workspaceRootRef: string }, now: number) {
+    const upload = bookTransferPath(this.appRoot, "in", input.ticket)
+    const claimed = join(dirname(upload), `claimed-${randomUUID()}.zip`)
+    await rename(upload, claimed).catch(error => { if (error.code === "ENOENT") throw new Error("未找到选择的书籍包，请重新选择 ZIP"); throw error })
+    try {
+      const meta = await lstat(claimed)
+      if (!meta.isFile() || meta.size > BOOK_ZIP_MAX_BYTES) throw new Error("书籍 ZIP 不是普通文件或超过 64 MiB")
+      const archive = await parseBookZip(await readFile(claimed))
+      if (await this.registry.findById(archive.projectId)) throw new Error("此书已存在于本机书架，未覆盖现有版本。请直接打开已有书籍，或在另一台设备恢复。")
+      if (!isAbsolute(input.workspaceRootRef)) throw new Error("请选择本机书库中的新目录")
+      const requested = resolve(input.workspaceRootRef), parent = dirname(requested)
+      if (parent === requested) throw new Error("不能恢复到磁盘根目录")
+      await mkdir(parent, { recursive: true })
+      const workspace = join(await realpath(parent), basename(requested))
+      const app = await realpath(this.appRoot), projects = join(app, "projects"), storeRoot = join(projects, archive.projectId)
+      // Android's managed books live in app/books. Never use the store or its parents as a workspace.
+      if (inside(workspace, app) || (inside(app, workspace) && !inside(join(app, "books"), workspace)) || workspace === join(app, "books")) throw new Error("工作区与内部书库不能重叠")
+      await mkdir(projects, { recursive: true })
+      if (relative(projects, await realpath(projects)) !== "") throw new Error("内部书库不能使用链接")
+      const owned: string[] = []
+      try {
+        await exclusiveDirectory(storeRoot); owned.push(storeRoot)
+        await exclusiveDirectory(workspace); owned.push(workspace)
+        const store = await this.internal.prepareProject(archive.projectId, workspace)
+        for (const [name, data] of archive.files) {
+          const split = name.indexOf("/")
+          const target = join(name.startsWith("workspace/") ? workspace : storeRoot, name.slice(split + 1))
+          if (name.endsWith("/")) await mkdir(target, { recursive: true })
+          else { await mkdir(dirname(target), { recursive: true }); await writeFile(target, data, { flag: "wx" }) }
+        }
+        const project = await restoreBookTables(store.projectDatabaseRef, archive.data, archive.projectId,
+          new Set(await readdir(store.documentsRef)), storeRoot)
+        // Only fully written, validated books become visible. Never upsert or reuse an existing directory.
+        await this.registry.register({ projectId: archive.projectId, workspaceRootRef: workspace, internalStoreRef: storeRoot,
+          createdAtMs: project.createdAtMs, lastOpenedAtMs: now })
+        return { projectId: archive.projectId, workspaceRootRef: workspace, displayName: project.displayName,
+          ...(archive.coverDataUrl === undefined ? {} : { coverDataUrl: archive.coverDataUrl }) }
+      } catch (error) {
+        for (const path of owned.reverse()) await rm(path, { recursive: true, force: true })
+        throw error
+      }
+    } finally { await rm(claimed, { force: true }) }
+  }
+
+  async cleanExpired(now = Date.now()) {
+    const dir = join(this.appRoot, "book-transfer")
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    for (const f of await readdir(dir, { withFileTypes: true })) {
+      if (!f.isFile() || !/^(?:in|out|claimed)-[a-f\d-]{36}\.zip$/iu.test(f.name)) continue
+      const path = join(dir, f.name), stat = await lstat(path).catch(() => undefined)
+      if (stat && now - stat.mtimeMs > 24 * 60 * 60 * 1000) await rm(path, { force: true })
+    }
+  }
+}

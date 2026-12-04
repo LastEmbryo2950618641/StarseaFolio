@@ -115,6 +115,7 @@ import {
 
 export class ProjectRuntime {
   private closed = false
+  private historyWriteTail: Promise<void> = Promise.resolve()
   private readonly revisionJobs = new Map<string, {
     controller: AbortController
     ready: Promise<ChapterRevision>
@@ -998,13 +999,25 @@ export class ProjectRuntime {
     taskId: string
     createdAtMs: number
   }): Promise<HistoryEntrySummary> {
-    const entry = await this.createHistoryService().saveAutomatic({
+    return this.queueHistoryWrite(() => this.createHistoryService().saveAutomatic({
       projectId: this.projectId,
       workspaceRootRef: this.workspaceRootRef,
       ...input,
+    }))
+  }
+
+  public waitForHistoryWrites(): Promise<void> { return this.historyWriteTail }
+
+  private queueHistoryWrite(save: () => Promise<HistoryEntrySummary>): Promise<HistoryEntrySummary> {
+    // One project has one Git ref. Do not let manual and automatic saves race to write its objects or head.
+    const write = this.historyWriteTail.then(async () => {
+      const entry = await save()
+      await this.applyHistoryRetention()
+      return entry
     })
-    await this.applyHistoryRetention()
-    return entry
+    // Propagate failure to its caller without poisoning the next save; the repository records its status.
+    this.historyWriteTail = write.then(() => undefined, () => undefined)
+    return write
   }
 
   public async saveManualHistory(input: {
@@ -1015,13 +1028,11 @@ export class ProjectRuntime {
     checkpointId?: string
     createdAtMs: number
   }): Promise<HistoryEntrySummary> {
-    const entry = await this.createHistoryService().saveManual({
+    return this.queueHistoryWrite(() => this.createHistoryService().saveManual({
       projectId: this.projectId,
       workspaceRootRef: this.workspaceRootRef,
       ...input,
-    }, input.checkpointId !== undefined)
-    await this.applyHistoryRetention()
-    return entry
+    }, input.checkpointId !== undefined))
   }
 
   public async checkoutHistory(input: {
@@ -1788,6 +1799,7 @@ export class ProjectRuntime {
     this.closed = true
     for (const job of this.revisionJobs.values()) job.controller.abort(new Error("应用关闭，图同步已中断"))
     await Promise.all([...this.revisionJobs.values()].map((job) => job.done))
+    await this.waitForHistoryWrites()
     await this.database.destroy()
   }
 

@@ -104,6 +104,9 @@ export type WorldseedBridge = Readonly<{
   cancelAppUpdateDownload(): Promise<{ ok: true }>
   installAppUpdateAndQuit(installerPath: string): Promise<{ ok: true }>
   onAppUpdateDownloadProgress(listener: (progress: UpdateDownloadProgress) => void): () => void
+  /** User-selected ZIP files only; opaque transfer tickets never expose a filesystem path. */
+  pickBookZip?(): Promise<string | undefined>
+  saveBookZip?(ticket: string, filename: string): Promise<"saved" | "requested" | "cancelled">
   allocateBookPath(workDirectory: string): Promise<string>
   copyFilePath?(absolutePath: string): Promise<void>
   selectDirectory(input?: { title?: string; defaultPath?: string }): Promise<string | undefined>

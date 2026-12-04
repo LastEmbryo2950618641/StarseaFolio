@@ -30,6 +30,7 @@ import type { Kysely } from "kysely"
 import type { RegistryDatabase } from "../infrastructure/sqlite/database-types.js"
 import { readBundledPromptMarkdown } from "../core/runtime-prompt.js"
 import { ProjectRuntime } from "./project-runtime.js"
+import { BookTransferService } from "../infrastructure/filesystem/book-transfer.js"
 import { SharedPresentationLibrary } from "../infrastructure/filesystem/shared-presentation-library.js"
 import type { ChapterFileToolsPort } from "../application/chapters/chapter-file-tools-port.js"
 
@@ -49,6 +50,7 @@ export type BackendContainerOptions = Readonly<{
 export class BackendContainer {
   public readonly workspace: NodeWorkspaceAdapter
   private readonly sharedPresentation: SharedPresentationLibrary
+  public readonly bookTransfer: BookTransferService
   public readonly internalStore: NodeInternalStoreAdapter
   public readonly model: AIModelPort
   public readonly modelCatalog: ModelCatalogPort
@@ -100,8 +102,10 @@ export class BackendContainer {
     this.modelProfiles = options.modelProfiles ?? new SqliteModelProfileStore(this.registryDatabase, this.now)
     this.workspaceDefaults = options.workspaceDefaults
     this.projectRepositoryFactory = new SqliteProjectRepositoryFactory()
+    const registry = new SqliteProjectRegistryRepository(this.registryDatabase)
+    this.bookTransfer = new BookTransferService(this.applicationDataRoot, registry, this.internalStore)
     this.lifecycle = new ProjectLifecycleService(
-      new SqliteProjectRegistryRepository(this.registryDatabase),
+      registry,
       this.workspace,
       this.internalStore,
       this.projectRepositoryFactory,
@@ -113,6 +117,7 @@ export class BackendContainer {
     const registryDatabase = await openRegistryDatabase(join(applicationDataRoot, "registry.sqlite"))
     try {
       const container = new BackendContainer(options, registryDatabase)
+      await container.bookTransfer.cleanExpired()
       await container.sharedPresentation.initialize()
       const projects = await registryDatabase.selectFrom("registered_projects")
         .select("workspace_root_ref").orderBy("workspace_root_ref").execute()
@@ -216,7 +221,7 @@ export class BackendContainer {
       projectId,
       resolve(workspaceRootRef),
       store,
-      this.internalStore,
+      new NodeInternalStoreAdapter(this.applicationDataRoot, projectId),
       this.promptPackageRoot,
       this.workspace,
       this.applicationDataRoot,

@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useState } from "react"
 import { createPortal } from "react-dom"
-import { BookOpen, ImagePlus, Plus, Search, Trash2 } from "lucide-react"
+import { BookOpen, Download, ImagePlus, Plus, Search, Trash2 } from "lucide-react"
 import { MobileBottomSheet, useMobileViewport } from "../../components/MobileBottomSheet.js"
 
 import {
+  exportBookZip,
   getBookCover,
+  restoreBookZip,
+  supportsBookTransfer,
   invokeBackend,
   readImageFile,
   selectImageFile,
@@ -49,6 +52,8 @@ export function ProjectLauncher({ onOpen, onCoverChanged }: Props): React.JSX.El
   const [loadingProjects, setLoadingProjects] = useState(false)
   const [error, setError] = useState<string>()
   const [busy, setBusy] = useState<string>()
+  const [notice, setNotice] = useState<string>()
+  const canTransfer = supportsBookTransfer()
   const [pendingCreatePath, setPendingCreatePath] = useState<string>()
   const [pendingDelete, setPendingDelete] = useState<ProjectRailItem>()
   const [pendingCover, setPendingCover] = useState<PendingCover>()
@@ -140,6 +145,29 @@ export function ProjectLauncher({ onOpen, onCoverChanged }: Props): React.JSX.El
     } finally {
       setBusy(undefined)
     }
+  }
+
+  const exportBook = async (item: ProjectRailItem): Promise<void> => {
+    setSelectedBook(undefined)
+    setError(undefined); setNotice(undefined); setBusy(`zip:${item.projectId}`)
+    try {
+      if (await exportBookZip(item) === "saved") setNotice(`《${item.displayName}》的 ZIP 已保存`)
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+    finally { setBusy(undefined) }
+  }
+
+  const restoreBook = async (workspace: string): Promise<void> => {
+    setError(undefined); setNotice(undefined); setBusy("restore")
+    try {
+      const book = await restoreBookZip(workspace)
+      if (!book) return
+      setPendingCreatePath(undefined)
+      rememberWorkName(book.projectId, book.displayName)
+      await refreshProjects()
+      const opened = await invokeBackend<OpenProject>("project.open", { workspaceRootRef: book.workspaceRootRef })
+      onOpen(opened)
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+    finally { setBusy(undefined) }
   }
 
   const changeCover = async (item: ProjectRailItem): Promise<void> => {
@@ -287,6 +315,7 @@ export function ProjectLauncher({ onOpen, onCoverChanged }: Props): React.JSX.El
                   >
                     更换封面
                   </button>
+                  {canTransfer && <button type="button" className="launcher-book-action" disabled={interactionLocked} onClick={() => { void exportBook(item) }}>导出 ZIP</button>}
                   <button
                     type="button"
                     className="launcher-book-action launcher-book-action--danger"
@@ -313,11 +342,13 @@ export function ProjectLauncher({ onOpen, onCoverChanged }: Props): React.JSX.El
         <div className="mobile-book-actions">
           <button type="button" className="mobile-book-open" disabled={interactionLocked} onClick={() => { const item = selectedBook; setSelectedBook(undefined); void openBookCard(item) }}><BookOpen size={20} />打开</button>
           <button type="button" disabled={interactionLocked} onClick={() => { const item = selectedBook; setSelectedBook(undefined); void changeCover(item) }}><ImagePlus size={20} />更换封面</button>
+          {canTransfer && <button type="button" disabled={interactionLocked} onClick={() => { void exportBook(selectedBook) }}><Download size={20} />导出 ZIP</button>}
           <button type="button" className="mobile-book-delete" disabled={interactionLocked} onClick={() => { setPendingDelete(selectedBook); setSelectedBook(undefined) }}><Trash2 size={20} />删除</button>
         </div>
       </MobileBottomSheet>}
 
-      {error === undefined ? null : <div className="form-error launcher-error" role="alert">
+      {busy?.startsWith("zip:") ? <p className="launcher-loading" role="status">正在打包已保存的书籍…</p> : notice && <p className="launcher-loading" role="status">{notice}</p>}
+      {error === undefined || pendingCreatePath !== undefined ? null : <div className="form-error launcher-error" role="alert">
         <span>{error}</span>
         <button
           type="button"
@@ -332,7 +363,10 @@ export function ProjectLauncher({ onOpen, onCoverChanged }: Props): React.JSX.El
       {pendingCreatePath === undefined ? null : createPortal(
         <WorkNamePromptDialog
           folderLabel={folderLabelFromPath(pendingCreatePath)}
-          onCancel={() => { setPendingCreatePath(undefined) }}
+          busy={busy !== undefined}
+          error={error}
+          {...(canTransfer ? { onRestoreZip: () => { void restoreBook(pendingCreatePath) } } : {})}
+          onCancel={() => { if (busy === undefined) { setPendingCreatePath(undefined); setError(undefined) } }}
           onConfirm={(displayName) => { void finishCreate(pendingCreatePath, displayName) }}
         />,
         document.body,

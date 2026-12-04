@@ -153,6 +153,16 @@ async function postRpc(session: WebSession, request: ClientRequest): Promise<Cli
   return clientResponseSchema.parse(json)
 }
 
+// A prompt intercepted by the native WebView delegates only to Android's document picker.
+// ZIP bytes stay in private storage until the user chooses a document URI.
+function androidBookFile(session: WebSession, command: { action: "pick" } | { action: "save"; ticket: string; filename: string }): string {
+  const value = window.prompt("starsea:book-document", JSON.stringify({ ...command, token: session.apiToken }))
+  if (value === null) return "cancelled"
+  const result = JSON.parse(value) as { value?: string; error?: string }
+  if (!result.value || result.error) throw new Error(result.error || "系统文件选择器未返回结果")
+  return result.value
+}
+
 async function rpcData<T>(session: WebSession, method: ClientRequest["method"], payload: unknown): Promise<T> {
   const response = await postRpc(session, {
     protocolVersion: PROTOCOL_VERSION,
@@ -175,6 +185,17 @@ export function installHttpWorldseedBridge(session: WebSession): WorldseedBridge
   const root = libraryRoot(session)
   const bridge: WorldseedBridge = {
     defaultWorkDirectoryPath: root,
+    ...(session.localAndroid === true ? {
+      pickBookZip: async () => {
+        const result = androidBookFile(session, { action: "pick" })
+        return result === "cancelled" ? undefined : result
+      },
+      saveBookZip: async (ticket: string, filename: string) => {
+        const result = androidBookFile(session, { action: "save", ticket, filename })
+        if (result !== "saved" && result !== "cancelled") throw new Error("系统未确认 ZIP 已保存")
+        return result
+      },
+    } : {}),
     invoke: async (request) => postRpc(session, request),
     continueBackendWait: async () => true,
     abandonBackendRequest: async () => true,

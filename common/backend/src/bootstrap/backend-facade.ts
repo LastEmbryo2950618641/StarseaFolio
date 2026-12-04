@@ -28,6 +28,8 @@ import {
   GRAPH_NEIGHBORHOOD_MAX_ANCHORS,
   phaseRequestEnvelopeSchema,
   projectCreatePayloadSchema,
+  projectExportZipPayloadSchema,
+  projectImportZipPayloadSchema,
   projectListPayloadSchema,
   projectRenamePayloadSchema,
   projectDeletePayloadSchema,
@@ -222,6 +224,15 @@ export class BackendFacade {
 
   private async dispatch(request: ClientRequest): Promise<unknown> {
     switch (request.method) {
+      case "project.exportZip": {
+        const payload = projectExportZipPayloadSchema.parse(request.payload)
+        return this.container.bookTransfer.export(payload, async () => {
+          const runtime = this.container.getCurrentRuntime()
+          if (runtime?.projectId === payload.projectId) await runtime.waitForHistoryWrites()
+        })
+      }
+      case "project.importZip":
+        return this.container.bookTransfer.import(projectImportZipPayloadSchema.parse(request.payload), this.container.now())
       case "project.create": {
         const payload = projectCreatePayloadSchema.parse(request.payload)
         const project = await this.container.createProject(payload)

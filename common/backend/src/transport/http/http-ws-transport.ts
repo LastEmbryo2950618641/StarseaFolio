@@ -166,6 +166,11 @@ export class HttpWsTransport {
           return
         }
         const body = await readJsonBody(req)
+        if (!this.options.localWorkbench && body && typeof body === "object" && "method" in body
+          && (body.method === "project.exportZip" || body.method === "project.importZip")) {
+          this.json(res, 403, { ok: false, error: { code: "forbidden", message: "整书迁移仅限本机客户端" } })
+          return
+        }
         const response: ClientResponse = await this.facade.handle(body)
         this.json(res, 200, response)
         return

@@ -21,6 +21,7 @@
     "@starseafolio/contracts": "workspace:*",
     "@starseafolio/prompt-contracts": "workspace:*",
     "better-sqlite3": "^13.0.2",
+    "fflate": "0.8.2",
     "isomorphic-git": "^1.41.2",
     "kysely": "^0.29.4",
     "openai": "^7.3.0",

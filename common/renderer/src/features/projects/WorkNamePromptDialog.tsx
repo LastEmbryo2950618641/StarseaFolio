@@ -7,18 +7,22 @@ type Props = Readonly<{
   folderLabel: string
   onConfirm(displayName: string): void
   onCancel(): void
+  onRestoreZip?(): void
+  busy?: boolean
+  error?: string | undefined
 }>
 
-export function WorkNamePromptDialog({ folderLabel, onConfirm, onCancel }: Props): React.JSX.Element {
+export function WorkNamePromptDialog({ folderLabel, onConfirm, onCancel, onRestoreZip, busy = false, error }: Props): React.JSX.Element {
   const [draft, setDraft] = useState("")
 
   const submit = (useDefault: boolean): void => {
+    if (busy) return
     const trimmed = draft.trim()
     onConfirm(useDefault || trimmed.length === 0 ? DEFAULT_WORK_NAME : trimmed)
   }
 
   return <div className="dialog-backdrop" role="presentation" onMouseDown={(event) => {
-    if (event.target === event.currentTarget) onCancel()
+    if (!busy && event.target === event.currentTarget) onCancel()
   }}>
     <section className="work-name-prompt-dialog" role="dialog" aria-modal="true" aria-labelledby="work-name-prompt-title" data-testid="work-name-prompt-dialog">
       <header>
@@ -32,6 +36,7 @@ export function WorkNamePromptDialog({ folderLabel, onConfirm, onCancel }: Props
         <label>
           <span>作品名</span>
           <input
+            disabled={busy}
             value={draft}
             placeholder={DEFAULT_WORK_NAME}
             autoFocus
@@ -44,11 +49,17 @@ export function WorkNamePromptDialog({ folderLabel, onConfirm, onCancel }: Props
           />
         </label>
         <p>可跳过；跳过后默认使用「{DEFAULT_WORK_NAME}」。</p>
+        {onRestoreZip && <div className="work-name-restore">
+          <button type="button" disabled={busy} onClick={onRestoreZip} data-testid="work-name-restore-zip">从 ZIP 恢复书籍</button>
+          <p>已有整书包？恢复原书名、设定、章节和讨论，不需要填写作品名。</p>
+        </div>}
+        {error && <p className="form-error" role="alert">{error}</p>}
+        {busy && <p role="status">正在处理书籍，请稍候…</p>}
       </div>
       <footer>
-        <button type="button" onClick={onCancel}>取消</button>
-        <button type="button" data-testid="work-name-prompt-skip" onClick={() => { submit(true) }}>跳过</button>
-        <button className="dialog-primary-command" type="button" data-testid="work-name-prompt-confirm" onClick={() => { submit(false) }}>创建书籍</button>
+        <button type="button" disabled={busy} onClick={onCancel}>取消</button>
+        <button type="button" disabled={busy} data-testid="work-name-prompt-skip" onClick={() => { submit(true) }}>跳过</button>
+        <button className="dialog-primary-command" type="button" disabled={busy} data-testid="work-name-prompt-confirm" onClick={() => { submit(false) }}>创建书籍</button>
       </footer>
     </section>
   </div>

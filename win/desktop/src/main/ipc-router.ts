@@ -1,6 +1,10 @@
 import { clipboard, dialog, ipcMain, type BrowserWindow } from "electron"
 import { randomUUID } from "node:crypto"
-import { posix, win32 } from "node:path"
+import { dirname, posix, win32 } from "node:path"
+import { copyFile, lstat, mkdir, rm } from "node:fs/promises"
+import { constants } from "node:fs"
+import { bookTransferPath } from "@starseafolio/backend"
+import { BOOK_ZIP_MAX_BYTES } from "@starseafolio/contracts"
 import {
   chapterGraphRevisionRetryPayloadSchema,
   folioActionEnqueuePayloadSchema,
@@ -238,6 +242,29 @@ export function registerIpcRouter(
     launchInstallerAndQuit(installerPath)
     return { ok: true as const }
   })
+  ipcMain.handle("worldseed:book-zip:pick", async (event) => {
+    if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error("请选择主窗口中的书籍包")
+    const result = await dialog.showOpenDialog(window, { title: "从 ZIP 恢复书籍", properties: ["openFile"], filters: [{ name: "星海余页整书包", extensions: ["zip"] }] })
+    const source = result.filePaths[0]
+    if (result.canceled || !source) return undefined
+    const info = await lstat(source)
+    if (!info.isFile() || info.size > BOOK_ZIP_MAX_BYTES) throw new Error("请选择不超过 64 MiB 的 ZIP 文件")
+    const ticket = randomUUID(), target = bookTransferPath(applicationDataRoot, "in", ticket)
+    await mkdir(dirname(target), { recursive: true })
+    await copyFile(source, target, constants.COPYFILE_EXCL)
+    return ticket
+  })
+  ipcMain.handle("worldseed:book-zip:save", async (event, ticket: unknown, filename: unknown) => {
+    if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame || typeof ticket !== "string" || typeof filename !== "string") throw new Error("书籍保存参数无效")
+    const source = bookTransferPath(applicationDataRoot, "out", ticket)
+    const suggested = filename.replace(/[<>:"/\\|?*\u0000-\u001f]/gu, "_").slice(0, 120)
+    try {
+      const result = await dialog.showSaveDialog(window, { title: "导出整书 ZIP", defaultPath: suggested, filters: [{ name: "ZIP", extensions: ["zip"] }] })
+      if (result.canceled || !result.filePath) return "cancelled"
+      await copyFile(source, result.filePath)
+      return "saved"
+    } finally { await rm(source, { force: true }) }
+  })
   ipcMain.handle("worldseed:book-path:allocate", async (_event, input: unknown) => {
     const workDirectory = parseWorkDirectoryPayload(input)
     return allocateUniqueBookPath(workDirectory)
@@ -306,6 +333,8 @@ export function unregisterIpcRouter(): void {
   ipcMain.removeHandler("worldseed:app-update:download-start")
   ipcMain.removeHandler("worldseed:app-update:download-cancel")
   ipcMain.removeHandler("worldseed:app-update:install-and-quit")
+  ipcMain.removeHandler("worldseed:book-zip:pick")
+  ipcMain.removeHandler("worldseed:book-zip:save")
   ipcMain.removeHandler("worldseed:book-path:allocate")
   ipcMain.removeHandler("worldseed:select-directory")
   ipcMain.removeHandler("worldseed:select-markdown-files")

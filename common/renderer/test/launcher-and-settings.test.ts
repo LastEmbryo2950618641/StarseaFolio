@@ -3,6 +3,9 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it, vi } from "vitest"
 
 import { ProjectLauncher } from "../src/features/projects/ProjectLauncher.js"
+import { WorkNamePromptDialog } from "../src/features/projects/WorkNamePromptDialog.js"
+import { exportBookZip, restoreBookZip } from "../src/api/client.js"
+import { isUnderWorkDirectories } from "../src/features/projects/book-path.js"
 import { defaultBookCoverSrc } from "../src/features/projects/default-book-cover.js"
 import { RemoveWorkDirectoryDialog } from "../src/features/settings/RemoveWorkDirectoryDialog.js"
 import { WorkDirectorySettingsPanel } from "../src/features/settings/WorkDirectorySettingsPanel.js"
@@ -48,6 +51,35 @@ describe("ProjectLauncher", () => {
     expect(html).not.toContain("建立一个新世界")
     expect(html).not.toContain("创建并进入")
     expect(html).not.toContain("项目名称")
+  })
+
+  it("keeps restored books on the cold-start shelf across Windows path spellings, without matching sibling libraries", () => {
+    const registered = "C:\\Users\\Writer\\books\\gentle-garden"
+    expect(isUnderWorkDirectories(registered, ["c:/Users/Writer/books/"])).toBe(true)
+    expect(isUnderWorkDirectories("C:/Users/Writer/books/gentle-garden", ["C:\\Users\\Writer\\books"])).toBe(true)
+    expect(isUnderWorkDirectories("\\\\SERVER\\share\\books\\gentle-garden", ["//server/share/books/"])).toBe(true)
+    expect(isUnderWorkDirectories("C:/Users/Writer/books-old/gentle-garden", ["C:\\Users\\Writer\\books"])).toBe(false)
+    expect(isUnderWorkDirectories("D:/Users/Writer/books/gentle-garden", ["C:/Users/Writer/books"])).toBe(false)
+    expect(isUnderWorkDirectories("/data/books/gentle-garden", ["/data/books/"])).toBe(true)
+    expect(isUnderWorkDirectories("/data/Books/gentle-garden", ["/data/books"])).toBe(false)
+  })
+
+  it("restores the selected archive without first creating a blank book; cancellation does nothing", async () => {
+    const zip = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce("upload")
+    const book = { projectId: "book", displayName: "离线记录", workspaceRootRef: "/books/restored" }
+    const invoke = vi.fn().mockResolvedValueOnce({ ok: true, data: book }).mockResolvedValueOnce({ ok: true, data: { ticket: "download" } })
+    const save = vi.fn().mockResolvedValue("saved")
+    vi.stubGlobal("window", { worldseed: { invoke, pickBookZip: zip, saveBookZip: save, getBookCover: async () => undefined } })
+    try {
+      const dialog = renderToStaticMarkup(React.createElement(WorkNamePromptDialog, { folderLabel: "restored", onCancel: vi.fn(), onConfirm: vi.fn(), onRestoreZip: vi.fn() }))
+      expect(dialog).toContain("从 ZIP 恢复书籍")
+      expect(await restoreBookZip(book.workspaceRootRef)).toBeUndefined()
+      expect(invoke).not.toHaveBeenCalled()
+      expect(await restoreBookZip(book.workspaceRootRef)).toEqual(book)
+      expect(await exportBookZip(book)).toBe("saved")
+      expect(invoke.mock.calls.map(([request]) => request.method)).toEqual(["project.importZip", "project.exportZip"])
+      expect(save).toHaveBeenCalledWith("download", "离线记录.zip")
+    } finally { vi.unstubAllGlobals() }
   })
 
   it("generates a deterministic non-placeholder cover for a book without a custom image", () => {

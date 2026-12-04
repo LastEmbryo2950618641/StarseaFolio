@@ -11,7 +11,11 @@ export function joinWorkspacePath(parent: string, child: string): string {
 }
 
 function normalizePath(path: string): string {
-  return path.trim().replace(/[\\/]+$/u, "").toLowerCase()
+  const trimmed = path.trim()
+  // Settings can use forward slashes on Windows; the project registry stores native realpaths.
+  const windows = /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/])/iu.test(trimmed)
+  const normalized = windows ? trimmed.replaceAll("\\", "/").toLowerCase() : trimmed
+  return normalized === "/" ? normalized : normalized.replace(/\/+$/u, "")
 }
 
 /** True when workspace is inside one of the configured software work directories. */
@@ -21,6 +25,6 @@ export function isUnderWorkDirectories(workspaceRootRef: string, workDirectories
   return workDirectories.some((directory) => {
     const root = normalizePath(directory)
     if (root.length === 0) return false
-    return target === root || target.startsWith(`${root}\\`) || target.startsWith(`${root}/`)
+    return target === root || target.startsWith(root.endsWith("/") ? root : `${root}/`)
   })
 }

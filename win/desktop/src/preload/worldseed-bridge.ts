@@ -104,6 +104,8 @@ export type {
 
 export const worldseedBridge: WorldseedBridge = {
   defaultWorkDirectoryPath: resolveDefaultWorkDirectoryPath(),
+  pickBookZip: async () => ipcRenderer.invoke("worldseed:book-zip:pick") as Promise<string | undefined>,
+  saveBookZip: async (ticket, filename) => ipcRenderer.invoke("worldseed:book-zip:save", ticket, filename) as Promise<"saved" | "cancelled">,
   invoke: async (request, options) => {
     const response = await ipcRenderer.invoke(
       "worldseed:request",

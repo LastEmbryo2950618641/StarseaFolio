@@ -16,6 +16,13 @@ import android.webkit.WebViewClient;
 import android.widget.TextView;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.StandardOpenOption;
+import android.webkit.JsPromptResult;
+import org.json.JSONException;
+import org.json.JSONObject;
+import java.util.UUID;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.security.SecureRandom;
@@ -25,7 +32,8 @@ import java.util.zip.ZipInputStream;
 public final class WorkbenchActivity extends Activity {
     private static final int PORT = 46387;
     private static final String ORIGIN = "http://127.0.0.1:" + PORT;
-    private static final int FILE_PICKER = 1;
+    private static final int FILE_PICKER = 1, PICK_BOOK = 2, SAVE_BOOK = 3;
+    private static final long MAX_BOOK_BYTES = 64L * 1024 * 1024;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final byte[] SECRET = new byte[32];
     private static final String TOKEN;
@@ -41,6 +49,9 @@ public final class WorkbenchActivity extends Activity {
     private WebView workbench;
     private TextView status;
     private ValueCallback<Uri[]> pendingFiles;
+    private JsPromptResult bookPrompt;
+    private File transferFile;
+    private String transferTicket;
     private static native int runNode(String script, String dataDirectory, String token);
 
     @Override public void onCreate(Bundle state) {
@@ -124,6 +135,33 @@ public final class WorkbenchActivity extends Activity {
             }
         });
         workbench.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onJsPrompt(WebView view, String url, String message, String payload, JsPromptResult result) {
+                if (!"starsea:book-document".equals(message)) return super.onJsPrompt(view, url, message, payload, result);
+                // Validate the requesting frame as well as the process-scoped bearer. Never expose a generic file bridge.
+                if (!url.startsWith(ORIGIN + "/") || bookPrompt != null) { result.cancel(); return true; }
+                try {
+                    JSONObject command = new JSONObject(payload);
+                    if (!TOKEN.equals(command.optString("token"))) { result.cancel(); return true; }
+                    boolean saving = "save".equals(command.getString("action"));
+                    if (!saving && !"pick".equals(command.optString("action"))) throw new IOException("文件操作无效");
+                    String ticket = saving ? command.getString("ticket") : UUID.randomUUID().toString();
+                    if (!ticket.equals(UUID.fromString(ticket).toString())) throw new IOException("书籍文件编号无效");
+                    File dir = new File(getFilesDir(), "workbench/book-transfer");
+                    Files.createDirectories(dir.toPath());
+                    File file = new File(dir, (saving ? "out-" : "in-") + ticket + ".zip");
+                    if (saving && (!file.isFile() || file.length() > MAX_BOOK_BYTES)) throw new IOException("未找到可保存的书籍包");
+                    Intent intent = new Intent(saving ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("application/zip");
+                    if (saving) intent.putExtra(Intent.EXTRA_TITLE, command.getString("filename").replace('/', '_').replace('\\', '_'));
+                    bookPrompt = result; transferFile = file; transferTicket = ticket;
+                    startActivityForResult(intent, saving ? SAVE_BOOK : PICK_BOOK);
+                } catch (Exception e) {
+                    bookPrompt = null; transferFile = null; transferTicket = null;
+                    result.confirm(bookReply(null, "无法打开系统文件选择器：" + e.getMessage()));
+                }
+                return true;
+            }
             @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (pendingFiles != null) pendingFiles.onReceiveValue(null);
                 pendingFiles = callback;
@@ -141,13 +179,57 @@ public final class WorkbenchActivity extends Activity {
 
     @Override protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
-        if (code == FILE_PICKER && pendingFiles != null) {
+        if ((code == PICK_BOOK || code == SAVE_BOOK) && bookPrompt != null) {
+            final JsPromptResult prompt = bookPrompt;
+            final File file = transferFile;
+            final String ticket = transferTicket;
+            final Uri uri = data == null ? null : data.getData();
+            bookPrompt = null; transferFile = null; transferTicket = null;
+            if (result != RESULT_OK || uri == null || !"content".equals(uri.getScheme())) {
+                if (code == SAVE_BOOK) discardTransfer(file);
+                prompt.confirm(bookReply("cancelled", null));
+                return;
+            }
+            new Thread(() -> {
+                String reply;
+                try {
+                    try (InputStream in = code == SAVE_BOOK ? Files.newInputStream(file.toPath()) : getContentResolver().openInputStream(uri);
+                         OutputStream out = code == SAVE_BOOK ? getContentResolver().openOutputStream(uri, "wt") : Files.newOutputStream(file.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                        if (in == null || out == null) throw new IOException("无法读取或写入所选文件");
+                        byte[] buffer = new byte[65536]; long total = 0; int count;
+                        while ((count = in.read(buffer)) != -1) {
+                            total += count;
+                            if (total > MAX_BOOK_BYTES) throw new IOException("ZIP 超过 64 MiB");
+                            out.write(buffer, 0, count);
+                        }
+                        if (total == 0) throw new IOException("文件内容为空");
+                    }
+                    reply = bookReply(code == SAVE_BOOK ? "saved" : ticket, null);
+                } catch (Exception error) {
+                    if (code == PICK_BOOK) discardTransfer(file);
+                    reply = bookReply(null, "书籍文件传输失败：" + error.getMessage());
+                } finally { if (code == SAVE_BOOK) discardTransfer(file); }
+                final String response = reply;
+                MAIN.post(() -> { if (!isDestroyed()) prompt.confirm(response); });
+            }, "starsea-book-transfer").start();
+        } else if (code == FILE_PICKER && pendingFiles != null) {
             pendingFiles.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
             pendingFiles = null;
         }
     }
 
+    private static String bookReply(String value, String error) {
+        try { return new JSONObject().put(error == null ? "value" : "error", error == null ? value : error).toString(); }
+        catch (JSONException e) { throw new IllegalStateException(e); }
+    }
+
+    private static void discardTransfer(File file) {
+        try { if (file != null) Files.deleteIfExists(file.toPath()); }
+        catch (IOException e) { android.util.Log.w("StarseaFolio", "Temporary book retained until next cleanup", e); }
+    }
+
     @Override protected void onDestroy() {
+        if (bookPrompt != null) { bookPrompt.cancel(); bookPrompt = null; }
         if (pendingFiles != null) pendingFiles.onReceiveValue(null);
         if (workbench != null) workbench.destroy();
         super.onDestroy();

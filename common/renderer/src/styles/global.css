@@ -403,6 +403,8 @@ html, body, #root, .app-chrome, .app-shell, .launcher {
   font-size: 12px;
   line-height: 1.45;
 }
+.work-name-restore { display: grid; gap: 6px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.work-name-restore button { justify-self: start; padding: 8px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg-hover); color: var(--text); cursor: pointer; }
 .work-name-prompt-dialog > footer {
   display: flex;
   justify-content: flex-end;
