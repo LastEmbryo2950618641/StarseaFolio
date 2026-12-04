@@ -27,6 +27,7 @@ android {
         }
     }
     sourceSets.main.assets.srcDir(providers.gradleProperty('starseaAssets').get())
+    sourceSets.main.res.srcDir(providers.gradleProperty('starseaResources').get())
     androidResources { noCompress.add('zip') }
     buildTypes {
         release { signingConfig signingConfigs.debug }

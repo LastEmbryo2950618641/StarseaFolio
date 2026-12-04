@@ -1,5 +1,5 @@
 import { createReadStream } from "node:fs"
-import { mkdir, stat, writeFile } from "node:fs/promises"
+import { mkdir, realpath, stat, writeFile } from "node:fs/promises"
 import { extname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { pipeline } from "node:stream/promises"
@@ -10,7 +10,8 @@ const root = fileURLToPath(new URL(".", import.meta.url))
 const webRoot = join(root, "web")
 const host = "127.0.0.1"
 const port = 46387
-const appDataRoot = resolve(filesDirectory, "workbench")
+// Android can expose the app-private directory through a system symlink.
+const appDataRoot = resolve(await realpath(filesDirectory), "workbench")
 process.env.WORLDSEED_PROMPT_ROOT = join(root, "prompt-contracts")
 process.env.WORLDSEED_SQLITE_DRIVER = "node"
 process.env.WORLDSEED_RUNTIME = "android"

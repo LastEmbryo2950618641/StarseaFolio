@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
 import { once } from "node:events"
-import { cp, mkdtemp, readFile } from "node:fs/promises"
+import { cp, mkdir, mkdtemp, readFile, realpath, symlink } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { tmpdir } from "node:os"
 import { setTimeout as delay } from "node:timers/promises"
@@ -12,9 +12,13 @@ if (!source) throw new Error("Pass the payload directory printed by package-apk.
 const sandbox = await mkdtemp(join(tmpdir(), "starsea-local-test-"))
 const payload = join(sandbox, "payload")
 await cp(resolve(source), payload, { recursive: true })
-const files = join(sandbox, "files")
+const privateDirectory = join(sandbox, "private")
+await mkdir(join(privateDirectory, "files"), { recursive: true })
+const systemAlias = join(sandbox, "system-alias")
+await symlink(privateDirectory, systemAlias, process.platform === "win32" ? "junction" : "dir")
+const files = join(systemAlias, "files")
 const base = "http://127.0.0.1:46387"
-const project = { projectId: randomUUID(), workspaceRootRef: join(files, "workbench", "books", "smoke"), displayName: "离线验收" }
+const project = { projectId: randomUUID(), workspaceRootRef: join(await realpath(files), "workbench", "books", "smoke"), displayName: "离线验收" }
 const document = { ...project, relativePath: "参考文件/离线验收.md" }
 const content = "# 离线验收\n\n重新启动后读回的内容。\n"
 const draftInput = { ...project, chapterSequence: 1, heading: "第1章", body: "（待撰写）" }

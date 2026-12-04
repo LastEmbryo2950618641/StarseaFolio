@@ -53,6 +53,7 @@ await mkdir(buildRoot, { recursive: true })
 const stage = await mkdtemp(join(buildRoot, "workbench-"))
 const payload = join(stage, "payload")
 const assets = join(stage, "assets")
+const resources = join(stage, "res")
 await mkdir(payload)
 await mkdir(assets)
 await runCli(repository, "typescript", "tsc", ["-b", "common/backend", "common/web", "--pretty", "false"])
@@ -93,13 +94,17 @@ if (!existsSync(archive) && !env.STARSEAFOLIO_ANDROID_NODE_ARCHIVE) {
   await rename(pending, archive)
 }
 await verifyNodeArchive(archive)
+const launcherResources = join(resources, "mipmap-xxxhdpi")
+await mkdir(launcherResources, { recursive: true })
+await copyFile(join(repository, "common/renderer/src/assets/app-brand-icon.png"), join(launcherResources, "starsea_launcher.png"))
 await run(jdk("jar"), ["xf", archive], { cwd: stage, env })
 const nodeRoot = join(stage, "libnode")
 const debug = options.includes("--debug")
 const variant = debug ? "debug" : "release"
 await runGradle([
   debug ? ":assembleDebug" : ":assembleRelease", "--no-daemon", "--console=plain",
-  `-PstarseaVersion=${version}`, `-PstarseaAbis=${architectures}`, `-PnodeMobileRoot=${nodeRoot}`, `-PstarseaAssets=${assets}`,
+  `-PstarseaVersion=${version}`, `-PstarseaAbis=${architectures}`, `-PnodeMobileRoot=${nodeRoot}`,
+  `-PstarseaAssets=${assets}`, `-PstarseaResources=${resources}`,
 ])
 const output = join(repository, "android/mobile/release")
 await mkdir(output, { recursive: true })

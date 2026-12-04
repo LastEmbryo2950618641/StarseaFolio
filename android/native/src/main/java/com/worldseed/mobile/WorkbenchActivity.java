@@ -32,6 +32,7 @@ public final class WorkbenchActivity extends Activity {
     private static boolean started;
     private static volatile boolean ready;
     private static volatile String failure;
+    private static String booksRoot;
     static {
         new SecureRandom().nextBytes(SECRET);
         TOKEN = Base64.encodeToString(SECRET, Base64.NO_PADDING | Base64.NO_WRAP | Base64.URL_SAFE);
@@ -80,8 +81,10 @@ public final class WorkbenchActivity extends Activity {
                     }
                 }
             }
+            File privateFiles = files.getCanonicalFile();
+            booksRoot = new File(privateFiles, "workbench/books").getPath();
             System.loadLibrary("starsea_runtime");
-            int exitCode = runNode(new File(slot, "local-runtime.mjs").getPath(), files.getPath(), TOKEN);
+            int exitCode = runNode(new File(slot, "local-runtime.mjs").getPath(), privateFiles.getPath(), TOKEN);
             failure = "本机后端已退出（" + exitCode + "）。请重新打开应用。";
         } catch (IOException | LinkageError | RuntimeException error) {
             android.util.Log.e("StarseaFolio", "Cannot start local runtime", error);
@@ -133,7 +136,6 @@ public final class WorkbenchActivity extends Activity {
             }
         });
         setContentView(workbench, new ViewGroup.LayoutParams(-1, -1));
-        String booksRoot = new File(getFilesDir(), "workbench/books").getPath();
         workbench.loadUrl(ORIGIN + "/#local-session=" + TOKEN + "&books-root=" + Uri.encode(booksRoot));
     }
 
