@@ -1571,17 +1571,19 @@ export class ProjectRuntime {
           reason: input.reason,
         })
       },
-      runBash: async (input) => {
-        input.signal?.throwIfAborted()
-        const { executeSynopsisHostBash } = await import("../application/chapters/synopsis-host-bash.js")
-        return executeSynopsisHostBash({
-          workspaceRootRef: input.workspaceRootRef,
-          command: input.command,
-          ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
-          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-        })
-      },
+      ...(process.platform === "android" || process.env.WORLDSEED_RUNTIME === "android" ? {} : {
+        runBash: async (input: Parameters<NonNullable<ConstructorParameters<typeof SynopsisConversationService>[0]["runBash"]>>[0]) => {
+          input.signal?.throwIfAborted()
+          const { executeSynopsisHostBash } = await import("../application/chapters/synopsis-host-bash.js")
+          return executeSynopsisHostBash({
+            workspaceRootRef: input.workspaceRootRef,
+            command: input.command,
+            ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+            ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+          })
+        },
+      }),
       updateCharacter: async (input) => {
         input.signal?.throwIfAborted()
         const content = await this.updateCharacter(input.update)

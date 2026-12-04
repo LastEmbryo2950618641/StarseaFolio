@@ -1,6 +1,6 @@
 # Android 平台
 
-`mobile/` 保存 Expo 原生壳与 Android 配置，使用独立 npm 依赖安装。当前手机工作台预览复用 `common/renderer` 的完整界面，由 `scripts/dev-web.mjs` 启动本机当前版本后端和 8081 预览。
+`native/` 是独立 APK 的原生入口，内置共享工作台、Node.js 后端和 SQLite。手机直接打开创作台，书库和草稿写入应用私有目录，无需输入 Worldseed 服务地址和令牌。`mobile/` 保留旧 Expo HTTP 客户端。
 
 在仓库根目录运行 `corepack pnpm dev:android`，浏览器打开 `http://localhost:8081/`；手机与电脑同网时可打开终端打印的 Network 地址。预览使用本机桌面书库，不连接旧 VPS。
 
@@ -10,4 +10,4 @@
 
 运行方式见 [mobile/README.md](mobile/README.md)。共享源码及本地 APK 的迁移边界见 [平台源码目录](../docs/platform-source-layout.md)。
 
-安装原生依赖 `npm --prefix android/mobile ci` 后，运行 `corepack pnpm package:apk` 可打包现有 Expo HTTP 客户端，产物位于 `android/mobile/release/`。需要 JDK 17 和 Android SDK；该 APK 尚未内置完整共享工作台与本地后端，详见上述打包说明。
+运行 `corepack pnpm package:apk` 构建独立 APK，产物位于 `android/mobile/release/`。需要 JDK 17、Gradle 8.10.2 和 Android SDK，具体选项见 [打包说明](mobile/README.md#本地-apk-打包)。手动写作与本地读写可离线进行。调用外部 AI 模型、检索原作等在线能力需要网络。

@@ -130,7 +130,10 @@ type DeletedTurnUndo = Readonly<{
   deletedContextIds: readonly string[]
 }>
 
-export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean }> = {}): React.JSX.Element {
+export function App({ mobileLayout = false, localManualDrafts = false }: Readonly<{
+  mobileLayout?: boolean
+  localManualDrafts?: boolean
+}> = {}): React.JSX.Element {
   const [mobilePane, setMobilePane] = useState<MobileWorkbenchPane>("editor")
   const [project, setProject] = useState<OpenProject | undefined>(browserDemoProject)
   const [coverByProjectId, setCoverByProjectId] = useState<Readonly<Record<string, string>>>({})
@@ -1122,6 +1125,29 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
     setChapterRevisionContent(body)
     await refreshChapterDraftVersions(revision.revisionTaskId)
     return revision
+  }
+
+  const createLocalDraft = async (): Promise<void> => {
+    if (project === undefined) return
+    const drafted = new Set([
+      ...chapterSummaries.map((chapter) => chapter.sequence),
+      ...unpublishedDrafts.map((draft) => draft.chapterSequence),
+    ])
+    let chapterSequence = 1
+    while (drafted.has(chapterSequence)) chapterSequence += 1
+    const planning = discussFocusChapters.find((chapter) => chapter.sequence === chapterSequence)
+    const heading = planning?.label ?? `第${String(chapterSequence)}章`
+    const version = await invokeBackend<RevisionDraftVersion>("chapter.draft.start", {
+      projectId: project.projectId,
+      workspaceRootRef: project.workspaceRootRef,
+      chapterSequence,
+      heading,
+      body: "（待撰写）",
+      source: "manual",
+      ...(planning?.volumeFolderName === undefined ? {} : { volumeFolderName: planning.volumeFolderName }),
+    })
+    await refreshWorkspace()
+    await openDraftWorkspace(version.revisionTaskId)
   }
 
   const createFocusedDraft = async (): Promise<void> => {
@@ -3796,6 +3822,7 @@ export function App({ mobileLayout = false }: Readonly<{ mobileLayout?: boolean 
           onSave={() => void saveFile()}
           onRun={() => void startTurn()}
           onCreateDraft={createFocusedDraft}
+          {...(localManualDrafts ? { onCreateLocalDraft: createLocalDraft } : {})}
           chapter={selectedChapter ?? (chapterRevision?.isInitialPublication === true
             ? { chapterId: chapterRevision.chapterId, sourceId: chapterRevision.proposedSourceId, heading: chapterRevision.heading }
             : undefined)}

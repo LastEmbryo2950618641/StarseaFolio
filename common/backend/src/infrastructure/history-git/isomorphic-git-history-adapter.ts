@@ -1,5 +1,5 @@
 import fs from "node:fs"
-import { createRequire } from "node:module"
+import gitImplementation from "isomorphic-git"
 
 import { historyManifestSchema, type HistoryManifest } from "@starseafolio/contracts"
 
@@ -26,7 +26,7 @@ type GitApi = Readonly<{
   readTree(input: GitInput): Promise<{ tree: readonly GitTreeEntry[] }>
   readBlob(input: GitInput): Promise<{ blob: Uint8Array }>
 }>
-const git = createRequire(import.meta.url)("isomorphic-git") as GitApi
+const git = gitImplementation as unknown as GitApi
 
 type TreeNode = {
   files: Map<string, string>

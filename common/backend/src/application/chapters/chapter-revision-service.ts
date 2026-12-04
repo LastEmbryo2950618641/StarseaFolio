@@ -106,6 +106,8 @@ type StartChapterDraftInput = Readonly<{
   messageId?: string
   /** 仅允许保存到已有焦点章；不改变正式发布的前置条件。 */
   workingDraftOnly?: boolean
+  /** Android 手写草稿可以先于章纲创建，审核和发布仍执行各自的校验。 */
+  localManualDraft?: boolean
   reuseUnchanged?: true
   parentVersionId?: string
   signal?: AbortSignal
@@ -179,7 +181,7 @@ export class ChapterRevisionService {
   }
 
   private async startChapterDraftLocked(input: StartChapterDraftInput): Promise<SavedDraftVersion> {
-    if (input.workingDraftOnly !== true) {
+    if (input.workingDraftOnly !== true && input.localManualDraft !== true) {
       await this.assertChapterWorkflowGate(input.projectId, input.workspaceRootRef, input.chapterSequence)
       if (input.chapterSequence > await this.dependencies.chapterIndex.nextSequence(input.projectId)) {
         throw new RevisionInvalidStateError("Publish the preceding chapter before drafting the next chapter")

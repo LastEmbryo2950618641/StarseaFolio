@@ -7,6 +7,7 @@ export type WebSession = Readonly<{
   booksRoot?: string
   /** Android local preview talks to the machine backend and does not use web accounts. */
   offlinePreview?: boolean
+  localAndroid?: boolean
 }>
 
 const STORAGE_KEY = "worldseed.web.session.v1"
@@ -17,6 +18,7 @@ export const DEFAULT_WEB_SESSION: WebSession = {
   apiToken: "",
 }
 
+const androidApp = import.meta.env.MODE === "android-apk"
 const previewApiBase = import.meta.env.VITE_WORLDSEED_API_BASE_URL as string | undefined
 const previewSession: WebSession | undefined = previewApiBase === undefined || previewApiBase.trim().length === 0
   ? undefined
@@ -26,8 +28,22 @@ const previewSession: WebSession | undefined = previewApiBase === undefined || p
     offlinePreview: true,
   }
 
-/** Web login is only rendered for the public browser app, not the Android local preview. */
-export const webAccountsEnabled = previewSession === undefined
+const androidSession = androidApp ? readAndroidSession() : undefined
+
+/** Web login is only rendered for the public browser app. */
+export const webAccountsEnabled = !androidApp && previewSession === undefined
+
+function readAndroidSession(): WebSession | undefined {
+  if (window.location.protocol !== "http:" || window.location.hostname !== "127.0.0.1") return
+  const params = new URLSearchParams(window.location.hash.slice(1))
+  const token = params.get("local-session")
+  const booksRoot = params.get("books-root")
+  if (token === null || !/^[A-Za-z0-9_-]{43}$/u.test(token)) return
+  if (booksRoot === null || !booksRoot.startsWith("/") || !booksRoot.endsWith("/books")) return
+  // Keep the process-scoped token in memory and out of WebView history and storage.
+  window.history.replaceState(null, "", window.location.pathname)
+  return { apiBaseUrl: window.location.origin, apiToken: token, booksRoot, localAndroid: true }
+}
 
 /** 服务端书籍根目录（与 mobile / 部署约定一致）。 */
 export const DEFAULT_BOOKS_ROOT = (import.meta.env.VITE_WORLDSEED_BOOKS_ROOT as string | undefined) ?? "/var/lib/worldseed/books"
@@ -37,6 +53,10 @@ export function modelCredentialScope(session: WebSession): string {
 }
 
 export function loadWebSession(): WebSession {
+  if (androidApp) {
+    if (androidSession === undefined) throw new Error("本机创作台会话无法建立，请重新打开应用。")
+    return androidSession
+  }
   if (previewSession !== undefined) return previewSession
   try {
     const raw = localStorage.getItem(STORAGE_KEY)

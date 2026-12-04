@@ -18,6 +18,7 @@ export type HttpWsTransportOptions = Readonly<{
   auth: ApiTokenAuthConfig
   /** Allowed CORS origin; use * for mobile Expo Go debugging. */
   corsOrigin: string
+  localWorkbench?: (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<boolean>
 }>
 
 type WsClient = Readonly<{
@@ -40,9 +41,7 @@ export class HttpWsTransport {
   ) {}
 
   public async listen(): Promise<{ host: string; port: number }> {
-    if (this.server !== undefined) {
-      return { host: this.options.host, port: this.options.port }
-    }
+    if (this.server !== undefined) return { host: this.options.host, port: this.options.port }
     const server = createServer((req, res) => {
       void this.handleHttp(req, res)
     })
@@ -138,6 +137,13 @@ export class HttpWsTransport {
   }
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (this.options.localWorkbench !== undefined) {
+      const origin = this.options.corsOrigin
+      if (req.headers.host !== new URL(origin).host || (req.headers.origin !== undefined && req.headers.origin !== origin)) {
+        res.writeHead(403).end()
+        return
+      }
+    }
     this.applyCors(res)
     if (req.method === "OPTIONS") {
       res.writeHead(204)
@@ -164,6 +170,7 @@ export class HttpWsTransport {
         this.json(res, 200, response)
         return
       }
+      if (await this.options.localWorkbench?.(req, res, url)) return
       this.json(res, 404, { ok: false, error: { code: "not_found", message: `No route ${req.method ?? "?"} ${url.pathname}` } })
     } catch (error) {
       runtimeLog("error", "http-ws-transport", "http.failed", { error: errorDetails(error) })

@@ -1,7 +1,9 @@
-import BetterSqlite3 from "better-sqlite3"
+import type BetterSqlite3 from "better-sqlite3"
 import { mkdirSync } from "node:fs"
+import { createRequire } from "node:module"
 import { dirname } from "node:path"
-import { Kysely, SqliteDialect } from "kysely"
+import type { DatabaseSync, SQLInputValue } from "node:sqlite"
+import { Kysely, SqliteDialect, type SqliteDatabase } from "kysely"
 
 import type { ProjectDatabase, RegistryDatabase } from "./database-types.js"
 import { migrateSqliteDatabase } from "./migrations/migration-runner.js"
@@ -10,17 +12,42 @@ import { registryMigrations } from "./migrations/registry-migrations.js"
 
 export const SQLITE_BUSY_TIMEOUT_MS = 5000
 
+const require = createRequire(import.meta.url)
+
+function openNativeDatabase(path: string): SqliteDatabase {
+  const pragmas = `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}; PRAGMA journal_mode = WAL;`
+  if (process.platform !== "android" && process.env.WORLDSEED_SQLITE_DRIVER !== "node") {
+    const Database = require("better-sqlite3") as typeof BetterSqlite3
+    const database = new Database(path)
+    database.exec(pragmas)
+    return database
+  }
+
+  const { DatabaseSync: Database } = require("node:sqlite") as { DatabaseSync: typeof DatabaseSync }
+  const database = new Database(path)
+  database.exec(pragmas)
+  return {
+    close: () => { database.close() },
+    prepare: (sql) => {
+      const statement = database.prepare(sql)
+      return {
+        reader: statement.columns().length > 0,
+        all: (parameters) => statement.all(...parameters as SQLInputValue[]).map((row) => ({ ...row })),
+        run: (parameters) => statement.run(...parameters as SQLInputValue[]),
+        iterate: function* (parameters) {
+          for (const row of statement.iterate(...parameters as SQLInputValue[])) yield { ...row }
+        },
+      }
+    },
+  }
+}
+
 function createSqliteDatabase<Database>(path: string): Kysely<Database> {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true })
   }
-  const nativeDatabase = new BetterSqlite3(path)
-  nativeDatabase.pragma("foreign_keys = ON")
-  nativeDatabase.pragma(`busy_timeout = ${String(SQLITE_BUSY_TIMEOUT_MS)}`)
-  nativeDatabase.pragma("journal_mode = WAL")
-
   return new Kysely<Database>({
-    dialect: new SqliteDialect({ database: nativeDatabase }),
+    dialect: new SqliteDialect({ database: openNativeDatabase(path) }),
   })
 }
 

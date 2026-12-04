@@ -12,6 +12,9 @@ coverage/
 !**/.env.http.example
 android/mobile/node_modules/
 android/mobile/.expo/
+android/native/.gradle/
+android/native/.cxx/
+android/native/build/
 *.log
 .playwright-cli/
 .playwright-mcp/

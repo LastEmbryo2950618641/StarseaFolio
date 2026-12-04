@@ -31,7 +31,7 @@ npm run web
 
 启动命令先构建当前后端，再启动本机 HTTP 后端和共享工作台；使用桌面版的本地书库与当前共享 Markdown 规则，避免旧远端服务缺少新接口。后端仅绑定本机，浏览器经开发代理访问；临时认证由启动脚本管理。
 
-预览具备讨论、章节列表、卷与章节详情、草稿版本、目录、写作设置、任务与图谱等共享界面；窄屏通过顶部导航切换，设置使用可滚动面板。开发预览仍依赖电脑运行，独立 APK 的本地运行适配尚未完成。
+预览具备讨论、章节列表、卷与章节详情、草稿版本、目录、写作设置、任务与图谱等共享界面。开发预览使用电脑书库。独立 APK 使用手机上的独立书库。
 
 ### 手机 Expo Go
 
@@ -43,26 +43,23 @@ npx expo start
 
 ### 本地 APK 打包
 
-安装 Node.js 22、JDK 17、Android SDK（API 35、Build Tools 35.0.0、NDK 26.1.10909125、CMake 3.22.1），设置 `JAVA_HOME` 与 `ANDROID_HOME` 并接受 SDK 许可。在仓库根目录执行：
+安装 Node.js 22、JDK 17、Gradle 8.10.2 和 Android SDK（API 35、Build Tools 35.0.0、NDK 26.1.10909125、CMake 3.22.1）。设置 `JAVA_HOME`、`ANDROID_HOME`，将 Gradle 加入 `PATH` 或设置 `GRADLE_HOME`，并接受 SDK 许可。在仓库根目录执行：
 
 ```bash
 corepack pnpm install --frozen-lockfile
-npm --prefix android/mobile ci
 corepack pnpm package:apk --check
 corepack pnpm package:apk
 ```
 
-脚本构建共享契约、生成原生工程，再调用 Gradle。无需 Expo 账号或额外部署构建服务，但首次构建需要联网下载 Gradle、SDK 和 Maven 依赖。生成目录 `android/`、`ios/` 和 `release/` 不提交。
+脚本从 `android/native/` 打包共享工作台和本机后端。首次构建需要下载 Maven 依赖和锁定版本的 Android Node.js 库。可通过 `STARSEAFOLIO_ANDROID_NODE_ARCHIVE` 指定已下载的运行库 ZIP，构建时仍会校验 SHA-256。
 
-产物为 `android/mobile/release/Starsea-Folio-0.0.1-Android-preview.apk`，默认支持 arm64。可通过环境变量 `STARSEAFOLIO_ANDROID_ARCHITECTURES=arm64-v8a,x86_64` 增加模拟器架构；`--debug` 生成调试包，`--prepare-only` 仅生成原生工程。
+产物为 `android/mobile/release/Starsea-Folio-0.0.1-Android-preview.apk`，默认支持 Android 11 及以上的 ARM64 设备。可设置 `STARSEAFOLIO_ANDROID_ARCHITECTURES=arm64-v8a,x86_64` 增加模拟器架构。`--debug` 生成调试包，`--prepare-only` 仅生成内置资源包。
 
-默认包使用生成的调试签名，仅用于开发预览；正式发行前需配置并保管固定私钥。首次启动需填写自己的 HTTP 后端地址与访问令牌，包中没有预置账户。**当前 APK 是旧 Expo 原生客户端，尚未包含完整共享工作台或 Android 本地后端。** 手机完整工作台仍通过上述 Web 预览验收。
+预览包使用调试签名。同应用 ID 的 APK 需要签名一致才能覆盖安装。旧版远端书库需要单独迁移。新书保存到手机应用私有目录，卸载应用会删除这份本机数据。
 
-GitHub Actions 的 **Build EXE and APK** 在推送 `master`、`dev-0.0.1` 或手动运行时生成两端下载产物。也可选用 `eas.json` 的 `preview` 配置进行 EAS 云构建（需要 Expo 账号）；本地构建不使用 EAS。
+## 目前的平台差异
 
-## 原生迁移边界
-
-目标是保留桌面完整业务能力，并将数据与业务运行能力集成到本地 APK。共享 UI 与手机预览已接通，原生打包入口已提供；Android 壳接入共享工作台、本地文件/SQLite、抓取运行时等适配仍需实现。浏览器文件选择、封面与应用更新等平台桥接能力不代表已达到 Windows 的全部能力。
+创作台随应用启动，书库、Markdown 和章节草稿在本机读写，无需填写 Worldseed 服务地址或令牌。外部 AI 模型仍需使用提供商的地址、密钥和网络。Android 目前不提供桌面 Bash 工具和独立 Node CLI，原作资料的内置 CLI 路径仍待适配。
 
 ## 相关文档
 

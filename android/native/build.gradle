@@ -1,0 +1,34 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+}
+
+android {
+    namespace 'com.worldseed.mobile'
+    compileSdk 35
+    ndkVersion '26.1.10909125'
+
+    defaultConfig {
+        applicationId 'com.worldseed.mobile'
+        minSdk 30
+        targetSdk 35
+        versionCode 2
+        versionName providers.gradleProperty('starseaVersion').get()
+        ndk { abiFilters.addAll(providers.gradleProperty('starseaAbis').get().split(',') as List) }
+        externalNativeBuild {
+            cmake {
+                arguments "-DNODE_MOBILE_ROOT=${providers.gradleProperty('nodeMobileRoot').get()}", '-DANDROID_STL=c++_shared'
+            }
+        }
+    }
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+    sourceSets.main.assets.srcDir(providers.gradleProperty('starseaAssets').get())
+    androidResources { noCompress.add('zip') }
+    buildTypes {
+        release { signingConfig signingConfigs.debug }
+    }
+}

@@ -29,7 +29,7 @@ async function boot(): Promise<void> {
   const { App } = await import("@renderer/app/App.js")
   function WebWorkbench(): React.JSX.Element {
     const mobileLayout = useSyncExternalStore(subscribeViewport, () => mobileViewport.matches)
-    return <App mobileLayout={mobileLayout} />
+    return <App mobileLayout={mobileLayout} localManualDrafts={session.localAndroid === true} />
   }
 
   const root = document.getElementById("root")
@@ -45,4 +45,8 @@ async function boot(): Promise<void> {
   )
 }
 
-void boot()
+void boot().catch((error: unknown) => {
+  const root = document.getElementById("root")
+  if (root !== null) root.textContent = error instanceof Error ? error.message : "创作台无法启动，请重新打开。"
+  console.error("Workbench failed to start", error)
+})

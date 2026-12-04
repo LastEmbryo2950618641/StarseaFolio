@@ -57,7 +57,7 @@ function booksSettings(root: string): AppSettingsReadResult {
 
 function libraryRoot(session: WebSession): string {
   if (session.accountId !== undefined && session.booksRoot !== undefined && session.booksRoot.length > 0) return session.booksRoot
-  if (session.offlinePreview === true || session.apiToken.trim().length > 0) return DEFAULT_BOOKS_ROOT
+  if (session.offlinePreview === true || session.apiToken.trim().length > 0) return session.booksRoot ?? DEFAULT_BOOKS_ROOT
   return `${DEFAULT_BOOKS_ROOT}/accounts/signed-out`
 }
 
@@ -66,7 +66,7 @@ function requireOwnedBooksRoot(session: WebSession): string {
     if (session.booksRoot === undefined || session.booksRoot.length === 0) throw new Error("请先登录")
     return session.booksRoot
   }
-  if (session.offlinePreview === true || session.apiToken.trim().length > 0) return DEFAULT_BOOKS_ROOT
+  if (session.offlinePreview === true || session.apiToken.trim().length > 0) return session.booksRoot ?? DEFAULT_BOOKS_ROOT
   throw new Error("请先登录")
 }
 
@@ -147,7 +147,7 @@ async function postRpc(session: WebSession, request: ClientRequest): Promise<Cli
     body: JSON.stringify(parsed),
   })
   if (response.status === 401) {
-    throw new Error("登录已失效，请重新登录")
+    throw new Error(session.localAndroid === true ? "本机创作台会话已失效，请重新打开应用。" : "登录已失效，请重新登录")
   }
   const json: unknown = await response.json()
   return clientResponseSchema.parse(json)

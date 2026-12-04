@@ -9,8 +9,9 @@ win/
     src/preload/
     resources/             Windows 图标等平台资源
 android/
-  mobile/                  Expo 移动端入口、移动界面与 Android 配置
-  scripts/                 手机共享工作台开发预览与 APK 打包入口
+  native/                  独立 APK 的 Activity、WebView、JNI 与内置 Node.js 启动入口
+  mobile/                  旧 Expo HTTP 客户端与 APK 产物目录
+  scripts/                 手机共享工作台预览、APK 构建与本机运行时验收
 common/
   backend/                 共用业务用例、状态门禁、图治理、检索和任务逻辑
   renderer/                共用 React 工作台、编辑器、章节与设置界面
@@ -31,9 +32,9 @@ third-party/               第三方上游版本及来源记录
 - Windows 壳、Web 入口及手机 Web 预览复用 `common/renderer`，不分别复制工作台源码。手机通过导航切换目录、章节/卷详情和工具面板，写作设置复用同一组字段。
 - 平台桥接接口位于 `common/packages/contracts/src/platform-bridge.ts`；Electron 的实现位于 `win/desktop/src/preload/`，浏览器的实现位于 `common/web/src/bridge/`。
 - 共用工作台与契约不导入 Electron。Windows 系统操作由平台桥接提供。
-- `common/backend` 保留现有 Node.js 运行环境和 SQLite、文件、抓取适配器。本次目录迁移不等于这些依赖已经支持 Android 本地运行；APK 的本地运行环境和平台适配仍需实现。
-- `android/mobile` 保留独立 npm 安装与 React Native 的 React 版本，避免与共用 Web 工作台的 React 版本混用。
-- 手机 Web 预览启动当前本机 HTTP 后端，使用桌面本地书库；旧 Expo 原生壳仍通过 HTTP 访问服务。独立 APK、本地运行环境及平台文件操作的完整迁移尚未完成。
+- 独立 Android APK 复用 `common/web` 与 `common/backend`。WebView 连接应用进程内启动的回环 HTTP 服务。SQLite 走 Node 内置驱动，手机书库、项目数据库与草稿保存在应用私有目录。
+- 手机 Web 开发预览由电脑启动后端并使用电脑书库。`android/mobile` 保留旧 Expo HTTP 客户端，仅在联调旧壳时单独安装其 npm 依赖。
+- Android 的桌面 Bash 与原作检索 CLI 暂不提供，外部 AI 模型需要网络。
 
 ## 开发入口
 
@@ -48,8 +49,7 @@ corepack pnpm dev:win
 # 共用 Web 工作台
 corepack pnpm dev:web
 
-# Android 依赖与预览
-npm --prefix android/mobile install
+# Android 创作台浏览器预览
 corepack pnpm dev:android:web
 ```
 
@@ -58,7 +58,7 @@ Windows 构建仍使用 `corepack pnpm package:win`，产物位于 `win/desktop/
 ## 双平台打包入口
 
 - Windows：`corepack pnpm package:exe`（也可用 `package:win`），生成 Setup 与 Portable EXE，需要 Windows 和 MSVC C++ 编译环境。
-- Android：先 `npm --prefix android/mobile ci`，再 `corepack pnpm package:apk`（也可用 `package:android`），产物在 `android/mobile/release/`，需要 JDK 17 与 Android SDK。该包仍为依赖 HTTP 后端的 Expo 原生客户端，不代表完整工作台或本地后端迁移完成。
+- Android：`corepack pnpm package:apk`（也可用 `package:android`）从 `android/native/` 构建独立 APK，产物在 `android/mobile/release/`。需要 JDK 17、Gradle 8.10.2 和 Android SDK（API 35、NDK 26.1.10909125、CMake 3.22.1）。
 - `.github/workflows/build-packages.yml` 是唯一的构建与发布入口（Build EXE and APK）：在推送 `master`、`dev-0.0.1`、版本标签或手动运行时构建 EXE 与预览 APK，上传 Artifacts；两端都成功后，发布到同一个 GitHub Release 并更新 Windows 的 latest.json。
 
 具体环境、签名和架构选项见 `win/README.md`、`android/mobile/README.md`。

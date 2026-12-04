@@ -3,7 +3,7 @@ import { join, resolve } from "node:path"
 
 import { BackendContainer } from "./container.js"
 import { BackendFacade } from "./backend-facade.js"
-import { HttpWsTransport } from "../transport/http/http-ws-transport.js"
+import { HttpWsTransport, type HttpWsTransportOptions } from "../transport/http/http-ws-transport.js"
 import { loadApiTokenAuthFromEnv } from "../transport/http/api-token-auth.js"
 import { runtimeLog } from "../infrastructure/diagnostics/index.js"
 
@@ -15,6 +15,7 @@ export type HttpBackendStartResult = Readonly<{
 
 export async function startHttpBackend(
   env: NodeJS.ProcessEnv = process.env,
+  localWorkbench?: HttpWsTransportOptions["localWorkbench"],
 ): Promise<HttpBackendStartResult> {
   const applicationDataRoot = resolve(env.WORLDSEED_APP_DATA_ROOT ?? join(process.cwd(), ".worldseed-data"))
   const promptPackageRoot = resolve(env.WORLDSEED_PROMPT_ROOT ?? fileURLToPath(new URL("../../../packages/prompt-contracts/", import.meta.url)))
@@ -31,12 +32,27 @@ export async function startHttpBackend(
     )
   }
 
-  const container = await BackendContainer.open({ applicationDataRoot, promptPackageRoot })
+  const nikowenkuRuntimeDirectory = env.WORLDSEED_NIKOWENKU_RUNTIME_ROOT
+  const container = await BackendContainer.open({
+    applicationDataRoot,
+    promptPackageRoot,
+    ...(nikowenkuRuntimeDirectory === undefined ? {} : { nikowenkuRuntimeDirectory }),
+  })
   const facade = new BackendFacade(container, {
     automaticEvolutionEnabled: env.WORLDSEED_AUTOMATIC_EVOLUTION_ENABLED !== "false",
+    localManualDrafts: localWorkbench !== undefined,
   })
-  const transport = new HttpWsTransport(facade, { host, port, auth, corsOrigin })
-  const listening = await transport.listen()
+  const transport = new HttpWsTransport(facade, {
+    host, port, auth, corsOrigin,
+    ...(localWorkbench === undefined ? {} : { localWorkbench }),
+  })
+  let listening: Awaited<ReturnType<HttpWsTransport["listen"]>>
+  try {
+    listening = await transport.listen()
+  } catch (error) {
+    await facade.close()
+    throw error
+  }
   runtimeLog("info", "http-entry", "started", {
     ...listening,
     applicationDataRoot,

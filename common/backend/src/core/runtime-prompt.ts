@@ -6,7 +6,7 @@ import { dirname, join } from "node:path"
 import { extractPromptDocSection } from "@starseafolio/prompt-contracts"
 
 const require = createRequire(import.meta.url)
-const bundledPackageRoot = dirname(dirname(require.resolve("@starseafolio/prompt-contracts")))
+const bundledPackageRoot = process.env.WORLDSEED_PROMPT_ROOT ?? dirname(dirname(require.resolve("@starseafolio/prompt-contracts")))
 const runtimeDirectory = "resources/v1/runtime"
 const promptFiles = new Map<string, { modifiedAt: number; size: number; sections: Map<string, string> }>()
 

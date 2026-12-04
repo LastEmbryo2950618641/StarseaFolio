@@ -7,8 +7,7 @@ import { renderRuntimePrompt } from "../runtime-prompt.js"
 
 const require = createRequire(import.meta.url)
 // package exports block ./package.json; resolve entry then walk to package root.
-const promptContractsEntry = require.resolve("@starseafolio/prompt-contracts")
-const promptContractsRoot = dirname(dirname(promptContractsEntry))
+const promptContractsRoot = process.env.WORLDSEED_PROMPT_ROOT ?? dirname(dirname(require.resolve("@starseafolio/prompt-contracts")))
 
 export const WORK_DESCRIPTION_RULES_DIR = "表现输出/本作品描写"
 export const DESCRIPTION_RULES_DIR = "表现输出/描写规则"

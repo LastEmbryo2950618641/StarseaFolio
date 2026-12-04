@@ -141,6 +141,7 @@ type Props = Readonly<{
   chapter: Readonly<{ chapterId: string; sourceId: string; heading?: string }> | undefined
   chapterIsUnpublished?: boolean
   onCreateDraft?(): Promise<void>
+  onCreateLocalDraft?(): Promise<void>
   chapterBody: string
   revision: ChapterRevision | undefined
   revisionContent: string | undefined
@@ -224,15 +225,17 @@ export function EditorArea(props: Props): React.JSX.Element {
           ? "chapter"
           : "markdown"
   const dockChapterToolbar = mode === "chapter"
-  const canCreateFirstDraft = mode === "synopsis"
-    && props.onCreateDraft !== undefined
-    && !props.persistedDraftVersions?.some((version) => version.source !== "baseline")
+  const createDraft = mode === "home" || mode === "chapters"
+    ? props.onCreateLocalDraft
+    : mode === "synopsis" && !props.persistedDraftVersions?.some((version) => version.source !== "baseline")
+      ? props.onCreateDraft
+      : undefined
   const createFirstDraft = async (): Promise<void> => {
-    if (creatingDraft || props.onCreateDraft === undefined) return
+    if (creatingDraft || createDraft === undefined) return
     setCreatingDraft(true)
     setCreateDraftError(undefined)
     try {
-      await props.onCreateDraft()
+      await createDraft()
     } catch (cause) {
       setCreateDraftError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -435,13 +438,13 @@ export function EditorArea(props: Props): React.JSX.Element {
         </button>
       )}
       <div className="editor-tab-actions">
-        {canCreateFirstDraft ? <button
+        {createDraft !== undefined ? <button
           type="button"
           className="editor-create-first-draft"
           data-testid="editor-create-first-draft"
           disabled={creatingDraft || props.running || props.synopsisBusy}
           onClick={() => { void createFirstDraft() }}
-        ><FilePlus2 size={14} />{creatingDraft ? "创建中…" : "新建草稿"}</button> : null}
+        ><FilePlus2 size={14} />{creatingDraft ? "创建中…" : mode === "synopsis" ? "新建草稿" : "新建章节"}</button> : null}
         {mode === "home" ? null : <UiTooltip label="保存"><button aria-label="保存" disabled={saveDisabled} onClick={handleSave}><Save size={15} /></button></UiTooltip>}
         {props.onToggleRightPanel === undefined ? null : <UiTooltip label={props.rightPanelOpen ? "收起右侧栏" : "展开右侧栏"}>
           <button

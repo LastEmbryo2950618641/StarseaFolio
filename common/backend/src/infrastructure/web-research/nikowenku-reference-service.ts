@@ -191,6 +191,9 @@ export class NikowenkuReferenceService {
     // CLI options always select the bundled catalog; inherited local-mode variables are ignored.
     delete env.ARCHIVE_LIBRARY; delete env.ARCHIVE_STATE_DIR; delete env.ARCHIVE_SITE_URL
     if (this.options.run) return this.options.run(process.execPath, commandArgs, cwd, signal, env)
+    if (process.platform === "android" || process.env.WORLDSEED_RUNTIME === "android") {
+      throw new Error("Android 暂不支持从原作书库搜索或下载，请使用已导入的本地参考资料。")
+    }
     return new Promise<{ stdout: string; stderr: string }>((resolveRun, reject) => {
       const child = spawn(process.execPath, commandArgs, { cwd, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
       const stdout: Buffer[] = [], stderr: Buffer[] = []; let size = 0; let timedOut = false; let oversized = false

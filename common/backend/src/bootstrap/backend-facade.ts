@@ -158,6 +158,7 @@ type AutomaticEvolutionTrigger = Readonly<{
 
 export type BackendFacadeOptions = Readonly<{
   automaticEvolutionEnabled?: boolean
+  localManualDrafts?: boolean
 }>
 
 export class BackendFacade {
@@ -527,13 +528,18 @@ export class BackendFacade {
       case "chapter.draft.start": {
         const payload = chapterStartDraftPayloadSchema.parse(request.payload)
         const runtime = await this.container.getRuntime(payload.projectId, payload.workspaceRootRef)
-        await runtime.assertVolumePlanningGateReady(payload.chapterSequence, payload.volumeFolderName)
+        const localManualDraft = this.options.localManualDrafts === true && payload.source === "manual"
+        if (!localManualDraft) {
+          await runtime.assertVolumePlanningGateReady(payload.chapterSequence, payload.volumeFolderName)
+        }
         if (payload.source === "agent" || payload.source === "workflow") {
           await runtime.assertWorkStyleGateReady()
         }
         const volumes = await this.container.workspace.listVolumeFolderNames(payload.workspaceRootRef)
         return runtime.createChapterRevisionService().startForChapterSequence({
           ...payload,
+          localManualDraft,
+          ...(localManualDraft ? { reuseUnchanged: true } : {}),
           volumeFolderName: payload.volumeFolderName ?? pickPreferredVolumeFolderName(volumes) ?? DEFAULT_VOLUME_FOLDER_NAME,
         })
       }
