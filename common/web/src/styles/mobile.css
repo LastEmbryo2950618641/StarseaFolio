@@ -17,7 +17,7 @@
   .mobile-library-back { display: grid; place-items: center; width: 36px; height: 36px; flex: 0 0 auto; border: 0; border-radius: 8px; color: var(--text); background: var(--bg-hover); }
 
   .app-shell[data-mobile-pane] { display: flex; flex-direction: column; min-height: 0; }
-  .mobile-workbench-nav { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); flex: 0 0 auto; gap: 4px; padding: 6px 8px; background: var(--bg-sidebar); border-bottom: 1px solid var(--border); }
+  .mobile-workbench-nav { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); flex: 0 0 auto; gap: 4px; padding: 6px 8px; background: var(--bg-sidebar); border-bottom: 1px solid var(--border); }
   .mobile-workbench-nav button { min-height: 48px; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 4px; padding: 5px 2px; border: 0; border-radius: 8px; font-size: 12px; color: var(--text-muted); background: transparent; }
   .mobile-workbench-nav button[aria-current] { color: var(--accent); background: var(--accent-soft); }
   .mobile-workbench-nav button:focus-visible { outline: 2px solid var(--accent); }

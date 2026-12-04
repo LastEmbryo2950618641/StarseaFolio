@@ -6,6 +6,7 @@ import { defaultProjectSettings } from "@starseafolio/config"
 import type { ChapterWorkflowGate, RuntimeMetricsSnapshot } from "@starseafolio/contracts"
 
 import { invokeBackend } from "../src/api/client.js"
+import { MobileWorkbenchNavigation } from "../src/components/MobileWorkbenchNavigation.js"
 import { EditorArea } from "../src/features/editor/EditorArea.js"
 import { ChapterWorkspaceRail } from "../src/features/editor/ChapterWorkspaceRail.js"
 import { ChapterBrowseDetailRail, ChapterWorkflowStageList, formatArtifactWriteStatus } from "../src/features/editor/ChapterBrowseDetailRail.js"
@@ -284,6 +285,33 @@ describe("renderer workbench UI contract", () => {
     const html = renderToStaticMarkup(React.createElement(EditorArea, editorDefaults({ onCreateDraft: vi.fn(async () => {}) })))
     expect(html).not.toContain('data-testid="editor-create-first-draft"')
     expect(html).not.toContain('aria-label="保存"')
+  })
+
+  it("keeps writing settings in the Android composer without duplicating them in mobile navigation", () => {
+    const navigation = { pane: "editor", chaptersActive: false, onDiscussion: vi.fn(), onChapters: vi.fn(), onDirectory: vi.fn(), onTools: vi.fn() } as const
+    const android = renderToStaticMarkup(React.createElement(MobileWorkbenchNavigation, navigation))
+    expect(android).not.toContain("写作设置")
+    for (const label of ["讨论", "章节", "目录", "工具"]) expect(android).toContain(`<span>${label}</span>`)
+    const mobileWeb = renderToStaticMarkup(React.createElement(MobileWorkbenchNavigation, { ...navigation, onWritingSettings: vi.fn() }))
+    expect(mobileWeb).toContain("写作设置")
+
+    const actions = { onBrowseChapters: vi.fn(), onToggleRightPanel: vi.fn(), onCreateLocalDraft: vi.fn(async () => {}) }
+    const discussion = renderToStaticMarkup(React.createElement(EditorArea, editorDefaults({ ...actions, useMobileNavigation: true })))
+    expect(discussion).not.toContain('class="editor-tabs"')
+    expect(discussion).toContain("写作设置")
+    const desktop = renderToStaticMarkup(React.createElement(EditorArea, editorDefaults(actions)))
+    expect(desktop).toContain('class="editor-tabs"')
+    expect(desktop).toContain('data-testid="editor-tab-chapters"')
+  })
+
+  it("keeps Android chapter creation and document saving accessible outside discussion", () => {
+    const options = { useMobileNavigation: true, onBrowseChapters: vi.fn(), onToggleRightPanel: vi.fn(), onCreateLocalDraft: vi.fn(async () => {}) }
+    const chapters = renderToStaticMarkup(React.createElement(EditorArea, editorDefaults({ ...options, browseChapters: true })))
+    expect(chapters).toContain("新建章节")
+    expect(chapters).not.toContain('data-testid="editor-tab-chapters"')
+    expect(chapters).not.toContain('data-testid="editor-toggle-right-panel"')
+    const document = renderToStaticMarkup(React.createElement(EditorArea, editorDefaults({ ...options, selectedPath: "设定集/甲.md" })))
+    expect(document).toContain('aria-label="保存"')
   })
 
   it("shows every opened file with an independent close control and unsaved indicator", () => {

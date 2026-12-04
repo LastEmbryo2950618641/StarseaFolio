@@ -4031,12 +4031,17 @@ a.project-rail-download {
 .model-select-input { display: flex; align-items: center; overflow: hidden; }
 .model-select-input input { flex: 1; min-width: 0; height: 100%; padding: 0 8px; border: 0; outline: 0; background: var(--bg-input); color: var(--text); font: 11px "Cascadia Code", Consolas, monospace; }
 .model-editor select option { background-color: var(--bg-input); color: var(--text); }
-.model-select-input select:disabled { color: var(--text-faint); }
-.model-select-input button { width: 34px; height: 100%; border: 0; border-left: 1px solid var(--border-subtle); background: transparent; color: var(--text-muted); display: flex; align-items: center; justify-content: center; }
+.model-select-input > .ui-tooltip-anchor { flex: 0 0 42px; height: 100%; }
+.model-select-input button { width: 100%; height: 100%; border: 0; border-left: 1px solid var(--border-subtle); background: transparent; color: var(--text-muted); display: flex; align-items: center; justify-content: center; }
+.model-select-input button:focus-visible, .model-catalog-option:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .model-select-input button:hover:not(:disabled) { background: var(--bg-hover); color: var(--accent); }
 .model-select-input button:disabled { opacity: .45; }
-.model-select-input button svg { transition: transform .2s ease; }
-.model-select-input button:hover:not(:disabled) svg { transform: rotate(35deg); }
+.model-catalog-options { display: grid; gap: 8px; }
+.model-catalog-option { display: grid; grid-template-columns: minmax(0, 1fr) 18px; align-items: center; gap: 12px; min-height: 44px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-primary); color: var(--text); text-align: left; overflow-wrap: anywhere; }
+.model-catalog-option:hover { background: var(--bg-hover); }
+.model-catalog-option[aria-pressed="true"] { border-color: var(--accent); }
+.model-catalog-option svg { color: var(--accent); }
+[data-mobile-sheet="model-catalog"] .mobile-bottom-sheet { max-width: 560px; margin-inline: auto; }
 .model-enum-select { height: 34px; width: 100%; padding: 0 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-input); color: var(--text); outline: 0; font: 11px "Cascadia Code", Consolas, monospace; }
 .model-enum-select:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--focus-ring); }
 .model-enum-select:disabled { background: var(--bg-sidebar); color: var(--text-faint); }

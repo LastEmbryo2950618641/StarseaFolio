@@ -66,6 +66,7 @@ function createPreciseModel(input: Readonly<{
   discussCalls?: DiscussCall[]
   phaseCalls?: PhaseCall[]
   reply?: (call: DiscussCall) => string | undefined
+  streamedThinking?: (call: DiscussCall) => string | undefined
   reviewDraftStyle?: NonNullable<AIModelPort["reviewDraftStyle"]>
 }>): AIModelPort {
   const delegate = new FakeAiModelAdapter(randomUUID)
@@ -101,6 +102,8 @@ function createPreciseModel(input: Readonly<{
         discussToolNames: options?.discussToolNames,
       }
       input.discussCalls?.push(call)
+      const thinking = input.streamedThinking?.(call)
+      if (thinking !== undefined) options?.onPartial?.({ reasoningDelta: thinking })
       synopsisConversationStreamHub.setTodos(request.projectId, [
         { id: "write", content: "核对用户本轮要求", status: "completed" },
       ], Date.now())
@@ -905,6 +908,7 @@ describe("precise chapter progression", () => {
   it.each([false, true])("reviews the same saved draft without rewriting any materials (read only=%s)", async (readOnly) => {
     let seed = true
     let reviewed = 0
+    let readOnlyCalls = 0
     const discussCalls: DiscussCall[] = []
     const model = createPreciseModel({
       classifier: (_message, context) => {
@@ -914,8 +918,14 @@ describe("precise chapter progression", () => {
         return { reviewCompose: true }
       },
       discussCalls,
-      reply: () => seed ? handoffToStyleReview(`已将讨论焦点移到第1章，并进入新章要求阶段。\n\n${composeAll}`)
-        : readOnly ? "本章梗概、细纲和草稿已对照。" : handoffToStyleReview("本章梗概、细纲和草稿已对照。"),
+      reply: ({ context }) => {
+        if (seed) return handoffToStyleReview(`已将讨论焦点移到第1章，并进入新章要求阶段。\n\n${composeAll}`)
+        if (!readOnly) return handoffToStyleReview("本章梗概、细纲和草稿已对照。")
+        readOnlyCalls += 1
+        if (readOnlyCalls <= 8) return toolRequest("read_file", { path: "工作草稿/第1章.md" })
+        expect(context).toContain(composeDraft)
+        return "本章梗概、细纲和草稿已对照。"
+      },
       reviewDraftStyle: async ({ draft, readOnly: reviewOnly, loadEditSkills }) => {
         reviewed += 1
         expect(draft).toContain(composeDraft)
@@ -938,7 +948,7 @@ describe("precise chapter progression", () => {
       expect(saved).toBeDefined()
       seed = false
       const sent = await send(harness, readOnly
-        ? { message: "三份材料已经够了，直接做最终检查。", proceedMode: "precise" }
+        ? { message: "三份材料已经够了，直接做最终检查。", proceedMode: "precise", maxModelCalls: undefined, noProgressGuardEnabled: false }
         : { message: "核对已有材料", proceedMode: "precise", preciseAction: "start_compose" })
       expect(reviewed).toBe(2)
       expect(sent.session.draftVersionId).toBe(saved.draftVersionId)
@@ -953,6 +963,10 @@ describe("precise chapter progression", () => {
       if (readOnly) {
         expect(sent.proceedProgress).toBeUndefined()
         expect(sent.appendedDraft).toBeUndefined()
+        expect(readOnlyCalls).toBe(9)
+        const auditCalls = discussCalls.slice(-readOnlyCalls)
+        expect(auditCalls[6]?.context).not.toContain("【讨论轮次提醒】")
+        expect(auditCalls[7]?.context).toContain("已达到 8 次提醒阈值")
         expect(discussCalls.at(-1)?.prompt).toContain("独立去 AI 味审核使用同一份草稿")
         expect(discussCalls.at(-1)?.prompt).not.toContain("<review-draft-style/>")
         const assistant = sent.messages.at(-1)
@@ -968,20 +982,86 @@ describe("precise chapter progression", () => {
     }
   })
 
-  it.each(["model finishes without handoff", "budget ends after saving draft"] as const)(
+  it("restores read-only thinking and replays the file receipt on the next turn after reopening", async () => {
+    const audit = "请对照已有草稿做最终检查，不改正文。"
+    const followUp = "刚才读到的草稿末句是什么？只引用，不修改。"
+    const firstThinking = "审核记录甲：准备读取工作稿。"
+    const lastThinking = "审核记录乙：已核对末句。"
+    let stage: "seed" | "audit" | "follow-up" = "seed"
+    let auditCalls = 0
+    let followUpInputs = 0
+    const model = createPreciseModel({
+      classifier: (message) => message === audit ? { reviewCompose: true } : {},
+      streamedThinking: () => stage === "audit" ? (auditCalls === 0 ? firstThinking : lastThinking) : undefined,
+      reply: ({ context }) => {
+        if (stage === "seed") return handoffToStyleReview(`已将讨论焦点移到第1章，并进入新章要求阶段。\n\n${composeAll}`)
+        if (stage === "audit" && ++auditCalls === 1) {
+          // The routing call already reached the threshold; the first actual audit request still runs.
+          expect(context).toContain("已达到 1 次提醒阈值")
+          return toolRequest("read_file", { path: "工作草稿/第1章.md" })
+        }
+        const receipt = context.split("\n").find((line) => line.includes('"status":"file_read"') && line.includes(composeDraft))
+        expect(receipt).toBeDefined()
+        if (stage === "audit") return "已核对草稿，正文未修改。"
+        followUpInputs += 1
+        expect(context).not.toContain(firstThinking)
+        expect(context).not.toContain(lastThinking)
+        return composeDraft
+      },
+      reviewDraftStyle: async () => ({ verdict: "pass", issues: [], usage: { inputTokens: 3, outputTokens: 2, latencyMs: 0 } }),
+    })
+    const harness = await openChapterHarness("Reload read-only review history", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const first = await send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      const versionId = first.appendedDraft?.draftVersionId
+      expect(versionId).toBeTruthy()
+      stage = "audit"
+      const reviewed = await send(harness, { message: audit, proceedMode: "precise", maxModelCalls: 1 })
+      expect(auditCalls).toBe(2)
+      const sessionId = reviewed.session.sessionId
+      const assistantId = reviewed.messages.at(-1)?.messageId
+      expect(synopsisConversationStreamHub.peek(harness.projectId, sessionId).thinkingRounds).toEqual([])
+      await harness.container.openProject(harness.workspaceRootRef)
+      const reloaded = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.list", {})
+      expect(reloaded.session.sessionId).toBe(sessionId)
+      const assistant = reloaded.messages.find((message) => message.messageId === assistantId)
+      expect(assistant?.reasoningContent).toBe(lastThinking)
+      expect(assistant?.thinkingRounds).toEqual([{ round: 1, text: firstThinking }, { round: 2, text: lastThinking }])
+      expect(assistant?.toolRuns?.map(({ name, status }) => [name, status])).toEqual([
+        ["read_file", "completed"], ["load_skill", "completed"], ["review_draft_style", "completed"],
+      ])
+      stage = "follow-up"
+      const next = await send(harness, { message: followUp, proceedMode: "precise" })
+      expect(followUpInputs).toBe(1)
+      expect(next.session.sessionId).toBe(sessionId)
+      expect(next.session.draftVersionId).toBe(versionId)
+      expect(next.messages.at(-1)?.content).toContain(composeDraft)
+      expect(next.messages.at(-1)?.reasoningContent).toBeUndefined()
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it.each(["model finishes without handoff", "the call threshold is crossed after saving draft"] as const)(
     "preserves the saved draft without starting independent review when %s", async (ending) => {
       const draftPath = "工作草稿/第1章.md"
       let round = 0
       let reviews = 0
       let synopsisPath = ""
+      const crossesThreshold = ending === "the call threshold is crossed after saving draft"
       const model = createPreciseModel({
-        reply: () => {
+        reply: ({ context }) => {
           switch (round++) {
             case 0:
+              expect(context).not.toContain("【讨论轮次提醒】")
               return toolRequest("write_file", { path: draftPath, content: composeDraft })
             case 1:
+              expect(context).toContain('"status":"draft_written"')
+              if (crossesThreshold) expect(context).toContain("已达到 1 次提醒阈值")
               return toolRequest("write_file", { path: synopsisPath, content: composeSynopsis })
             default:
+              expect(context).toContain('"status":"synopsis_written"')
               return "工作稿已保存，细纲还需要核对。"
           }
         },
@@ -994,16 +1074,15 @@ describe("precise chapter progression", () => {
       try {
         await prepareChapterPlanning(harness)
         synopsisPath = await clearChapterPlanningMaterials(harness)
-        const exhausted = ending === "budget ends after saving draft"
         const sent = await send(harness, {
           message: "开始构思", proceedMode: "precise", preciseAction: "start_compose",
-          ...(exhausted ? { maxModelCalls: 3 } : {}),
+          ...(crossesThreshold ? { maxModelCalls: 1 } : {}),
         })
-        expect(round).toBe(exhausted ? 2 : 3)
+        expect(round).toBe(3)
         expect(reviews).toBe(0)
         expect(sent.appendedDraft?.draftVersionId).toBeTruthy()
         expect(sent.session.draftVersionId).toBe(sent.appendedDraft?.draftVersionId)
-        expect(sent.messages.at(-1)?.content).toContain(exhausted ? "预算已耗尽" : "细纲还需要核对")
+        expect(sent.messages.at(-1)?.content).toContain("细纲还需要核对")
         expect(sent.messages.at(-1)?.choices?.some((choice) => choice.action === "promote_draft_to_body")).toBeFalsy()
         expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath)).toBe(composeSynopsis)
       } finally {
@@ -1820,24 +1899,28 @@ describe("precise chapter progression", () => {
     }
   })
 
-  it("preserves successful writes when the compose budget ends", async () => {
+  it("allows a tool write after the compose reminder", async () => {
     const discussCalls: DiscussCall[] = []
     const model = createPreciseModel({
       discussCalls,
-      reply: () => discussCalls.length === 1 ? toolRequest("write_synopsis")
-        : toolRequest("write_synopsis", { markdown: composeSynopsis }),
+      reply: () => {
+        if (discussCalls.length === 1) return toolRequest("write_synopsis")
+        if (discussCalls.length === 2) return toolRequest("write_synopsis", { markdown: composeSynopsis })
+        return "已确认梗概保存成功。"
+      },
     })
-    const harness = await openChapterHarness("Preserve writes at compose budget", { model })
+    const harness = await openChapterHarness("Preserve writes after compose reminder", { model })
     try {
       await prepareChapterPlanning(harness)
       const synopsisPath = await clearChapterPlanningMaterials(harness)
       const sent = await send(harness, {
-        message: "开始构思", proceedMode: "precise", preciseAction: "start_compose", maxModelCalls: 2,
-        noProgressGuardEnabled: false,
+        message: "开始构思", proceedMode: "precise", preciseAction: "start_compose", maxModelCalls: 1,
       })
-      expect(discussCalls).toHaveLength(2)
+      expect(discussCalls).toHaveLength(3)
+      expect(discussCalls[1]?.context).toContain("已达到 1 次提醒阈值")
+      expect(discussCalls[2]?.context).toContain('"status":"synopsis_written"')
       expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath)).toBe(composeSynopsis)
-      expect(sent.messages.at(-1)?.content).toContain("预算已耗尽")
+      expect(sent.messages.at(-1)?.content).toContain("已确认梗概保存成功")
       expect(sent.appendedDraft).toBeUndefined()
       expect(sent.messages.at(-1)?.choices?.some((choice) => choice.action === "promote_draft_to_body")).toBeFalsy()
     } finally {
@@ -1868,22 +1951,73 @@ describe("precise chapter progression", () => {
     }
   })
 
-  it("caps complete compose without an explicit caller budget or a grace call", async () => {
+  it("keeps complete compose running after the default 24-call reminder", async () => {
     const discussCalls: DiscussCall[] = []
+    let synopsisPath = ""
     const model = createPreciseModel({
       discussCalls,
-      reply: () => "<tool-request>\nname: write_synopsis\naction: describe\n</tool-request>",
+      reply: () => {
+        if (discussCalls.length <= 25) return toolRequest("write_synopsis")
+        if (discussCalls.length === 26) return toolRequest("write_file", { path: synopsisPath, content: composeSynopsis })
+        return "已保存核对后的梗概。"
+      },
     })
-    const harness = await openChapterHarness("Default compose call budget", { model })
+    const harness = await openChapterHarness("Default compose call reminder", { model })
     try {
       await prepareChapterPlanning(harness)
+      synopsisPath = await clearChapterPlanningMaterials(harness)
       const sent = await send(harness, {
         message: "开始构思", proceedMode: "precise", preciseAction: "start_compose", maxModelCalls: undefined,
         noProgressGuardEnabled: false,
       })
-      expect(discussCalls).toHaveLength(24)
-      expect(sent.messages.at(-1)?.content).toContain("预算已耗尽")
-      expect(sent.appendedDraft).toBeUndefined()
+      expect(discussCalls).toHaveLength(27)
+      expect(discussCalls[23]?.context).not.toContain("【讨论轮次提醒】")
+      expect(discussCalls[24]?.context).toContain("已达到 24 次提醒阈值")
+      expect(discussCalls[26]?.context).toContain('"status":"synopsis_written"')
+      expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath)).toBe(composeSynopsis)
+      expect(sent.messages.at(-1)?.content).toContain("已保存核对后的梗概")
+      expect(sent.messages.at(-1)?.content).not.toContain("预算已耗尽")
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
+  it("retains an unfinished draft chunk across the call reminder and saves the exact combined body", async () => {
+    const first = "广播停了。林烬没有上车。\n\n"
+    const second = "他把那张车票留在站台的长椅上。"
+    let calls = 0
+    const model = createPreciseModel({ reply: ({ context }) => {
+      switch (++calls) {
+        case 1: return toolRequest("write_draft")
+        case 2:
+          expect(context).not.toContain("【讨论轮次提醒】")
+          return toolRequest("write_draft", { mode: "chunk", chunkIndex: 0, body: first, done: false })
+        case 3:
+          expect(context).toContain("已达到 2 次提醒阈值")
+          expect(context).toContain('"status":"draft_chunk_accepted"')
+          expect(context).toContain('"nextIndex":1')
+          expect(context).not.toContain('"status":"draft_written"')
+          return toolRequest("write_draft", { mode: "chunk", chunkIndex: 1, body: second, done: true })
+        case 4:
+          expect(context).toContain('"status":"draft_written"')
+          return "两段已合并保存。"
+        default: throw new Error("Unexpected call after complete draft receipt")
+      }
+    } })
+    const harness = await openChapterHarness("Keep partial draft across call reminder", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const sent = await send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose", maxModelCalls: 2 })
+      expect(calls).toBe(4)
+      expect(sent.messages.at(-1)?.content).toContain("两段已合并保存")
+      const saved = sent.appendedDraft!
+      expect(saved?.draftVersionId).toBeTruthy()
+      await harness.container.openProject(harness.workspaceRootRef)
+      const versions = await harness.container.getCurrentRuntime()!.createChapterRevisionService().listDraftVersions(saved.revisionTaskId)
+      expect(versions.versions.filter(({ source }) => source !== "baseline")).toMatchObject([
+        { versionId: saved.draftVersionId, body: first + second },
+      ])
+      expect(await invoke<unknown[]>(harness, "chapter.list", {})).toEqual([])
     } finally {
       await closeHarness(harness)
     }

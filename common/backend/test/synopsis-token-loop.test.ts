@@ -579,15 +579,19 @@ describe("discussion token loop regressions", { timeout: 30_000 }, () => {
     })
   })
 
-  it("does not hard-stop identical todo writes when no-progress guard is off", async () => {
+  it("can finish past the reminder when repeated todo detection is off", async () => {
     let calls = 0
-    await withScript((call) => {
+    await withScript((call, request, options) => {
       calls = call
-      return call === 1 ? tool("todo_write") : tool("todo_write", "invoke", { todos, merge: true })
+      if (call === 1) return tool("todo_write")
+      if (call < 8) return tool("todo_write", "invoke", { todos, merge: true })
+      expect(options?.contextMessages?.some(({ content }) => content.includes("已达到 6 次提醒阈值"))).toBe(true)
+      synopsisConversationStreamHub.setTodos(request.projectId, todos.map((todo) => ({ ...todo, status: "completed" })), Date.now())
+      return { chapterDraftProposal: draft, choices }
     }, async (_harness, send) => {
       const sent = await send({ noProgressGuardEnabled: false, maxModelCalls: 6 })
-      expect(calls).toBeGreaterThanOrEqual(5)
-      expect(sent.messages.at(-1)?.content).toMatch(/调用预算|预算/)
+      expect(calls).toBe(8)
+      expect(sent.appendedDraft?.draftVersionId).toBeTruthy()
     })
   })
 
@@ -851,18 +855,27 @@ describe("discussion token loop regressions", { timeout: 30_000 }, () => {
     })
   })
 
-  it("honors an explicit call budget, grants one final call, and blocks automatic restart", async () => {
+  it("treats an explicit call count as a reminder, not a grace call", async () => {
     let calls = 0
-    await withScript((call, request) => {
+    await withScript((call, request, options) => {
       calls = call
-      synopsisConversationStreamHub.setTodos(request.projectId, todos, Date.now())
-      return tool("memory_write")
+      const context = options?.contextMessages?.map(({ content }) => content).join("\n") ?? ""
+      if (call < 3) expect(context).not.toContain("【讨论轮次提醒】")
+      else expect(context).toContain("已达到 2 次提醒阈值")
+      if (call === 1) return tool("todo_write")
+      if (call <= 3) return tool("todo_write", "invoke", {
+        todos: [{ ...todos[0], content: `核对第${String(call)}条创作线索` }], merge: false,
+      })
+      expect(context).toContain('"status":"todos_updated"')
+      expect(context).toContain("核对第3条创作线索")
+      synopsisConversationStreamHub.setTodos(request.projectId, todos.map((todo) => ({ ...todo, status: "completed" })), Date.now())
+      return { chapterDraftProposal: draft, choices }
     }, async (_harness, send) => {
       const sent = await send({ maxModelCalls: 2 })
-      expect(calls).toBe(3)
+      expect(calls).toBe(4)
+      expect(sent.appendedDraft?.draftVersionId).toBeTruthy()
       expect(sent.autoContinue).toBeUndefined()
-      expect(sent.messages.at(-1)?.content).toContain("调用预算")
-      expect(sent.messages.at(-1)?.todos?.[0]?.status).toBe("in_progress")
+      expect(sent.messages.at(-1)?.content).not.toContain("预算已耗尽")
     })
   })
 
@@ -927,24 +940,29 @@ describe("discussion token loop regressions", { timeout: 30_000 }, () => {
     })
   })
 
-  it("keeps a workflow-created draft reference when the discussion budget runs out", async () => {
+  it("keeps a workflow-created draft reference when discussion finishes past its reminder", async () => {
     let calls = 0
-    await withScript((call) => {
+    await withScript((call, request, options) => {
       calls = call
       if (call === 1) return tool("todo_write")
       if (call === 2) return tool("todo_write", "invoke", { todos, merge: false })
       if (call === 3) return tool("chapter_workflow")
       if (call === 4) return tool("chapter_workflow", "invoke", { userInput: "林烬在雨夜站台找到失踪者留下的信。" })
-      return call === 5 ? tool("memory_write") : tool("memory_write", "invoke", {
+      if (call === 5) return tool("memory_write")
+      if (call <= 25) return tool("memory_write", "invoke", {
         target: "index", markdown: `# 记忆\n\n当前已核对第${String(call)}项线索。`,
       })
+      expect(options?.contextMessages?.some(({ content }) => content.includes("已达到 24 次提醒阈值"))).toBe(true)
+      synopsisConversationStreamHub.setTodos(request.projectId, todos.map((todo) => ({ ...todo, status: "completed" })), Date.now())
+      return { assistantMessage: "草稿已保存，相关线索已核对。", choices }
     }, async (harness, send) => {
       const runtime = harness.container.getCurrentRuntime()
       if (runtime === undefined) throw new Error("Test runtime is not open")
       const settings = await runtime.readSettings()
       await runtime.saveSettings({ ...settings, creationDesk: { ...settings.creationDesk, chapterWorkflowEnabled: true } })
       const sent = await send({ maxModelCalls: 24 })
-      expect(calls).toBe(25)
+      expect(calls).toBe(26)
+      expect(sent.messages.at(-1)?.content).toContain("相关线索已核对")
       expect(sent.appendedDraft?.draftVersionId).toBeTruthy()
       expect(sent.session.draftVersionId).toBe(sent.appendedDraft?.draftVersionId)
       expect(sent.autoContinue).toBeUndefined()
@@ -953,12 +971,14 @@ describe("discussion token loop regressions", { timeout: 30_000 }, () => {
     })
   }, 30_000)
 
-  it("allows the last grace call to deliver a valid draft", async () => {
+  it("allows a valid draft immediately after the reminder", async () => {
     let calls = 0
-    await withScript((call, request) => {
+    await withScript((call, request, options) => {
       calls = call
       synopsisConversationStreamHub.setTodos(request.projectId, todos.map((todo) => ({ ...todo, status: "completed" })), Date.now())
-      return call === 1 ? tool("memory_write") : { chapterDraftProposal: draft, choices }
+      if (call === 1) return tool("memory_write")
+      expect(options?.contextMessages?.some(({ content }) => content.includes("已达到 1 次提醒阈值"))).toBe(true)
+      return { chapterDraftProposal: draft, choices }
     }, async (_harness, send) => {
       const sent = await send({ maxModelCalls: 1, batchProceed: false })
       expect(calls).toBe(2)

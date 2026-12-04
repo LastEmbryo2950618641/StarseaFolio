@@ -130,8 +130,9 @@ type DeletedTurnUndo = Readonly<{
   deletedContextIds: readonly string[]
 }>
 
-export function App({ mobileLayout = false, localManualDrafts = false }: Readonly<{
+export function App({ mobileLayout = false, androidApp = false, localManualDrafts = false }: Readonly<{
   mobileLayout?: boolean
+  androidApp?: boolean
   localManualDrafts?: boolean
 }> = {}): React.JSX.Element {
   const [mobilePane, setMobilePane] = useState<MobileWorkbenchPane>("editor")
@@ -3566,9 +3567,9 @@ export function App({ mobileLayout = false, localManualDrafts = false }: Readonl
       onDiscussion={() => { void openWorkspaceHome() }}
       onChapters={() => { void openChapterPanel() }}
       onDirectory={() => { setMobilePane("files") }}
-      onWritingSettings={() => {
+      {...(androidApp ? {} : { onWritingSettings: () => {
         void openWorkspaceHome().then(() => { useWorkbenchStore.getState().setWritingSettingsOpen(true) })
-      }}
+      } })}
       onTools={() => { setMobilePane("tools") }}
     /> : null}
     {synopsisBudgetWarning === undefined
@@ -3716,6 +3717,7 @@ export function App({ mobileLayout = false, localManualDrafts = false }: Readonl
               workspaceRootRef={project.workspaceRootRef}
             />
           : <EditorArea
+          useMobileNavigation={androidApp && mobileLayout}
           projectId={project.projectId}
           workspaceRootRef={project.workspaceRootRef}
           selectedPath={selectedPath}

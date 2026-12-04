@@ -29,7 +29,7 @@ async function boot(): Promise<void> {
   const { App } = await import("@renderer/app/App.js")
   function WebWorkbench(): React.JSX.Element {
     const mobileLayout = useSyncExternalStore(subscribeViewport, () => mobileViewport.matches)
-    return <App mobileLayout={mobileLayout} localManualDrafts={session.localAndroid === true} />
+    return <App mobileLayout={mobileLayout} androidApp={session.localAndroid === true} localManualDrafts={session.localAndroid === true} />
   }
 
   const root = document.getElementById("root")

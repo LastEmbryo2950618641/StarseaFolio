@@ -136,11 +136,11 @@ describe("ModelConfigurationDialog", () => {
       onSave: vi.fn(),
     }))
 
-    const modelInput = html.match(/<input[^>]+placeholder="输入或选择模型"[^>]*>/u)?.[0]
+    const modelInput = html.match(/<input[^>]+placeholder="手动输入模型名称"[^>]*>/u)?.[0]
     expect(modelInput).toContain('value="manual-model-id"')
-    const listId = modelInput?.match(/list="([^"]+)"/u)?.[1]
-    expect(listId).toBeTruthy()
-    expect(html).toContain(`<datalist id="${listId}">`)
+    expect(html).toMatch(/<button[^>]+aria-label="选择模型"[^>]+aria-haspopup="dialog"[^>]+disabled=""/u)
+    expect(html).toContain('aria-label="重新获取模型列表"')
+    expect(html).not.toContain("<datalist")
     const contextInput = html.match(/<input[^>]+type="number"[^>]*>/u)?.[0]
     expect(contextInput).toContain('value="3000000"')
     expect(contextInput).not.toContain("max=")

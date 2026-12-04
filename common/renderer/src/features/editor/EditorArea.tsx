@@ -64,6 +64,7 @@ function syncChapterEditorWrap(
 }
 
 type Props = Readonly<{
+  useMobileNavigation?: boolean
   selectedPath: string | undefined
   openedDocumentPath: string | undefined
   openedDocuments?: readonly Readonly<{ path: string; dirty: boolean; displayName?: string }>[]
@@ -381,10 +382,12 @@ export function EditorArea(props: Props): React.JSX.Element {
     props.onSave()
   }
 
+  const compactNavigation = props.useMobileNavigation === true
+
   return <section className="editor-area">
-    <div className="editor-tabs">
-      <button type="button" className={mode === "home" ? "active" : ""} onClick={props.onHome}><BookOpenText size={15} /> 创作台</button>
-      {props.onBrowseChapters === undefined
+    {compactNavigation && mode === "home" ? null : <div className="editor-tabs">
+      {compactNavigation ? null : <button type="button" className={mode === "home" ? "active" : ""} onClick={props.onHome}><BookOpenText size={15} /> 创作台</button>}
+      {compactNavigation || props.onBrowseChapters === undefined
         ? null
         : <button
             type="button"
@@ -446,7 +449,7 @@ export function EditorArea(props: Props): React.JSX.Element {
           onClick={() => { void createFirstDraft() }}
         ><FilePlus2 size={14} />{creatingDraft ? "创建中…" : mode === "synopsis" ? "新建草稿" : "新建章节"}</button> : null}
         {mode === "home" ? null : <UiTooltip label="保存"><button aria-label="保存" disabled={saveDisabled} onClick={handleSave}><Save size={15} /></button></UiTooltip>}
-        {props.onToggleRightPanel === undefined ? null : <UiTooltip label={props.rightPanelOpen ? "收起右侧栏" : "展开右侧栏"}>
+        {compactNavigation || props.onToggleRightPanel === undefined ? null : <UiTooltip label={props.rightPanelOpen ? "收起右侧栏" : "展开右侧栏"}>
           <button
             type="button"
             aria-label={props.rightPanelOpen ? "收起右侧栏" : "展开右侧栏"}
@@ -456,7 +459,7 @@ export function EditorArea(props: Props): React.JSX.Element {
           >{props.rightPanelOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}</button>
         </UiTooltip>}
       </div>
-    </div>
+    </div>}
     {props.documentTabNotice === undefined ? null : <div className="editor-document-notice" role="status">{props.documentTabNotice}</div>}
     {createDraftError === undefined ? null : <div className="chapter-revision-error" role="alert">{createDraftError}</div>}
     <div className="editor-document">{documentPane}</div>

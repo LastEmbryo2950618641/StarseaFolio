@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react"
-import { ArrowLeft, ChevronRight, Plus, CheckCircle2, Eye, EyeOff, KeyRound, LoaderCircle, RefreshCw, Server, Trash2 } from "lucide-react"
+import { ArrowLeft, Check, ChevronDown, ChevronRight, Plus, CheckCircle2, Eye, EyeOff, KeyRound, LoaderCircle, RefreshCw, Server, Trash2 } from "lucide-react"
 
 import type { ModelDescriptor, ModelListResult } from "@starseafolio/contracts"
 
@@ -45,6 +45,7 @@ export function ModelConfigurationDialog({ profiles, activeProfileId, onClose, o
   const [selectedId, setSelectedId] = useState(activeProfileId)
   const [showList, setShowList] = useState(true)
   const [showProviderSheet, setShowProviderSheet] = useState(false)
+  const [showCatalogSheet, setShowCatalogSheet] = useState(false)
   const [nextActiveId, setNextActiveId] = useState(activeProfileId)
   const [showApiKey, setShowApiKey] = useState(false)
   const [revealingApiKey, setRevealingApiKey] = useState(false)
@@ -54,7 +55,8 @@ export function ModelConfigurationDialog({ profiles, activeProfileId, onClose, o
   const [catalogs, setCatalogs] = useState<Readonly<Record<string, CatalogState>>>({})
   const selectedProfile = useMemo(() => drafts.find((profile) => profile.id === selectedId) ?? drafts[0], [drafts, selectedId])
   const selectedCatalog = selectedProfile === undefined ? undefined : catalogs[selectedProfile.id]
-  const modelListId = useId()
+  const modelInputId = useId()
+  const hasCatalogModels = selectedCatalog?.status === "success" && selectedCatalog.models.length > 0
   const canLoadCatalog = selectedProfile !== undefined && hasValidBaseUrl(selectedProfile.baseUrl)
     && (selectedProfile.hasApiKey || selectedProfile.apiKey.trim().length > 0)
   const savedKeyPending = selectedProfile !== undefined
@@ -99,14 +101,14 @@ export function ModelConfigurationDialog({ profiles, activeProfileId, onClose, o
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== "Escape" || event.defaultPrevented) return
-      if (showProviderSheet) return
+      if (showProviderSheet || showCatalogSheet) return
       event.preventDefault()
       if (showList) onClose()
       else setShowList(true)
     }
     window.addEventListener("keydown", handleKeyDown)
     return () => { window.removeEventListener("keydown", handleKeyDown) }
-  }, [onClose, showList, showProviderSheet])
+  }, [onClose, showList, showProviderSheet, showCatalogSheet])
 
   useEffect(() => {
     setShowApiKey(false)
@@ -376,18 +378,16 @@ export function ModelConfigurationDialog({ profiles, activeProfileId, onClose, o
                 </UiTooltip>
               </div>
             </label>
-            <label className="model-field">
-              <span>模型<small>{selectedCatalog?.status === "loading" ? "正在获取模型…"
+            <div className="model-field">
+              <span><label htmlFor={modelInputId}>模型</label><small>{selectedCatalog?.status === "loading" ? "正在获取模型…"
                 : selectedCatalog?.status === "error" ? "未能获取模型列表，可手动输入模型名称"
                   : "从服务列表选择，或手动输入模型名称"}</small></span>
               <div className="model-select-input">
-                <input list={modelListId} value={selectedProfile.model} onChange={(event) => { updateSelected({ model: event.target.value }); }} placeholder="输入或选择模型" spellCheck={false} />
-                <datalist id={modelListId}>
-                  {selectedCatalog?.models.map((model) => <option value={model.id} key={model.id} />)}
-                </datalist>
-                <UiTooltip label="重新获取模型列表"><button type="button" aria-label="重新获取模型列表" disabled={!canLoadCatalog || selectedCatalog?.status === "loading"} onClick={() => { void loadModels(selectedProfile).catch(() => {}) }}><RefreshCw size={14} /></button></UiTooltip>
+                <input id={modelInputId} value={selectedProfile.model} onChange={(event) => { updateSelected({ model: event.target.value }); }} placeholder="手动输入模型名称" spellCheck={false} autoComplete="off" />
+                <UiTooltip label="选择模型"><button type="button" aria-label="选择模型" aria-haspopup="dialog" disabled={saving || !hasCatalogModels} onClick={() => { setShowCatalogSheet(true) }}><ChevronDown size={18} /></button></UiTooltip>
+                <UiTooltip label="重新获取模型列表"><button type="button" aria-label="重新获取模型列表" disabled={saving || !canLoadCatalog || selectedCatalog?.status === "loading"} onClick={() => { void loadModels(selectedProfile).catch(() => {}) }}><RefreshCw size={14} /></button></UiTooltip>
               </div>
-            </label>
+            </div>
             <label className="model-field">
               <span>最大上下文<small>该模型单次请求支持的上下文容量，是压缩计算的唯一来源</small></span>
               <input type="number" value={selectedProfile.contextWindowTokens} min={1} step={1} onChange={(event) => { updateSelected({ contextWindowTokens: Number(event.target.value) }); }} />
@@ -419,6 +419,15 @@ export function ModelConfigurationDialog({ profiles, activeProfileId, onClose, o
         <button type="button" className="secondary-command" onClick={() => void save(true)} disabled={saving}>设为当前</button></>}
         <button className="dialog-primary-command" type="button" onClick={() => void save(false)} disabled={saving}>{saving ? "保存中..." : "保存更改"}</button>
       </footer>
+      {showCatalogSheet && selectedProfile !== undefined && hasCatalogModels ? <MobileBottomSheet title="选择模型" name="model-catalog" onClose={() => { setShowCatalogSheet(false) }}>
+        <div className="model-catalog-options">
+          {selectedCatalog.models.map(({ id }) => <button key={id} type="button" className="model-catalog-option" aria-pressed={selectedProfile.model === id}
+            onClick={() => { updateSelected({ model: id }); setShowCatalogSheet(false) }}>
+            <span>{id}</span>
+            {selectedProfile.model === id ? <Check size={18} aria-hidden="true" /> : null}
+          </button>)}
+        </div>
+      </MobileBottomSheet> : null}
       {showProviderSheet ? <MobileBottomSheet title="选择模型厂商" name="model-provider" onClose={() => { setShowProviderSheet(false) }}>
         <div className="model-provider-sheet" data-testid="model-provider-sheet">
           <p className="model-provider-sheet-lead">选择常用厂商自动填充协议与思考/JSON 等差异项；自定义只需填 Key 与地址。</p>

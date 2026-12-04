@@ -1223,7 +1223,6 @@ export class SynopsisConversationService {
           proceedMode,
           chapterAutomation: batchAutomation,
           ...(preciseMode ? { requireComposeConfirmation: true as const } : {}),
-          ...(input.maxModelCalls === undefined ? {} : { maxModelCalls: Math.max(1, input.maxModelCalls - 1) }),
           ...(candidate === undefined ? {} : { publishableDraftLabel: candidate.draftLabel }),
           ...(signals.length === 0 ? {} : { signal: AbortSignal.any(signals) }),
         })
@@ -1416,20 +1415,13 @@ export class SynopsisConversationService {
         pipelineStageAtStart,
         stageAuto(pipelineStageAtStart) ? "running" : "waiting",
       )
-      // A complete chapter can need several writing chunks and one independent review.
-      const defaultComposeCallLimit = readOnlyCompose ? 8 : independentMaterials
+      const defaultComposeCallAdvisory = readOnlyCompose ? 8 : independentMaterials
         && workStyleGateReadyAtStart && volumePlanningGateWasReady ? 24 : undefined
-      const turnCallLimit = input.maxModelCalls ?? defaultComposeCallLimit
-      const remainingCallsAfterRouting = turnCallLimit === undefined ? undefined : turnCallLimit - routingCalls
-      if (remainingCallsAfterRouting !== undefined && remainingCallsAfterRouting <= 0) {
-        throw new SynopsisInvalidStateError("本轮调用预算已用于识别写入范围，尚未写入任何内容。")
-      }
+      const callAdvisoryThreshold = input.maxModelCalls ?? defaultComposeCallAdvisory
       const shouldReviewComposedDraft = fullCompose || (readOnlyCompose && readyDraft !== undefined)
         || automationStep === "chapter_plan"
         || (!readOnlyCompose && !directMaterialEdit && !batchAutomation && !draftReadyAtStart
           && (writeScope === undefined || writeScope.draft === "write"))
-      const reserveStyleReviewCall = shouldReviewComposedDraft && input.model.reviewDraftStyle !== undefined
-        && remainingCallsAfterRouting !== undefined && remainingCallsAfterRouting > 1
       // The synthetic「开始构思」label replaces the user's actual brief. Carry the discussion
       // requirements the user typed before pressing Start into this turn's model history.
       const startComposeRequirements = preciseHostAction === "start_compose"
@@ -1514,9 +1506,7 @@ export class SynopsisConversationService {
         ...(input.signal === undefined ? {} : { signal: input.signal }),
         ...(input.chapterIntent === undefined ? {} : { chapterIntent: input.chapterIntent }),
         ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
-        ...(remainingCallsAfterRouting === undefined ? {} : {
-          maxModelCalls: remainingCallsAfterRouting - (reserveStyleReviewCall ? 1 : 0),
-        }),
+        callAdvisory: { initialCalls: routingCalls, ...(callAdvisoryThreshold === undefined ? {} : { threshold: callAdvisoryThreshold }) },
         ...(input.deadlineMs === undefined ? {} : {
           deadlineMs: Math.max(1, input.deadlineMs - (this.dependencies.now() - routeStartedAt)),
         }),
@@ -1529,7 +1519,6 @@ export class SynopsisConversationService {
             sessionId: session.sessionId, chapterSequence: session.chapterSequence, model: input.model,
             draftVersionId: readyDraft.draftVersionId, draftLabel: readyDraft.draftLabel,
             synopsis: synopsisMarkdown, outline: outlineMarkdown, assistantContent: content, readOnly: true,
-            callBudgetAvailable: remainingCallsAfterRouting === undefined || reserveStyleReviewCall,
             ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
             ...(input.signal === undefined ? {} : { signal: input.signal }),
             ...(input.deadlineMs === undefined ? {} : { deadlineAtMs: routeStartedAt + input.deadlineMs }),
@@ -1542,6 +1531,7 @@ export class SynopsisConversationService {
         await this.dependencies.conversation.appendMessage({
           messageId: this.dependencies.createId(), projectId: input.projectId, sessionId: session.sessionId,
           role: "assistant", content, createdAtMs: nowMs + 1,
+          ...discussThinkingFields(stream, discussResult.reasoningContent),
           ...(stream.toolRuns.length === 0 ? {} : { toolRuns: stream.toolRuns }),
         })
         synopsisConversationStreamHub.complete(input.projectId, this.dependencies.now(), { content })
@@ -2747,9 +2737,6 @@ export class SynopsisConversationService {
           synopsis: synopsisMarkdownAfterWrites,
           outline: outlineMarkdownAfterWrites,
           assistantContent,
-          callBudgetAvailable: remainingCallsAfterRouting === undefined || reserveStyleReviewCall,
-          allowEditSkillFollowUp: remainingCallsAfterRouting === undefined
-            || (reserveStyleReviewCall && (assist.callsRemainingAfterHandoff ?? 0) > 0),
           ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
           ...(input.signal === undefined ? {} : { signal: input.signal }),
           ...(input.deadlineMs === undefined ? {} : { deadlineAtMs: routeStartedAt + input.deadlineMs }),
@@ -2963,17 +2950,13 @@ export class SynopsisConversationService {
       const streamPeek = synopsisConversationStreamHub.peek(input.projectId, session.sessionId)
       const latestMessage = managedConfirmation
         ? (await this.dependencies.conversation.listMessagesForProject(input.projectId)).at(-1) : undefined
-      const persistedThinking = normalizeThinkingDisplayText(
-        assist.reasoningContent ?? (streamPeek.thinking.length === 0 ? undefined : streamPeek.thinking),
-      )
       await this.dependencies.conversation.appendMessage({
         messageId: assistantMessageId,
         projectId: input.projectId,
         sessionId: session.sessionId,
         role: "assistant",
         content: assistantContent,
-        ...(persistedThinking === undefined ? {} : { reasoningContent: persistedThinking }),
-        ...(streamPeek.thinkingRounds.length === 0 ? {} : { thinkingRounds: streamPeek.thinkingRounds }),
+        ...discussThinkingFields(streamPeek, assist.reasoningContent),
         ...(streamPeek.searching.length === 0 ? {} : { searching: streamPeek.searching }),
         ...(streamPeek.editing.length === 0 ? {} : { editing: streamPeek.editing }),
         ...(streamPeek.toolRuns.length === 0 ? {} : { toolRuns: streamPeek.toolRuns }),
@@ -3159,8 +3142,6 @@ export class SynopsisConversationService {
     outline: string
     assistantContent: string
     readOnly?: true
-    callBudgetAvailable: boolean
-    allowEditSkillFollowUp?: boolean
     confirmWrite?: DiscussConfirmationCheckpoint
     presentation?: SynopsisToolContext["presentation"]
     deadlineAtMs?: number
@@ -3205,7 +3186,6 @@ export class SynopsisConversationService {
     try {
       if (cancelled()) throw new SynopsisSendCancelledError()
       if (input.model.reviewDraftStyle === undefined) return fail("当前模型适配器不支持独立审核")
-      if (!input.callBudgetAvailable) return fail("本轮模型调用预算不足")
       if (remainingMs !== undefined && remainingMs <= 0) return fail("本轮执行时间已用尽")
       run = start("load_skill", { skillId: args.skillId })
       const skill = await this.dependencies.prompts.loadSkill(args.skillId)
@@ -3230,7 +3210,7 @@ export class SynopsisConversationService {
           }),
         },
         readOnly: input.readOnly === true,
-        ...(input.readOnly !== true && input.allowEditSkillFollowUp === true ? {
+        ...(input.readOnly !== true ? {
           loadEditSkills: async (ids) => Promise.all(ids.map(async (skillId) => {
             signal.throwIfAborted()
             const skillRun = start("load_skill", { skillId, draftVersionId: input.draftVersionId })
@@ -3823,7 +3803,9 @@ export class SynopsisConversationService {
     confirmStage?: DiscussConfirmationCheckpoint
     confirmWrite?: DiscussConfirmationCheckpoint
     signal?: AbortSignal
+    /** Hard budget for bounded internal operations only. */
     maxModelCalls?: number
+    callAdvisory?: Readonly<{ threshold?: number; initialCalls: number }>
     deadlineMs?: number
     composeText?: boolean
     refreshChoicesOnly?: boolean
@@ -3865,7 +3847,6 @@ export class SynopsisConversationService {
     continueTurn?: boolean
     autoContinueBlocked?: boolean
     requestDraftStyleReview?: true
-    callsRemainingAfterHandoff?: number
     choices?: SynopsisConversationSendResult["messages"][number]["choices"]
     goalProposals?: readonly Readonly<{ payload: GoalProposalPayload; reason?: string }>[]
     stagingDelta?: Readonly<{
@@ -3977,10 +3958,9 @@ export class SynopsisConversationService {
     const deadlineAtMs = wallLimitMs === undefined ? Number.MAX_SAFE_INTEGER : nowMs + wallLimitMs
     const maxRetrievalRounds = settings?.execution.maxRetrievalRounds
       ?? defaultProjectSettings.execution.maxRetrievalRounds
-    // Ordinary discussion has an advisory threshold, not a call deadline.
-    // Explicit caps are still used by bounded internal operations (e.g. setup questions).
-    const maxModelCalls = Math.max(1, input.maxModelCalls ?? (maxRetrievalRounds + 3))
+    const advisoryThreshold = Math.max(1, input.callAdvisory?.threshold ?? input.maxModelCalls ?? (maxRetrievalRounds + 3))
     const hasExplicitCallLimit = input.maxModelCalls !== undefined
+    const maxModelCalls = Math.max(1, input.maxModelCalls ?? Number.MAX_SAFE_INTEGER)
     let catalog = await this.dependencies.catalog.createSnapshot({
       snapshotId: this.dependencies.createId(),
       projectId: input.projectId,
@@ -4134,7 +4114,8 @@ export class SynopsisConversationService {
     let sendCompactedEstimate: number | undefined
     const contextId = this.dependencies.createId()
     let retrievalGaps: TurnRetrievalGap[] = []
-    let remainingCalls = hasExplicitCallLimit ? maxModelCalls : Number.MAX_SAFE_INTEGER
+    let remainingCalls = maxModelCalls
+    let turnModelCalls = input.callAdvisory?.initialCalls ?? 0
     let retrievalRounds = 0
     let budgetGraceUsed = false
     let consecutiveTodoWrites = 0
@@ -4829,6 +4810,13 @@ export class SynopsisConversationService {
           content: synopsisToolCatalog(visibleToolCallbacks, foldsApplied > 0 ? DISCUSS_ARCHIVE_NOTICE : undefined),
         },
         ...archiveResults,
+        ...(!hasExplicitCallLimit && turnModelCalls >= advisoryThreshold ? [{
+          messageId: this.dependencies.createId(),
+          sequence: storedContext.length,
+          role: "system" as const,
+          kind: "phase_instruction" as const,
+          content: renderRuntimePrompt("discuss-repairs", "call-advisory", { threshold: advisoryThreshold }),
+        }] : []),
         ...(input.startComposeRequirements === undefined || input.startComposeRequirements.length === 0
           ? []
           : [{
@@ -5275,7 +5263,8 @@ export class SynopsisConversationService {
           if (error instanceof SynopsisInvalidStateError && message.includes("模型未返回有效的讨论文本")
             && missingArtifactRetries < 2 && remainingCalls > 1) {
             missingArtifactRetries += 1
-            remainingCalls -= 1
+            turnModelCalls += 1
+            if (hasExplicitCallLimit) remainingCalls -= 1
             await noteDiscussBlock("missing_artifact", "请直接输出纯文本讨论回复。")
             attempt += 1
             continue
@@ -5284,7 +5273,8 @@ export class SynopsisConversationService {
             await recordStepOutcome("model_contract", message)
             if (missingArtifactRetries < 2 && remainingCalls > 1) {
               missingArtifactRetries += 1
-              remainingCalls -= 1
+              turnModelCalls += 1
+              if (hasExplicitCallLimit) remainingCalls -= 1
               await noteDiscussBlock("phase_contract", discussPhaseContractRepairHint(error))
               attempt += 1
               continue
@@ -5293,7 +5283,8 @@ export class SynopsisConversationService {
           if (error instanceof ComposeProtocolError && !message.includes("未授权")
             && textProtocolRetries < 1 && remainingCalls > 1) {
             textProtocolRetries += 1
-            remainingCalls -= 1
+            turnModelCalls += 1
+            if (hasExplicitCallLimit) remainingCalls -= 1
             await noteDiscussBlock(
               "text_protocol",
               `${message} 查证资料使用原生 request_read，参数为 {"reads":[...]}。章节文件操作以本轮工具目录为准。使用 <tool-request> 文本块时，每行一个字段，用半角冒号，name 和 action 值不加引号，arguments 为单行 JSON。`,
@@ -5339,7 +5330,9 @@ export class SynopsisConversationService {
           issues: (execution.schemaRepairs ?? []).map((item, index) => `${String(index + 1)}. ${item}`).join("\n"),
         }))
       }
-      remainingCalls = Math.max(0, remainingCalls - Math.max(1, execution.usage.modelCalls ?? 1))
+      const modelCalls = Math.max(1, execution.usage.modelCalls ?? 1)
+      turnModelCalls += modelCalls
+      if (hasExplicitCallLimit) remainingCalls = Math.max(0, remainingCalls - modelCalls)
       synopsisConversationStreamHub.addUsage(input.projectId, {
         inputTokens: execution.usage.inputTokens,
         outputTokens: execution.usage.outputTokens,
@@ -5359,7 +5352,7 @@ export class SynopsisConversationService {
           projectId: input.projectId, usage: cumulativeUsage, updatedAtMs: this.dependencies.now(),
         })
       }
-      latestBudgetAdvisory = recordSynopsisModelCall(input.projectId, maxModelCalls) ?? latestBudgetAdvisory
+      latestBudgetAdvisory = recordSynopsisModelCall(input.projectId, advisoryThreshold) ?? latestBudgetAdvisory
       const parsedResult = phaseResultEnvelopeSchema.parse(execution.result)
       const strippedByGate = consumeDiscussToolExclusiveStrip() ?? []
       await recordStepOutcome("model_contract", strippedByGate.length > 0
@@ -6317,7 +6310,7 @@ export class SynopsisConversationService {
         return finalizeDiscussReturn(input.projectId, latestBudgetAdvisory, {
           content: finalAssistantMessage,
           ...(autoContinueBlocked ? { autoContinueBlocked: true } : {}),
-          ...(requestDraftStyleReview ? { requestDraftStyleReview: true as const, callsRemainingAfterHandoff: remainingCalls } : {}),
+          ...(requestDraftStyleReview ? { requestDraftStyleReview: true as const } : {}),
           availableProseStylePaths,
           availableDescriptionRulePaths,
           availableNovelMajorCategoryRulePaths,
@@ -8931,6 +8924,14 @@ function createAssistBudget(maxCalls: number, deadlineAtMs: number) {
   }
 }
 
+function discussThinkingFields(stream: SynopsisConversationStreamSnapshot, finalThinking?: string) {
+  const reasoningContent = normalizeThinkingDisplayText(finalThinking ?? stream.thinking)
+  return {
+    ...(reasoningContent === undefined ? {} : { reasoningContent }),
+    ...(stream.thinkingRounds.length === 0 ? {} : { thinkingRounds: stream.thinkingRounds }),
+  }
+}
+
 function finalizeDiscussReturn(
   projectId: ProjectId,
   latest: SynopsisConversationBudgetAdvisory | undefined,
@@ -8938,7 +8939,6 @@ function finalizeDiscussReturn(
     content: string
     autoContinueBlocked?: boolean
     requestDraftStyleReview?: true
-    callsRemainingAfterHandoff?: number
     appendedDraft?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
     reusedDraft?: Readonly<{ versionId: string; label: string }>
     reasoningContent?: string
