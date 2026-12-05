@@ -43,6 +43,12 @@ export type WorkspaceValidationReport = Readonly<{
   baseRulesDigest: string
 }>
 
+export class WorkspaceVersionConflictError extends Error {
+  constructor(readonly path: string, readonly currentDigest: string | null) {
+    super(`文件底稿已变化：${path}。未写入；请重新读取当前版本再修改。`)
+  }
+}
+
 export interface WorkspacePort {
   createLayout(workspaceRootRef: string, defaults: WorkspaceDefaultDocuments): Promise<WorkspaceValidationReport>
   /**
@@ -55,7 +61,7 @@ export interface WorkspacePort {
   readMarkdown(workspaceRootRef: string, relativePath: string): Promise<string>
   /** Character files can only be written through field operations. */
   updateCharacter?(workspaceRootRef: string, update: CharacterUpdate): Promise<string>
-  saveUserMarkdown(workspaceRootRef: string, relativePath: string, content: string, createOnly?: boolean): Promise<void>
+  saveUserMarkdown(workspaceRootRef: string, relativePath: string, content: string, createOnly?: boolean, expectedDigest?: string): Promise<void>
   /** Write a platform-owned prompt mirror, bypassing user read-only rules. */
   savePromptMirror?(workspaceRootRef: string, relativePath: string, content: string): Promise<void>
   createUserDirectory(workspaceRootRef: string, relativePath: string): Promise<void>
@@ -77,7 +83,8 @@ export interface WorkspacePort {
     toFolderName: string,
   ): Promise<void>
   listVolumeFolderNames(workspaceRootRef: string): Promise<readonly string[]>
-  saveSynopsisMarkdown(workspaceRootRef: string, relativePath: string, content: string): Promise<void>
+  /** A digest compares the exact observed version; null requires a previously absent file. */
+  saveSynopsisMarkdown(workspaceRootRef: string, relativePath: string, content: string, expectedDigest?: string | null): Promise<void>
   removeSynopsisMarkdown(workspaceRootRef: string, relativePath: string): Promise<void>
   publishChapter(workspaceRootRef: string, relativePath: string, content: string): Promise<void>
   /**

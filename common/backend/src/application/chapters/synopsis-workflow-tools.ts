@@ -7,9 +7,10 @@ import type {
 } from "@starseafolio/contracts"
 import { characterUpdateSchema, conversationArchiveQuerySchema, type CharacterUpdate } from "@starseafolio/contracts"
 import { listPlatformSkills, resolveSkillDefinition } from "@starseafolio/prompt-contracts"
-import { digest } from "../../core/index.js"
+import { digest, isWorkDescriptionRulePath, WORK_DESCRIPTION_RULES_DIR } from "../../core/index.js"
 import { renderRuntimePrompt } from "../../core/runtime-prompt.js"
 import { ChapterPatchError, normalizeNewlines } from "./chapter-file-tools-port.js"
+import { WorkspaceVersionConflictError } from "../workspace/ports/workspace-port.js"
 import type { AIModelPort } from "../turns/ports/ai-model-port.js"
 import type { SynopsisBashResult } from "./synopsis-host-bash.js"
 
@@ -152,7 +153,8 @@ export type SynopsisWriteSynopsisInput = SynopsisToolContext & Readonly<{
   ops?: readonly SynopsisEditDraftOp[]
   baseDigest?: string
 }>
-export type SynopsisWriteSynopsisResult = Readonly<{ markdown: string; charCount: number }>
+type SavedPlanningReceipt = Readonly<{ persisted: true; path: string; baseDigest: string }>
+export type SynopsisWriteSynopsisResult = Readonly<{ markdown: string; charCount: number }> & Partial<SavedPlanningReceipt>
 export type SynopsisWriteOutlineInput = SynopsisToolContext & Readonly<{
   mode?: "full" | "patch"
   markdown?: string
@@ -165,7 +167,7 @@ export type SynopsisWriteOutlineResult = Readonly<{
   ops?: readonly SynopsisEditDraftOp[]
   baseDigest?: string
   charCount?: number
-}>
+}> & Partial<SavedPlanningReceipt>
 export type SynopsisWriteDraftInput = SynopsisToolContext & Readonly<{
   body: string
   heading?: string
@@ -202,6 +204,13 @@ type SynopsisChapterFile = Readonly<{
 }>
 
 export type SynopsisWorkflowToolCallbacks = Readonly<{
+  /** Separate from the chapter paths: creation grants apply only to direct-child book Markdown. */
+  bookFiles?: Readonly<{
+    paths: readonly string[]
+    read: (path: string, signal?: AbortSignal) => Promise<{ content: string; baseDigest: string; exists: true }>
+    create: (path: string, content: string, signal?: AbortSignal) => Promise<{ baseDigest: string }>
+    edit: (path: string, baseDigest: string, ops: readonly SynopsisEditDraftOp[], signal?: AbortSignal) => Promise<{ baseDigest: string }>
+  }>
   chapterFiles?: readonly SynopsisChapterFile[]
   readChapterFile?: (input: SynopsisToolContext & { kind: SynopsisChapterFile["kind"] }) => Promise<{
     content: string
@@ -286,7 +295,7 @@ export type SynopsisDraftReference = Readonly<{
 
 const protocol = "synopsis-tools-v1"
 export const DESCRIBE_REQUIRED_MESSAGE = renderRuntimePrompt("discuss-tools", "describe-required")
-const chapterFilePathParameter = "必填。逐字使用当前章工具目录中为该操作公开的 path。"
+const chapterFilePathParameter = "使用该工具 files 或 book 中公开的路径。新建仅限公布的 createDirectory 下直接子级 .md。"
 const descriptions = {
   read_file: {
     parameters: { path: chapterFilePathParameter },
@@ -296,7 +305,7 @@ const descriptions = {
     parameters: {
       path: chapterFilePathParameter,
       content: "必填。完整的梗概、细纲或草稿 Markdown，草稿分块时只提交当次新增正文。",
-      mode: "默认 full。仅草稿支持 chunk 分块模式。",
+      mode: "章节默认 full。仅草稿支持 chunk 分块；单书目录只能用 create 新建。",
       chunkIndex: "仅 chunk 模式使用，从 0 开始依次递增。",
       done: "仅 chunk 模式使用，最后一块设为 true。",
     },
@@ -471,7 +480,7 @@ function callbackForTool(
 
 export function isSynopsisToolAvailable(name: SynopsisToolName, callbacks: SynopsisWorkflowToolCallbacks): boolean {
   return isChapterFileTool(name)
-    ? chapterFilesForTool(name, callbacks).length > 0
+    ? callbacks.bookFiles !== undefined || chapterFilesForTool(name, callbacks).length > 0
     : callbackForTool(name, callbacks) !== undefined
 }
 
@@ -481,14 +490,17 @@ const chapterFileToolLabels = {
   edit_file: "精确编辑章节文件",
 } as const
 
-export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, archiveNotice?: string): string {
+export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, archiveNotice?: string, nativeOnly = false): string {
   const chapterFileTools = (["read_file", "write_file", "edit_file"] as const).flatMap((name) => {
     const files = chapterFilesForTool(name, callbacks)
-    if (files.length === 0) return []
+    if (files.length === 0 && callbacks.bookFiles === undefined) return []
     const { parameters, writingGuide } = descriptions[name]
-    return [{ name, displayName: chapterFileToolLabels[name], definition: writingGuide, parameters, files }]
+    return [{ name, displayName: chapterFileToolLabels[name], definition: writingGuide, parameters, files,
+      ...(callbacks.bookFiles === undefined ? {} : { book: name === "write_file"
+        ? { createDirectory: WORK_DESCRIPTION_RULES_DIR, mode: "create", directChildExtension: ".md", overwrite: false }
+        : { paths: callbacks.bookFiles.paths, ...(name === "edit_file" ? { requiresBaseDigest: true } : {}) } }) }]
   })
-  const instruction = renderRuntimePrompt("discuss-tools", "catalog-instruction")
+  const instruction = renderRuntimePrompt("discuss-tools", nativeOnly ? "author-catalog" : "catalog-instruction")
   return JSON.stringify({
     protocol,
     instruction: chapterFileTools.length === 0 ? instruction
@@ -651,7 +663,8 @@ function planningWriteArguments(raw: string | undefined): Omit<SynopsisWriteOutl
       ...(args.baseDigest === undefined ? {} : { baseDigest: requiredText(args, "baseDigest") }),
     }
   }
-  return { mode, markdown: requiredMarkdownBody(args, "markdown") }
+  return { mode, markdown: requiredMarkdownBody(args, "markdown"),
+    ...(args.baseDigest === undefined ? {} : { baseDigest: requiredText(args, "baseDigest") }) }
 }
 
 function requiredBoolean(args: Record<string, unknown>, key: string): boolean {
@@ -789,9 +802,9 @@ export function chapterPatchFailureResult(
   const file = patch?.path !== undefined
     ? callbacks.chapterFiles?.find((entry) => entry.path === patch.path)
     : callbacks.chapterFiles?.find((entry) => entry.kind === patch?.target)
-  const read = file !== undefined && chapterFilesForTool("read_file", callbacks).includes(file)
-    ? { name: "read_file", arguments: { path: file.path } }
-    : undefined
+  const readablePath = file !== undefined && chapterFilesForTool("read_file", callbacks).includes(file) ? file.path
+    : patch?.path !== undefined && callbacks.bookFiles?.paths.includes(patch.path) ? patch.path : undefined
+  const read = readablePath === undefined ? undefined : { name: "read_file", arguments: { path: readablePath } }
   const fullWrite = file !== undefined && chapterFilesForTool("write_file", callbacks).includes(file)
     ? { name: "write_file", arguments: { path: file.path }, contentParameter: "content" }
     : undefined
@@ -851,6 +864,22 @@ export async function executeSynopsisTool(input: Readonly<{
       const args = parseArguments(request.arguments, Object.keys(descriptions[request.name].parameters))
       if (typeof args.path !== "string" || args.path.trim().length === 0) throw new Error("path 必须为非空字符串")
       path = args.path
+      const book = callbacks.bookFiles
+      if (book !== undefined && path === path.trim() && !path.includes("\\") && isWorkDescriptionRulePath(path)) {
+        if (request.name === "write_file") {
+          if (args.mode !== "create" || args.chunkIndex !== undefined || args.done !== undefined) {
+            return { ...envelope, path, status: "error", code: "create_mode_required", message: "本作品描写仅用 mode=create 新建；已有文件请读取后用 edit_file 和 baseDigest 编辑。" }
+          }
+          const content = requiredRawBody(args, "content")
+          if (!(await authorize())) return { ...refused, path }
+          return { ...envelope, path, status: "file_written", result: await book.create(path, content, context.signal) }
+        }
+        if (!book.paths.includes(path)) return { ...envelope, path, status: "error", code: "file_not_allowed", message: "此文件不在当前单书目录中；请核对路径。" }
+        if (request.name === "read_file") return { ...envelope, path, status: "file_read", result: await book.read(path, context.signal) }
+        const base = requiredText(args, "baseDigest"), ops = requiredDraftEditOps(args.ops)
+        if (!(await authorize())) return { ...refused, path }
+        return { ...envelope, path, status: "file_edited", result: await book.edit(path, base, ops, context.signal) }
+      }
       const file = chapterFilesForTool(request.name, callbacks).find((item) => item.path === path)
       if (file === undefined) {
         return { ...envelope, path, status: "error", code: "file_not_allowed", message: "当前章工具目录未授权对此路径执行该操作" }
@@ -1092,6 +1121,11 @@ export async function executeSynopsisTool(input: Readonly<{
   } catch (error) {
     context.signal?.throwIfAborted()
     const errorMessage = error instanceof Error ? error.message : String(error)
+    if (error instanceof WorkspaceVersionConflictError) {
+      return { ...envelope, path: error.path, status: "error", code: "base_digest_mismatch", message: errorMessage,
+        ...(error.currentDigest === null ? {} : { baseDigest: error.currentDigest }),
+        recovery: { read: { name: "read_file", arguments: { path: error.path } } } }
+    }
     if (error instanceof ChapterPatchError) {
       const { code, ...details } = error.details
       return chapterPatchFailureResult(request, context, callbacks, { code, message: errorMessage }, details)

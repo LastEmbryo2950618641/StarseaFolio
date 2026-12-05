@@ -40,6 +40,9 @@ import {
   isFolioHostInventoryEntry,
   isRetiredChapterBodyMarkdownPath,
   isSharedPresentationPath,
+  isWorkDescriptionRulePath,
+  assertWorkDescriptionWriteBatch,
+  WORK_DESCRIPTION_RULES_DIR,
   isChapterPlanningMarkdownPath,
   isVolumeDirectoryPath,
   normalizeWorkspacePath,
@@ -56,6 +59,16 @@ import type {
   WorkspaceValidationReport,
 } from "../../application/index.js"
 
+import { WorkspaceVersionConflictError } from "../../application/workspace/ports/workspace-port.js"
+
+// Share locks with manual saves: per planning file, or per overlay directory for its slot count.
+const markdownWrites = new Map<string, Promise<void>>()
+async function withMarkdownWrite(key: string, action: () => Promise<void>): Promise<void> {
+  const canonical = process.platform === "win32" ? key.toLowerCase() : key
+  const saving = (markdownWrites.get(canonical) ?? Promise.resolve()).catch(() => undefined).then(action)
+  markdownWrites.set(canonical, saving)
+  try { await saving } finally { if (markdownWrites.get(canonical) === saving) markdownWrites.delete(canonical) }
+}
 const BATCH_VOLUME_GUIDE_RESOURCE = "resources/v1/guides/batch-volume-deduction-plan.md"
 const CHARACTER_GUIDE_RESOURCE = "resources/v1/guides/character-profiles.md"
 const WORK_STYLE_SEED_RESOURCE = "resources/v1/workspace/work-style-seed.md"
@@ -358,7 +371,7 @@ export class NodeWorkspaceAdapter implements WorkspacePort {
     return readFile(path, "utf8")
   }
 
-  public async saveUserMarkdown(workspaceRootRef: string, relativePath: string, content: string, createOnly = false): Promise<void> {
+  public async saveUserMarkdown(workspaceRootRef: string, relativePath: string, content: string, createOnly = false, expectedDigest?: string): Promise<void> {
     const root = await this.documentRoot(workspaceRootRef, relativePath)
     const normalized = createOnly ? assertUserCanCreateMarkdown(relativePath) : assertWorkspaceMutationAllowed(relativePath, "file", "user")
     if (normalized === "设定集/作品简介.md" && content.replace(/^\s*#\s*作品简介\s*/u, "").trim().length > 300) {
@@ -367,12 +380,40 @@ export class NodeWorkspaceAdapter implements WorkspacePort {
     const path = resolveInside(root, normalized)
     await assertParentChainContainsNoLinks(root, path)
     await mkdir(resolve(path, ".."), { recursive: true })
-    try {
-      await writeFile(path, content, { encoding: "utf8", flag: createOnly ? "wx" : "w" })
-    } catch (error) {
-      if (createOnly && isAlreadyExistsError(error)) throw new Error(`文件已存在：${normalized}`)
-      throw error
+    const save = async () => {
+      if (!createOnly) {
+        try { await resolveExistingInside(root, normalized) } catch (error) {
+          if (expectedDigest !== undefined || !isNotFoundError(error)) throw error
+          // realpath also reports ENOENT for a dangling link; do not follow it.
+          if ((await lstat(path).catch((e: unknown) => { if (!isNotFoundError(e)) throw e }))?.isSymbolicLink()) throw new Error("不能写入符号链接")
+        }
+      }
+      try {
+        await writeFile(path, content, { encoding: "utf8", flag: createOnly ? "wx" : "w" })
+      } catch (error) {
+        if (createOnly && isAlreadyExistsError(error)) throw new Error(`文件已存在：${normalized}`)
+        throw error
+      }
     }
+    if (!isWorkDescriptionRulePath(normalized)) {
+      if (expectedDigest !== undefined) throw new Error("此路径不支持单书规则版本检查")
+      return isChapterPlanningMarkdownPath(normalized) ? withMarkdownWrite(path, save) : save()
+    }
+    const key = resolve(root, WORK_DESCRIPTION_RULES_DIR)
+    return withMarkdownWrite(key, async () => {
+      // Manual editor saves use the same lock as agent edits. A stale tool read cannot overwrite them.
+      if (createOnly || expectedDigest !== undefined) {
+        const entries = await readdir(key, { withFileTypes: true })
+        assertWorkDescriptionWriteBatch({ existingPaths: entries.filter(e => e.isFile()).map(e => `${WORK_DESCRIPTION_RULES_DIR}/${e.name}`),
+          writes: [{ relativePath: normalized, markdown: content }] })
+      }
+      if (expectedDigest !== undefined) {
+        const current = await readFile(await resolveExistingInside(root, normalized), "utf8")
+        const currentDigest = digest(current)
+        if (currentDigest !== expectedDigest) throw new WorkspaceVersionConflictError(normalized, currentDigest)
+      }
+      await save()
+    })
   }
 
   /** Platform-owned prompt mirror: bypass user read-only rules, still validate path shape. */
@@ -549,16 +590,24 @@ export class NodeWorkspaceAdapter implements WorkspacePort {
     await rename(fromPath, toPath)
   }
 
-  public async saveSynopsisMarkdown(workspaceRootRef: string, relativePath: string, content: string): Promise<void> {
+  public async saveSynopsisMarkdown(workspaceRootRef: string, relativePath: string, content: string, expectedDigest?: string | null): Promise<void> {
     const root = await realpath(resolve(workspaceRootRef))
     const normalized = assertWorkspaceMutationAllowed(relativePath, "file", "platform")
     if (!isChapterPlanningMarkdownPath(normalized)) {
       throw new Error(`Only synopsis/outline markdown paths can be saved through synopsis workflow: ${normalized}`)
     }
     const path = resolveInside(root, normalized)
-    await assertParentChainContainsNoLinks(root, path)
-    await this.ensureVolumeParentDirectory(root, normalized)
-    await writeFile(path, content, { encoding: "utf8" })
+    await withMarkdownWrite(path, async () => {
+      await assertParentChainContainsNoLinks(root, path)
+      await this.ensureVolumeParentDirectory(root, normalized)
+      const stat = await lstat(path).catch((error: unknown) => { if (!isNotFoundError(error)) throw error })
+      if (stat && (!stat.isFile() || stat.isSymbolicLink())) throw new Error("章节规划必须为普通文件，禁止链接")
+      if (expectedDigest !== undefined) {
+        const current = stat ? digest(await readFile(path, "utf8")) : null
+        if (current !== expectedDigest) throw new WorkspaceVersionConflictError(normalized, current)
+      }
+      await writeFile(path, content, { encoding: "utf8", flag: expectedDigest === null ? "wx" : "w" })
+    })
   }
 
   public async removeSynopsisMarkdown(workspaceRootRef: string, relativePath: string): Promise<void> {

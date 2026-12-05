@@ -8,7 +8,7 @@ import type { AIModelPort } from "../src/application/turns/ports/ai-model-port.j
 import { synopsisConversationStreamHub } from "../src/application/chapters/synopsis-conversation-stream-hub.js"
 import { digest } from "../src/core/index.js"
 import { FakeAiModelAdapter } from "../src/infrastructure/models/fake-ai-model-adapter.js"
-import { openChapterHarness, prepareChapterPlanning, seedCommittedChapter, type ChapterHarness } from "./helpers/chapter-coordination-harness.js"
+import { listFirstChapter, openChapterHarness, prepareChapterPlanning, seedCommittedChapter, type ChapterHarness } from "./helpers/chapter-coordination-harness.js"
 import { textFixtureModel } from "./helpers/discuss-fixture-text.js"
 
 const synopsis = "# 第一章 雨夜旧站台\n\n林烬听见即将发车的广播，带着车票上了末班车。"
@@ -44,16 +44,235 @@ function modelReply(request: Parameters<Execute>[0], fields: Record<string, unkn
   synopsisConversationStreamHub.setTodos(request.projectId, [
     { id: "write", content: "核对用户本轮要求", status: "completed" },
   ], Date.now())
+  return nativeReply(request, { choices, ...fields })
+}
+
+// Mirrors the adapter boundary: no Todo side effects, legacy proposals, or invented receipts.
+function nativeReply(request: Parameters<Execute>[0], fields: Record<string, unknown>) {
   return {
     result: {
       schemaVersion: 1, envelopeId: request.envelopeId, contextId: request.contextId, phase: request.phase,
       outcome: "continue", requestedReads: [], citedReadIds: [], producedArtifactIds: [],
       decisionRecordIds: [], unresolvedDependencies: [], reason: "Fixture", selfReview: "Fixture",
-      artifact: { assistantMessage: "已处理本章请求。", finalSelfReview: "Fixture", choices, ...fields },
+      artifact: { assistantMessage: "讨论回复", finalSelfReview: "Fixture", ...fields },
     },
     usage: { inputTokens: 20, outputTokens: 10, latencyMs: 0, modelCalls: 1 },
   } satisfies Awaited<ReturnType<Execute>>
 }
+
+function nativeTool(request: Parameters<Execute>[0], name: string, args?: object) {
+  return nativeReply(request, { toolRequest: args === undefined ? { name, action: "describe" }
+    : { name, action: "invoke", arguments: JSON.stringify(args) } })
+}
+
+function toolReceipts(options: Parameters<Execute>[1]) {
+  return (options?.contextMessages ?? []).flatMap(({ role, content }) => {
+    if (role !== "system") return []
+    try {
+      const r = JSON.parse(content)
+      return r?.protocol === "synopsis-tools-v1" && typeof r.name === "string" && typeof r.status === "string" ? [r] : []
+    } catch { return [] }
+  })
+}
+
+async function currentSession(harness: ChapterHarness) {
+  const listed = await harness.facade.handle({ protocolVersion: PROTOCOL_VERSION, requestId: randomUUID(), method: "synopsis.conversation.list",
+    payload: { projectId: harness.projectId, workspaceRootRef: harness.workspaceRootRef } })
+  if (!listed.ok) throw new Error(listed.error.message)
+  return (listed.data as SynopsisConversationSendResult).session
+}
+
+describe("ordinary author agent", () => {
+  it.each(["synopsis", "outline"] as const)("persists only the requested %s before giving the model its receipt", async (kind) => {
+    const fake = new FakeAiModelAdapter(randomUUID)
+    const name = `write_${kind}`
+    const next = kind === "synopsis" ? synopsis : outline
+    let path = "", calls = 0
+    const model: AIModelPort = {
+      info: fake.info,
+      async classifyDiscussTurn() { throw new Error("Ordinary text must go straight to the author agent") },
+      async execute(request, options) {
+        if (request.phase !== "synopsis_discuss") return fake.execute(request, options)
+        const last = toolReceipts(options).at(-1)
+        switch (++calls) {
+          case 1: return nativeTool(request, name)
+          case 2:
+            expect(last).toMatchObject({ name, status: "described" })
+            return nativeTool(request, name, { mode: "full", markdown: next })
+          case 3:
+            expect(last).toMatchObject({ name, status: `${kind}_written` })
+            // Independent filesystem and session reads BEFORE the model can request read_file or finish.
+            expect(await harness.workspace.readMarkdown(harness.workspaceRootRef, path)).toBe(next)
+            expect(last.result).toMatchObject({ path, persisted: true, baseDigest: digest(next) })
+            expect(await currentSession(harness)).toMatchObject(kind === "synopsis"
+              ? { lastAgentDigest: digest(next), synopsisContentState: "ai_written" }
+              : { lastOutlineAgentDigest: digest(next), outlineContentState: "ai_written" })
+            return nativeTool(request, "read_file", { path })
+          case 4:
+            expect(last).toMatchObject({ name: "read_file", path, status: "file_read", result: { content: next, baseDigest: digest(next) } })
+            return nativeReply(request, { assistantMessage: "已核对保存结果。" })
+          default: throw new Error("Unexpected planning round: " + calls)
+        }
+      },
+    }
+    const harness = await openChapterHarness("Native planning receipt", { model })
+    try {
+      await seedCommittedChapter(harness)
+      const official = await listFirstChapter(harness.facade, harness.projectId, harness.workspaceRootRef)
+      const revisions = harness.container.getCurrentRuntime()!.createChapterRevisionService()
+      const draft = await revisions.startForChapterSequence({ projectId: harness.projectId, workspaceRootRef: harness.workspaceRootRef,
+        chapterSequence: 1, heading: "雨夜旧站台", body: "手稿里，售票员把车钥匙放进左边的抽屉。", source: "manual", workingDraftOnly: true })
+      const focus = await harness.facade.handle({ protocolVersion: PROTOCOL_VERSION, requestId: randomUUID(), method: "synopsis.conversation.setFocus",
+        payload: { projectId: harness.projectId, workspaceRootRef: harness.workspaceRootRef, chapterSequence: 1, focusKind: "chapter_body" } })
+      if (!focus.ok) throw new Error(focus.error.message)
+      const before = await currentSession(harness)
+      const synopsisPath = before.synopsisPath, outlinePath = synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")
+      path = kind === "synopsis" ? synopsisPath : outlinePath
+      const other = kind === "synopsis" ? outlinePath : synopsisPath
+      const read = (p: string) => harness.workspace.readMarkdown(harness.workspaceRootRef, p)
+      const [otherBefore, officialBefore, draftsBefore] = await Promise.all([read(other), read(official.publishPath), revisions.listDraftVersions(draft.revisionTaskId)])
+      expect(await read(path)).not.toBe(next)
+      const response = await send(harness, kind === "synopsis" ? "梗概里让他赶上末班车，其余照旧。" : "只把细纲的收尾换成车窗前的一幕。")
+      if (!response.ok) throw new Error(response.error.message)
+      expect(calls).toBe(4)
+      const data = response.data as SynopsisConversationSendResult
+      expect(data.session).toMatchObject({ sessionId: before.sessionId, chapterSequence: 1, focusKind: before.focusKind, synopsisPath })
+      expect(data.appendedDraft).toBeUndefined()
+      expect(await read(path)).toBe(next)
+      expect(await read(other)).toBe(otherBefore)
+      expect(await read(official.publishPath)).toBe(officialBefore)
+      expect(await revisions.listDraftVersions(draft.revisionTaskId)).toEqual(draftsBefore)
+    } finally { await harness.container.close(); rmSync(harness.root, { recursive: true, force: true }) }
+  })
+
+  it.each(["synopsis", "outline", "book"] as const)("preserves the author's intervening editor save and recovers on the new %s text", async (kind) => {
+    const original = "# 站台\n\n句尾先写站钟。"
+    const manual = `${original}\n\n作者补记：票根留在右边口袋。`
+    const final = manual.replace("站钟", "汽笛")
+    const ops = [{ oldText: "站钟", newText: "汽笛" }]
+    let path = "", calls = 0
+    const fake = new FakeAiModelAdapter(randomUUID)
+    const model: AIModelPort = {
+      info: fake.info,
+      async classifyDiscussTurn() { throw new Error("Unexpected classifier") },
+      async execute(request, options) {
+        if (request.phase !== "synopsis_discuss") return fake.execute(request, options)
+        const last = toolReceipts(options).at(-1)
+        const stale = (baseDigest?: string) => kind === "synopsis"
+          ? nativeTool(request, "write_synopsis", { mode: "full", markdown: original.replace("站钟", "汽笛"), baseDigest })
+          : nativeTool(request, "edit_file", { path, ops, baseDigest })
+        switch (++calls - (kind === "synopsis" ? 1 : 0)) {
+          case 0: return nativeTool(request, "write_synopsis")
+          case 1: return nativeTool(request, "read_file", { path })
+          case 2:
+            expect(last).toMatchObject({ name: "read_file", result: { content: original, baseDigest: digest(original) } })
+            await editorSave(manual)
+            // A full replacement with no explicit digest is still based on the initial model snapshot.
+            return stale(kind === "synopsis" ? undefined : last.result.baseDigest)
+          case 3:
+          case 4:
+            expect(await read(), `disk after model round ${calls - 1}`).toBe(manual)
+            expect(last, JSON.stringify(last)).toMatchObject({ status: "error", code: "base_digest_mismatch", path,
+              baseDigest: digest(manual), recovery: { read: { name: "read_file", arguments: { path } } } })
+            if (kind !== "book") expect((await currentSession(harness))[kind === "synopsis" ? "synopsisContentState" : "outlineContentState"]).toBe("manual_modified")
+            // Copying a digest from an error is not a read of the new text.
+            return calls === (kind === "synopsis" ? 4 : 3) ? stale(last.baseDigest)
+              : nativeTool(request, last.recovery.read.name, last.recovery.read.arguments)
+          case 5:
+            expect(last).toMatchObject({ name: "read_file", result: { content: manual, baseDigest: digest(manual) } })
+            return nativeTool(request, "edit_file", { path, baseDigest: last.result.baseDigest, ops })
+          case 6:
+            expect(last).toMatchObject({ name: "edit_file", status: kind === "book" ? "file_edited" : `${kind}_written`, result: { baseDigest: digest(final) } })
+            expect(await read()).toBe(final)
+            return nativeReply(request, { assistantMessage: "已保留手改，只换了站钟。" })
+          default: throw new Error(`Unexpected round ${calls}`)
+        }
+      },
+    }
+    const harness = await openChapterHarness("Interleaved editor and agent", { model })
+    const read = () => harness.workspace.readMarkdown(harness.workspaceRootRef, path)
+    const editorSave = async (content: string) => {
+      const response = await harness.facade.handle({ protocolVersion: PROTOCOL_VERSION, requestId: randomUUID(), method: "workspace.save",
+        payload: { projectId: harness.projectId, workspaceRootRef: harness.workspaceRootRef, relativePath: path, content } })
+      if (!response.ok) throw new Error(response.error.message)
+    }
+    try {
+      await prepareChapterPlanning(harness)
+      const before = await currentSession(harness)
+      path = kind === "book" ? "表现输出/本作品描写/句尾.md" : kind === "synopsis" ? before.synopsisPath : before.synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")
+      await editorSave(original)
+      const response = await send(harness, "只换句尾的那个声音，保留我新补的内容。")
+      if (!response.ok) throw new Error(response.error.message)
+      expect(calls).toBe(kind === "synopsis" ? 7 : 6)
+      expect(await read()).toBe(final)
+      expect((response.data as SynopsisConversationSendResult).session.focusKind).toBe(before.focusKind)
+    } finally { await harness.container.close(); rmSync(harness.root, { recursive: true, force: true }) }
+  })
+
+  it("reads a published source, creates and edits a book file using only native calls and real receipts", async () => {
+    const author = "把前一章的行文节奏记进本作品描写，保留原稿。"
+    const path = "表现输出/本作品描写/行文节奏.md"
+    const initial = "# 行文节奏\n\n等灯亮起，再给出人物反应。"
+    const updated = initial.replace("人物反应", "人物动作")
+    const fake = new FakeAiModelAdapter(randomUUID)
+    let sourcePath = "", sourceText = "", step = 0, classifications = 0
+    const model: AIModelPort = {
+      info: fake.info,
+      async classifyDiscussTurn() { classifications++; throw new Error("Unexpected preclassification of ordinary author input") },
+      async execute(request, options) {
+        if (request.phase !== "synopsis_discuss") return fake.execute(request, options)
+        expect(options?.authorMessage).toBe(author)
+        expect(options?.discussToolNames).toEqual(expect.arrayContaining(["request_read", "write_file", "edit_file", "read_file"]))
+        const receipts = toolReceipts(options)
+        const tool = (name: string, args: object) => nativeTool(request, name, args)
+        switch (++step) {
+          case 1: {
+            const reply = nativeReply(request, {})
+            return { ...reply, result: { ...reply.result, outcome: "request_read", requestedReads: [{ requestId: randomUUID(),
+              reason: "核读来源正文", expectedEvidence: "上一章原文", query: { exactKeys: [sourcePath], semanticTexts: [], anchorIds: [],
+                directions: ["both"], maxCandidates: 1, maxDepth: 0, sourceKinds: ["source"], readMode: "read_full" } }] } }
+          }
+          case 2:
+            expect(request.committedReadIds.length).toBeGreaterThan(0)
+            expect(JSON.stringify([request.input, options?.contextMessages])).toContain(sourceText.trim().slice(-30))
+            return tool("write_file", { path, mode: "create", content: initial })
+          case 3: {
+            expect(receipts.at(-1), JSON.stringify(receipts.at(-1))).toMatchObject({ name: "write_file", path, status: "file_written", result: { baseDigest: digest(initial) } })
+            expect(await harness.workspace.readMarkdown(harness.workspaceRootRef, path)).toBe(initial)
+            return tool("edit_file", { path, baseDigest: receipts.at(-1).result.baseDigest, ops: [{ oldText: "人物反应", newText: "人物动作" }] })
+          }
+          case 4:
+            expect(receipts.at(-1)).toMatchObject({ name: "edit_file", path, status: "file_edited", result: { baseDigest: digest(updated) } })
+            return tool("read_file", { path })
+          case 5:
+            expect(receipts.at(-1)).toMatchObject({ name: "read_file", path, status: "file_read", result: { content: updated } })
+            return nativeReply(request, { assistantMessage: "已读回行文节奏，原章未改。" })
+          default: throw new Error("Unexpected extra round: " + step)
+        }
+      },
+    }
+    const harness = await openChapterHarness("Isolated native author loop", { model })
+    try {
+      const source = await seedCommittedChapter(harness)
+      const listed = await harness.facade.handle({ protocolVersion: PROTOCOL_VERSION, requestId: randomUUID(), method: "chapter.list",
+        payload: { projectId: harness.projectId, workspaceRootRef: harness.workspaceRootRef } })
+      if (!listed.ok) throw new Error(listed.error.message)
+      sourcePath = (listed.data as { publishPath: string }[])[0]!.publishPath
+      sourceText = source.body
+      const before = await harness.workspace.readMarkdown(harness.workspaceRootRef, sourcePath)
+      const focused = await harness.facade.handle({ protocolVersion: PROTOCOL_VERSION, requestId: randomUUID(), method: "synopsis.conversation.setFocus",
+        payload: { projectId: harness.projectId, workspaceRootRef: harness.workspaceRootRef, chapterSequence: 2, focusKind: "plot_synopsis" } })
+      if (!focused.ok) throw new Error(focused.error.message)
+      const response = await send(harness, author)
+      if (!response.ok) throw new Error(response.error.message)
+      expect(classifications).toBe(0)
+      expect(step).toBe(5)
+      expect(await harness.workspace.readMarkdown(harness.workspaceRootRef, path)).toBe(updated)
+      expect(await harness.workspace.readMarkdown(harness.workspaceRootRef, sourcePath)).toBe(before)
+      expect((response.data as SynopsisConversationSendResult).appendedDraft).toBeUndefined()
+    } finally { await harness.container.close(); rmSync(harness.root, { recursive: true, force: true }) }
+  })
+})
 
 describe("discussion authorizes and verifies current-turn writes", () => {
   it("recovers folded writing requirements through the conversation archive before drafting", async () => {
