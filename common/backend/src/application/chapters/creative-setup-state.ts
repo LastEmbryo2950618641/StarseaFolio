@@ -12,6 +12,8 @@ export type CreativeSetupState = {
   /** Server-issued question ID to its confirmed field, for explicit-send replay detection. */
   answeredQuestions?: Record<string, string>
   pendingQuestion?: { id: string; field: string }
+  /** Temporary author detour. Keep the exact unanswered prompt even if chat history is later hidden. */
+  scenePause?: { sessionId: string; chapterSequence: number; questionText: string; optionLabels: string[] }
   settingsPath?: string
   settingsDigest?: string
   updatedAtMs: number
@@ -94,7 +96,7 @@ function answerText(field: CreativeSetupField, value: unknown): string {
 /** Validate untrusted persisted JSON and its progression invariants; never infer readiness. */
 export function parseCreativeSetupState(value: unknown): CreativeSetupState {
   assert(record(value), "expected an object")
-  onlyKeys(value, ["version", "scope", "status", "answers", "answeredQuestions", "pendingQuestion", "settingsPath", "settingsDigest", "updatedAtMs"])
+  onlyKeys(value, ["version", "scope", "status", "answers", "answeredQuestions", "pendingQuestion", "scenePause", "settingsPath", "settingsDigest", "updatedAtMs"])
   assert(value.version === 1, "unsupported version")
   assert(validScope(value.scope), "unsupported or empty scope")
   assert(value.status === "collecting" || value.status === "awaiting_write" || value.status === "ready", "unsupported status")
@@ -134,6 +136,16 @@ export function parseCreativeSetupState(value: unknown): CreativeSetupState {
     assert(!Object.hasOwn(state.answeredQuestions ?? {}, value.pendingQuestion.id), "pending question ID has already been answered")
     assert(value.status === "collecting" && next !== undefined && value.pendingQuestion.field === next.key, "pending question must address the current field")
     state.pendingQuestion = { id: value.pendingQuestion.id, field: next.key }
+  }
+  if (Object.hasOwn(value, "scenePause")) {
+    const pause = value.scenePause
+    assert(state.pendingQuestion !== undefined && record(pause), "a paused scene requires a pending question")
+    onlyKeys(pause, ["sessionId", "chapterSequence", "questionText", "optionLabels"])
+    assert(nonempty(pause.sessionId) && typeof pause.chapterSequence === "number" && Number.isSafeInteger(pause.chapterSequence)
+      && pause.chapterSequence > 0 && nonempty(pause.questionText), "invalid paused scene binding")
+    assert(Array.isArray(pause.optionLabels) && pause.optionLabels.length >= 2 && pause.optionLabels.every(nonempty), "missing original options")
+    state.scenePause = { sessionId: pause.sessionId, chapterSequence: pause.chapterSequence,
+      questionText: pause.questionText, optionLabels: [...pause.optionLabels] }
   }
   if (value.status === "ready") {
     assert(nonempty(value.settingsPath) && nonempty(value.settingsDigest), "ready requires a written settings path and digest")
@@ -175,6 +187,7 @@ export function answerCreativeSetupQuestion(
   const parsed = parseCreativeSetupState(state)
   timestamp(input.now)
   const pending = parsed.pendingQuestion
+  assert(parsed.scenePause === undefined, "访谈已暂停：试写不是问题答案")
   assert(parsed.status === "collecting" && pending !== undefined && pending.id === input.questionId, "stale or unsolicited question answer")
   const field = nextCreativeSetupField(parsed)
   assert(field !== undefined, "no question remains")

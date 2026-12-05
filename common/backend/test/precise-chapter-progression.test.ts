@@ -634,6 +634,13 @@ describe("precise chapter progression", () => {
       const assistant = sent.messages.filter((message) => message.role === "assistant").at(-1)
       expect(assistant?.content).toContain("已完成构思")
       expect(reviewInputs).toHaveLength(1)
+      expect(reviewInputs[0]?.voiceReferences).toMatchObject({
+        authorMessages: [{ messageId: discussion.messages.find(m => m.role === "user" && m.content === requirements)?.messageId, text: requirements }],
+        workStyle: { sourcePath: "表现输出/本作品描写/作品风格.md", selectedProseStylePath: "表现输出/笔风规则/仙侠.md",
+          text: expect.stringContaining("先活下来再说") },
+      })
+      expect(reviewInputs[0]?.voiceReferences?.previousChapter).toBeUndefined()
+      expect(JSON.stringify(reviewInputs[0]?.voiceReferences)).not.toContain("开始构思")
       expect(reviewedVersionId).toBeTruthy()
       expect(reviewedVersionId).not.toBe(sent.appendedDraft?.draftVersionId)
       expect(draftAtReview?.body).toBe(composeDraft)
@@ -903,6 +910,44 @@ describe("precise chapter progression", () => {
     } finally {
       await closeHarness(harness)
     }
+  })
+
+  it("reviews chapter two against the published ending, never the pending rewrite of chapter one", async () => {
+    const inputs: Parameters<NonNullable<AIModelPort["reviewDraftStyle"]>>[0][] = []
+    const model = createPreciseModel({
+      classifier: () => ({ reviewCompose: true }),
+      reply: ({ chapterSequence, authorMessage }) => chapterSequence === 1 ? composeAll
+        : authorMessage === null ? "第二章，请先确认你的想法。" : "我只核对现有材料。",
+      reviewDraftStyle: async (input) => { inputs.push(input); return { verdict: "pass", issues: [], usage: { inputTokens: 1, outputTokens: 1, latencyMs: 0 } } },
+    })
+    const h = await openChapterHarness("Review with published previous chapter", { model })
+    try {
+      await prepareChapterPlanning(h)
+      const made = await send(h, { message: "开始构思", preciseAction: "start_compose", proceedMode: "precise" })
+      const published = await send(h, { message: "发布正文", preciseAction: "publish", proceedMode: "precise", chapterSequence: 1,
+        publishDraftVersionId: made.appendedDraft!.draftVersionId })
+      expect(published.session.chapterSequence).toBe(2)
+      const [official] = await invoke<{ chapterId: string }[]>(h, "chapter.list", {})
+      const source = await invoke<{ body: string }>(h, "chapter.read", { chapterId: official!.chapterId })
+      expect(source.body).toBe(composeDraft)
+      const revisions = h.container.getCurrentRuntime()!.createChapterRevisionService()
+      await revisions.startForChapterSequence({ projectId: h.projectId, workspaceRootRef: h.workspaceRootRef,
+        chapterSequence: 1, heading: "第一章 雨夜旧站台", body: "这份未发布的改稿绝不能成为上章样本。", source: "manual", workingDraftOnly: true })
+      const path = published.session.synopsisPath
+      for (const [target, text] of [[path, "# 第二章 梗概\n\n妹妹认出信中的停顿。"],
+        [path.replace("[剧情梗概].md", "[剧情细纲].md"), "# 第二章 细纲\n\n- 场一：妹妹读信，不急着答复。"]] as const) {
+        await h.workspace.saveSynopsisMarkdown(h.workspaceRootRef, target, text)
+      }
+      const next = await revisions.startForChapterSequence({ projectId: h.projectId, workspaceRootRef: h.workspaceRootRef,
+        chapterSequence: 2, heading: "第二章", body: "我没事。我没事。我没事。", source: "manual", workingDraftOnly: true })
+      const brief = "这是妹妹在读信，不要照搬哥哥的声口。只做审核。"
+      const result = await send(h, { message: brief, proceedMode: "precise" })
+      const last = inputs.at(-1)
+      expect(last?.readOnly).toBe(true)
+      expect(last?.voiceReferences?.previousChapter).toEqual({ chapterSequence: 1, text: source.body })
+      expect(last?.voiceReferences?.authorMessages.at(-1)).toEqual({ text: brief, messageId: result.messages.find(m => m.content === brief)?.messageId })
+      expect(result.session.draftVersionId).toBe(next.versionId)
+    } finally { await closeHarness(h) }
   })
 
   it.each([false, true])("reviews the same saved draft without rewriting any materials (read only=%s)", async (readOnly) => {

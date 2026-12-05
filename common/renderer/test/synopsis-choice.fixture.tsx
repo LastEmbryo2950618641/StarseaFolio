@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { createRoot } from "react-dom/client"
-import { buildVolumeLifecycle, type SynopsisConversationChoice, type SynopsisConversationMessage } from "@starseafolio/contracts"
+import { buildVolumeLifecycle, type SynopsisConversationChoice, type SynopsisConversationMessage, type SynopsisConversationStreamSnapshot } from "@starseafolio/contracts"
 
 import { SynopsisConversationComposer } from "../src/features/editor/SynopsisConversationComposer.js"
 import "../src/styles/global.css"
@@ -11,6 +11,7 @@ type FixtureContext = {
   messageId: string
   questionId: string | undefined
   busy: boolean
+  stream?: SynopsisConversationStreamSnapshot
   running: boolean
   emptyChoices: boolean
   focusLocked: boolean
@@ -91,7 +92,7 @@ function Fixture(): React.JSX.Element {
       synopsisContentState: "empty", outlineContentState: "empty", draftContentState: "empty",
     }}
     messages={[{ ...message, messageId: "message-1", choices: context.emptyChoices ? [] : choices }, message]}
-    busy={context.busy} running={context.running} focusLocked={context.focusLocked}
+    busy={context.busy} stream={context.stream} running={context.running} focusLocked={context.focusLocked}
     chapterWorkflowEnabled={context.chapterWorkflowEnabled} draftRestore={draftRestore}
     onSend={(text, options) => { window.choiceFixture.sent.push({ message: text, options }); return Promise.resolve() }}
     onStartTurn={() => { window.choiceFixture.actions.push("start-turn") }}

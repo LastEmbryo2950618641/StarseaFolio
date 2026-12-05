@@ -14,6 +14,7 @@ import {
   discussCustomProceedGatesSchema,
   discussFocusKindSchema,
   discussProceedModeSchema,
+  setupInterviewActionSchema,
 } from "./synopsis.js"
 
 import { idSchema } from "./ids.js"
@@ -379,7 +380,8 @@ export const synopsisConversationAutomationSchema = z.enum(["batch_chapter"])
 export type SynopsisConversationAutomation = z.infer<typeof synopsisConversationAutomationSchema>
 
 export const synopsisConversationSendPayloadSchema = projectSettingsReadPayloadSchema.extend({
-  message: z.string().trim().min(1).max(8_000),
+  message: z.string().min(1),
+  setupAction: setupInterviewActionSchema.optional(),
   publishDraftVersionId: idSchema.optional(),
   preciseAction: z.enum(["start_compose", "discuss_only", "publish"]).optional(),
   chapterSequence: z.number().int().positive().optional(),
@@ -423,6 +425,18 @@ export const synopsisConversationSendPayloadSchema = projectSettingsReadPayloadS
    * settings_write_confirm keeps「确认落盘」gate.
    */
   writePermissionMode: z.enum(["full", "settings_write_confirm"]).optional(),
+}).transform((value, ctx) => {
+  const scene = value.setupAction?.kind === "save"
+  const message = scene ? value.message : value.message.trim()
+  if (!message.trim() || message.length > (scene ? 80_000 : 8_000)) {
+    ctx.addIssue({ code: "custom", path: ["message"], message: scene ? "试写不能为空或超过 80000 字符" : "消息不能为空或超过 8000 字符" })
+  }
+  if (value.setupAction !== undefined && (value.setupAnswerTo !== undefined || value.automation !== undefined
+    || value.automationStep !== undefined || value.preciseAction !== undefined || value.publishDraftVersionId !== undefined
+    || value.discussWriteDecision !== undefined || value.lockedChapterSequence !== undefined || value.batchProceed === true)) {
+    ctx.addIssue({ code: "custom", path: ["setupAction"], message: "访谈操作不能与答题、自动推进或发布合并" })
+  }
+  return { ...value, message }
 })
 export const synopsisConversationRefreshChoicesPayloadSchema = projectSettingsReadPayloadSchema.extend({
   messageId: idSchema.optional(),

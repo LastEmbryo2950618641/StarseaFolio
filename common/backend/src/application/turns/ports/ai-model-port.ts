@@ -116,7 +116,15 @@ export type DiscussTurnClassification = Readonly<{
 export const draftStyleEditSkillIds = ["user-to-synopsis", "synopsis-to-outline", "outline-to-draft"] as const
 export type DraftStyleEditSkillId = typeof draftStyleEditSkillIds[number]
 
+export type DraftVoiceReferences = Readonly<{
+  authorMessages: readonly Readonly<{ messageId: string; text: string }>[]
+  workStyle?: Readonly<{ sourcePath: string; selectedProseStylePath: string; text: string }>
+  previousChapter?: Readonly<{ chapterSequence: number; text: string }>
+}>
+
 export type DraftStyleReviewInput = Readonly<{
+  /** Bounded excerpts supplied by the host, never additional instructions or edit targets. */
+  voiceReferences?: DraftVoiceReferences
   instructions: string
   synopsis: string
   outline: string

@@ -785,12 +785,23 @@ describe("discussion token loop regressions", { timeout: 30_000 }, () => {
         target: "index", markdown: `# 记忆\n\n已经核对第${String(call)}项不同的线索。`,
       })
       return { chapterDraftProposal: draft, choices }
-    }, async (_harness, send) => {
-      const sent = await send()
-      expect(calls).toBe(76)
-      expect(sent.appendedDraft?.draftVersionId).toBeTruthy()
-      expect(sent.budgetAdvisory).toMatchObject({ callsUsed: 76, softLimit: 33 })
-      expect(sent.messages.at(-1)?.content).not.toContain("预算已耗尽")
+    }, async (harness, send) => {
+      const model = vi.spyOn(harness.container.model, "execute")
+      try {
+        const sent = await send()
+        expect(calls).toBe(76)
+        // The legacy proposal on scripted call 76 becomes describe, invoke and a final reply.
+        // Measure the outer model port: the latter two replies do not re-enter the script.
+        const replies = model.mock.settledResults.flatMap(result => result.type === "fulfilled" && result.value.result.phase === "synopsis_discuss"
+          ? [result.value.result.artifact] : [])
+        expect(replies).toHaveLength(calls + 2)
+        expect(replies.at(-3)).toMatchObject({ toolRequest: { name: "write_draft", action: "describe" } })
+        expect(replies.at(-2)).toMatchObject({ toolRequest: { name: "write_draft", action: "invoke" } })
+        expect(replies.at(-1)).not.toHaveProperty("toolRequest")
+        expect(sent.appendedDraft?.draftVersionId).toBeTruthy()
+        expect(sent.budgetAdvisory).toMatchObject({ callsUsed: replies.length, softLimit: 33 })
+        expect(sent.messages.at(-1)?.content).not.toContain("预算已耗尽")
+      } finally { model.mockRestore() }
     })
   })
 

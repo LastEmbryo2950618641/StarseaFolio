@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { defaultProjectSettings } from "@starseafolio/config"
-import type { ChapterWorkflowGate, RuntimeMetricsSnapshot } from "@starseafolio/contracts"
+import type { ChapterWorkflowGate, RuntimeMetricsSnapshot, SynopsisConversationStreamSnapshot } from "@starseafolio/contracts"
 
 import { invokeBackend } from "../src/api/client.js"
 import { MobileWorkbenchNavigation } from "../src/components/MobileWorkbenchNavigation.js"
@@ -466,6 +466,25 @@ describe("renderer workbench UI contract", () => {
     expect(html).not.toContain("agent-stream-activity-body")
     expect(html).not.toContain("深度思考中…")
     expect(html).not.toMatch(/agent-stream-activity[^>]*\sopen/)
+  })
+
+  it.each([
+    { state: "awaiting first activity", stream: {}, expected: "正在生成正式回复…" },
+    { state: "partial structured payload only", stream: { content: '{"assistantMessage":' }, expected: "正在生成正式回复…" },
+    { state: "thinking before output", stream: { thinking: "核对章节梗概" }, expected: "正在整理正式回复…" },
+    { state: "background task before output", stream: { compacting: true }, expected: "后台任务进行中；正式回复稍后给出…" },
+    { state: "visible preview", stream: { content: "章节梗概已经读完。" }, expected: null },
+    { state: "finalizing without a preview", stream: { status: "completed" }, expected: null },
+  ] satisfies { state: string; stream: Partial<SynopsisConversationStreamSnapshot>; expected: string | null }[])("shows the correct single reply placeholder for $state", ({ stream, expected }) => {
+    const html = renderToStaticMarkup(React.createElement(EditorArea, editorDefaults({
+      synopsisBusy: true,
+      synopsisStream: {
+        status: "running", thinking: "", thinkingRounds: [], content: "", searching: [], editing: [],
+        toolRuns: [], todos: [], compacting: false, updatedAtMs: 1, ...stream,
+      },
+    })))
+    const placeholders = html.match(/正在(?:生成|整理)正式回复…|后台任务进行中；正式回复稍后给出…/gu) ?? []
+    expect(placeholders).toEqual(expected === null ? [] : [expected])
   })
 
   it("keeps style review details collapsed in both live and historical messages", () => {

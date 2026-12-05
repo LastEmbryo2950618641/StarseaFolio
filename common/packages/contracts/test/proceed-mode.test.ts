@@ -65,6 +65,22 @@ describe("discuss proceed mode contracts", () => {
     })).toBe(true)
   })
 
+  it("preserves a manual scene verbatim, trims ordinary answers and rejects mixed or unbound actions", () => {
+    const text = " \n　　她挪开了椅子。\n  "
+    const payload = { projectId, workspaceRootRef, message: text }
+    const binding = { sessionId: projectId, chapterSequence: 1, questionId: "q" }
+    const save = { ...binding, kind: "save", expectedVersionId: null }
+    expect(synopsisConversationSendPayloadSchema.parse(payload).message).toBe(text.trim())
+    expect(synopsisConversationSendPayloadSchema.parse({ ...payload, setupAction: save }).message).toBe(text)
+    for (const mixed of [{ setupAnswerTo: "q" }, { automation: "batch_chapter" }, { preciseAction: "publish" }, { batchProceed: true }]) {
+      expect(synopsisConversationSendPayloadSchema.safeParse({ ...payload, setupAction: save, ...mixed }).success).toBe(false)
+    }
+    for (const setupAction of [{ ...binding, kind: "save" }, { ...save, expectedVersionId: projectId }, { ...save, chapterSequence: 0 }]) {
+      expect(synopsisConversationSendPayloadSchema.safeParse({ ...payload, setupAction }).success).toBe(false)
+    }
+    expect(synopsisConversationSendPayloadSchema.safeParse({ ...payload, message: "  \n", setupAction: save }).success).toBe(false)
+  })
+
   it("接收讨论确认模式，拒绝旧模式作为确认模式", () => {
     const payload = { projectId, workspaceRootRef, message: "继续讨论第一章" }
     for (const confirmationMode of ["user_key", "user_all"]) {

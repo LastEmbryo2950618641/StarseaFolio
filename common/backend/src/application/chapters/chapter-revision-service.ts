@@ -94,6 +94,8 @@ export type ChapterRevisionServiceDependencies = Readonly<{
   }>): Promise<void>
 }>
 
+type SceneDraftBase = Readonly<{ versionId: string | null; bodyDigest?: string; assertFocus: () => Promise<void> }>
+const sceneVersionConflict = () => new RevisionConflictError("草稿已变更，本次试写未保存。请核对最新草稿后重试。")
 type SavedDraftVersion = RevisionDraftVersion & Readonly<{ unchanged?: true }>
 type StartChapterDraftInput = Readonly<{
   projectId: ProjectId
@@ -106,6 +108,8 @@ type StartChapterDraftInput = Readonly<{
   messageId?: string
   /** 仅允许保存到已有焦点章；不改变正式发布的前置条件。 */
   workingDraftOnly?: boolean
+  /** A scene extends, never replaces, the observed unpublished working text. null means no version yet. */
+  appendScene?: SceneDraftBase
   /** Android 手写草稿可以先于章纲创建，审核和发布仍执行各自的校验。 */
   localManualDraft?: boolean
   reuseUnchanged?: true
@@ -121,6 +125,7 @@ type AppendDraftVersionInput = Readonly<{
   parentVersionId?: string
   messageId?: string
   expectedBase?: Pick<RevisionDraftVersion, "versionId" | "heading" | "bodyDigest">
+  appendScene?: SceneDraftBase
   beforeSave?: () => Promise<void>
   reuseUnchanged?: true
 }>
@@ -188,6 +193,13 @@ export class ChapterRevisionService {
       }
     }
     const index = (await this.dependencies.chapterIndex.list(input.projectId)).find((chapter) => chapter.sequence === input.chapterSequence)
+    if (input.appendScene !== undefined) {
+      if (input.source !== "manual" || input.workingDraftOnly !== true || index !== undefined
+        || input.chapterSequence !== await this.dependencies.chapterIndex.nextSequence(input.projectId)) {
+        throw new RevisionInvalidStateError("试写只能保存到当前待创作章的工作草稿")
+      }
+      await input.appendScene.assertFocus()
+    }
     let revision: ChapterRevision | undefined
     input.signal?.throwIfAborted()
     if (index !== undefined) {
@@ -206,6 +218,7 @@ export class ChapterRevisionService {
         .find((draft) => draft.chapterSequence === input.chapterSequence)
     }
     if (revision === undefined) {
+      if (input.appendScene !== undefined && input.appendScene.versionId !== null) throw sceneVersionConflict()
       if (input.workingDraftOnly === true && await this.dependencies.chapterSynopsis.findPlanningHeading(input) === undefined) {
         throw new RevisionInvalidStateError(`第 ${String(input.chapterSequence)} 章不存在，不能保存工作草稿`)
       }
@@ -251,6 +264,7 @@ export class ChapterRevisionService {
     }
     return this.appendDraftVersion({
       revisionTaskId: revision.revisionTaskId, source: input.source, heading: input.heading, body: input.body,
+      ...(input.appendScene === undefined ? {} : { appendScene: input.appendScene }),
       ...(input.reuseUnchanged ? { reuseUnchanged: true } : {}),
       ...(input.parentVersionId === undefined ? {} : { parentVersionId: input.parentVersionId }),
       ...(input.signal === undefined ? {} : { beforeSave: async () => { input.signal?.throwIfAborted() } }),
@@ -460,14 +474,21 @@ export class ChapterRevisionService {
         throw new RevisionConflictError("审核期间草稿已变更，请以最新版本为准")
       }
     }
+    const scene = input.appendScene
+    if (scene !== undefined) {
+      if (latest === undefined || latest.versionId !== scene.versionId || latest.bodyDigest !== scene.bodyDigest
+        || !matchesProposed(revision, latest)) throw sceneVersionConflict()
+      await scene.assertFocus()
+    }
     const parentVersionId = input.expectedBase?.versionId ?? input.parentVersionId ?? latest?.versionId
     if (input.parentVersionId !== undefined && !listed.some((item) => item.versionId === input.parentVersionId)) {
       throw new RevisionInvalidStateError("Parent draft version is not in this revision")
     }
     await input.beforeSave?.()
-    const heading = normalizeChapterHeading(input.heading)
+    const heading = scene !== undefined && latest !== undefined ? latest.heading : normalizeChapterHeading(input.heading)
+    const body = scene !== undefined && latest?.body ? `${latest.body}\n\n${input.body}` : input.body
     // Reuse only the current working text, never an earlier matching version or an outdated proposal.
-    if (input.reuseUnchanged === true && latest !== undefined && latest.heading === heading && latest.body === input.body
+    if (input.reuseUnchanged === true && latest !== undefined && latest.heading === heading && latest.body === body
       && matchesProposed(revision, latest)) {
       return { ...latest, unchanged: true }
     }
@@ -479,7 +500,7 @@ export class ChapterRevisionService {
       source: input.source,
       ...(input.messageId === undefined ? {} : { messageId: input.messageId }),
       heading,
-      body: input.body,
+      body,
       createdAtMs: this.dependencies.now(),
     })
     await this.updateLocked(input.revisionTaskId, stored.heading, stored.body)

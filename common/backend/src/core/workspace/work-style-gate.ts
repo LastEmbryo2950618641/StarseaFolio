@@ -81,6 +81,16 @@ function sectionBodyAfterHeading(markdown: string, heading: string): string {
   return (next < 0 ? after : after.slice(0, next)).trim()
 }
 
+/** Quote the four voice sections, not the entire setting file or an inferred style profile. */
+export function workStyleVoiceExcerpt(markdown: string): string {
+  const normalized = markdown.replaceAll("\r\n", "\n")
+  return [0, 4, 6, 7].map((index) => WORK_STYLE_REQUIRED_HEADINGS[index]!)
+    .flatMap((heading) => {
+      const body = sectionBodyAfterHeading(normalized, heading)
+      return isPendingOrEmptySection(body) ? [] : [`${heading}\n${body.slice(0, 480)}`]
+    }).join("\n\n")
+}
+
 function isPendingOrEmptySection(body: string): boolean {
   if (body.length === 0) return true
   const withoutHints = body

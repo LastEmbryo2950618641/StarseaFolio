@@ -167,11 +167,12 @@ type Props = Readonly<{
     noProgressGuardEnabled?: boolean
     noProgressGuardLimit?: number
     setupAnswerTo?: string
+    setupAction?: import("@starseafolio/contracts").SetupInterviewAction
     publishDraftVersionId?: string
     preciseAction?: "start_compose" | "discuss_only" | "publish"
     chapterSequence?: number
     discussWriteDecision?: { confirmationId: string; decision: "approve" | "reject" }
-  }>): Promise<void>
+  }>): Promise<boolean | void>
   onSynopsisStop?(): Promise<void>
   onSynopsisRefreshChoices(messageId: string): Promise<void>
   onSynopsisDeleteTurn?(messageId: string): Promise<void>

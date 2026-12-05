@@ -20,6 +20,7 @@ import type {
   SynopsisConversationListResult,
   SynopsisConversationMessage,
   SynopsisConversationSendResult,
+  SetupInterviewAction,
   SynopsisConversationStartResult,
   SynopsisConversationStreamSnapshot,
   DiscussConfirmationMode,
@@ -195,6 +196,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
       noProgressGuardLimit?: number
       autoContinued?: boolean
       setupAnswerTo?: string
+      setupAction?: SetupInterviewAction
       publishDraftVersionId?: string
       preciseAction?: "start_compose" | "discuss_only" | "publish"
       chapterSequence?: number
@@ -347,6 +349,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
       projectId: project.projectId,
       workspaceRootRef: project.workspaceRootRef,
     })
+    if (documentProjectRef.current !== project.projectId) return
     setSynopsisConversation(result)
     setSynopsisUsage(result.usage)
     applyDiscussProceedProgress(result.proceedProgress)
@@ -1728,6 +1731,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
       noProgressGuardLimit?: number
       autoContinued?: boolean
       setupAnswerTo?: string
+      setupAction?: SetupInterviewAction
       publishDraftVersionId?: string
       preciseAction?: "start_compose" | "discuss_only" | "publish"
       chapterSequence?: number
@@ -1735,6 +1739,36 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
     }>,
   ): Promise<boolean> => {
     if (options?.autoContinued !== true) synopsisAutoContinueCountRef.current = 0
+    // These are local author operations, not model turns. A missing profile or an invalid
+    // generation word range must not prevent someone from saving their own words.
+    if (options?.setupAction !== undefined) {
+      if (project === undefined || options.autoContinued || options.automation || synopsisSendInFlightRef.current) return false
+      synopsisSendInFlightRef.current = true
+      setError(undefined)
+      try {
+        const result = await invokeBackend<SynopsisConversationSendResult>("synopsis.conversation.send", {
+          projectId: project.projectId, workspaceRootRef: project.workspaceRootRef, message, setupAction: options.setupAction,
+        })
+        if (options.setupAction.kind === "save" && !result.appendedDraft?.draftVersionId) {
+          throw new Error("未收到草稿版本的保存回执，请核对最新草稿后再试。")
+        }
+        if (documentProjectRef.current !== project.projectId) return true
+        setSynopsisConversation(result)
+        if (result.appendedDraft !== undefined) {
+          setPostCommitNotice(`已保存到本章草稿 ${result.appendedDraft.draftLabel}，可在章节草稿中打开。未发布正文。`)
+          void refreshWorkspace().catch(() => undefined)
+        }
+        return true
+      } catch (cause) {
+        if (documentProjectRef.current === project.projectId) {
+          setError(cause instanceof Error ? cause.message : String(cause))
+          await refreshSynopsisConversation().catch(() => undefined)
+        }
+        return false
+      } finally {
+        synopsisSendInFlightRef.current = false
+      }
+    }
     if (project === undefined || activeModelProfile === undefined) {
       setError("模型配置尚未加载完成，请稍候再发送")
       return false
@@ -1987,6 +2021,10 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
             autoContinued: true,
           })
         }, 1_500)
+      }
+      if (sent.session.setupInterview?.mode === "scene" && options?.automation !== undefined) {
+        setPostCommitNotice("正在手写一幕，批量推进不会填写访谈或发布草稿。")
+        return false
       }
       if (sent.awaitingSetupInput !== undefined && options?.automation !== undefined) {
         setPostCommitNotice("批量推进正在等待你确认主角罗盘或本卷主支线；请在对话中选择或填写后发送。")
@@ -3852,9 +3890,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
               : { contextWindowTokens: activeModelProfile.contextWindowTokens }),
           }}
           pendingStagingPromotes={pendingStagingPromotes}
-          onSynopsisSend={async (message, options) => {
-            await sendSynopsisMessage(message, options)
-          }}
+          onSynopsisSend={sendSynopsisMessage}
           onSynopsisStop={stopSynopsisMessage}
           onSynopsisRefreshChoices={refreshSynopsisChoices}
           onSynopsisDeleteTurn={deleteSynopsisTurn}

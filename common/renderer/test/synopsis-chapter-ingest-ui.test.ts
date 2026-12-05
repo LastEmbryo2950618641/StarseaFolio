@@ -1,19 +1,7 @@
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
-import { describe, expect, it, vi } from "vitest"
-
-vi.mock("../src/features/status/chapter-ingest-activity.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/features/status/chapter-ingest-activity.js")>()
-  return {
-    ...actual,
-    useChapterIngestActivity: () => ({
-      heading: "第十九章",
-      phaseLabel: "准备修订与证据",
-      current: 3,
-      total: 8,
-    }),
-  }
-})
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import * as ingestActivity from "../src/features/status/chapter-ingest-activity.js"
 
 vi.mock("../src/features/editor/use-deduction-goals.js", () => ({
   useDeductionGoals: () => ({
@@ -33,6 +21,13 @@ vi.mock("../src/features/editor/use-deduction-goals.js", () => ({
 import { SynopsisConversationComposer } from "../src/features/editor/SynopsisConversationComposer.js"
 
 describe("synopsis chapter_ingest stream blocks", () => {
+  beforeEach(() => {
+    vi.spyOn(ingestActivity, "useChapterIngestActivity").mockReturnValue({
+      heading: "第十九章", phaseLabel: "准备修订与证据", current: 3, total: 8,
+    })
+  })
+  afterEach(() => { vi.restoreAllMocks() })
+
   it("shows chapter_ingest in 思考与工具 instead of muted thinking while busy", () => {
     const html = renderToStaticMarkup(React.createElement(SynopsisConversationComposer, {
       projectId: "project-test",
@@ -84,6 +79,8 @@ describe("synopsis chapter_ingest stream blocks", () => {
 
     expect(html).toContain("data-testid=\"agent-stream-activity\"")
     expect(html).toContain("agent-stream-activity-meta\">chapter_ingest")
+    expect(html.match(/后台任务进行中；正式回复稍后给出…/gu)).toHaveLength(1)
+    expect(html).not.toContain("正在生成正式回复…")
     expect(html).toContain("进行中")
     expect(html).not.toContain("agent-stream-chapter-ingest")
     expect(html).not.toContain("准备修订与证据 · 3/8 · 第十九章")

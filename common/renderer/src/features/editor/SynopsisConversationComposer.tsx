@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { Bot, ChevronDown, ChevronRight, Ellipsis, FileText, Globe, ListTodo, Loader2, Play, Send, Settings2, Sparkles, Square, Terminal, Trash2, UserRound, X } from "lucide-react"
 import { CachedMarkdown } from "./CachedMarkdown.js"
+import { SetupSceneComposer } from "./SetupSceneComposer.js"
 import {
   truncateThinkingForLiveRender,
   windowCreationDeskMessages,
@@ -10,6 +11,7 @@ import {
   type DiscussFocusKind,
   type DiscussProceedStage,
   type SynopsisConversationMessage,
+  type SetupInterviewAction,
   type SynopsisConversationSession,
   type SynopsisConversationStreamSnapshot,
   type SynopsisConversationTodo,
@@ -147,11 +149,12 @@ type Props = Readonly<{
     noProgressGuardEnabled?: boolean
     noProgressGuardLimit?: number
     setupAnswerTo?: string
+    setupAction?: SetupInterviewAction
     publishDraftVersionId?: string
     preciseAction?: "start_compose" | "discuss_only" | "publish"
     chapterSequence?: number
     discussWriteDecision?: { confirmationId: string; decision: "approve" | "reject" }
-  }>): Promise<void>
+  }>): Promise<boolean | void>
   onStop?(): Promise<void>
   onRefreshChoices(messageId: string): Promise<void>
   onDeleteTurn?(messageId: string): Promise<void>
@@ -259,7 +262,8 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
   const sendMessage = useCallback(async (message: string, selection?: DirectSynopsisChoiceOptions): Promise<void> => {
     stickToLatestRef.current = true
     setShowJumpToLatest(false)
-    const setupAnswerTo = selection === undefined ? latestSetupQuestionId(props.messages) : undefined
+    const setupAnswerTo = selection === undefined && props.session?.setupInterview?.mode !== "scene"
+      ? latestSetupQuestionId(props.messages) : undefined
     await props.onSend(message, {
       confirmationMode,
       noProgressGuardEnabled: noProgressGuard.enabled,
@@ -273,9 +277,19 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
     goals.refresh,
     noProgressGuard,
     props.messages,
+    props.session?.setupInterview?.mode,
     props.onSend,
   ])
 
+  const interview = props.session?.setupInterview
+  const sceneMode = interview?.mode === "scene"
+  const [interviewBusy, setInterviewBusy] = useState(false)
+  const sendInterview = async (message: string, action: SetupInterviewAction): Promise<boolean> => {
+    if (interviewBusy || props.busy || props.running) return false
+    setInterviewBusy(true)
+    try { return (await props.onSend(message, { setupAction: action })) === true }
+    finally { setInterviewBusy(false) }
+  }
   const visibleTodos = resolveDiscussTodos(props.stream, props.messages)
 
   const refreshChoices = useCallback(async (messageId: string): Promise<void> => {
@@ -499,7 +513,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
                   message={message}
                   workspaceRootRef={props.workspaceRootRef}
                   running={props.running}
-                  busy={props.busy}
+                  busy={props.busy || interviewBusy || sceneMode}
                   choicesRefreshing={choicesRefreshing}
                   isLatestChoiceMessage={message.messageId === latestChoiceMessageId}
                   isLatestAssistant={message.messageId === latestAssistantId}
@@ -710,6 +724,17 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
               {discussStatusLabel}
               <span className="creation-desk-discuss-status-hint">右侧「运行监控」显示正文推演/章节入库状态</span>
             </p>}
+        {sceneMode && props.session && interview ? <SetupSceneComposer
+          key={JSON.stringify([props.workspaceRootRef, props.projectId, props.session.sessionId, chapterSequence, interview.questionId])}
+          session={props.session} fieldLabel={interview.fieldLabel} questionId={interview.questionId}
+          workspaceRootRef={props.workspaceRootRef} busy={interviewBusy || props.busy || props.running} onAction={sendInterview}
+        /> : <>
+        {interview?.mode === "questions" && props.session ? <div className="creation-desk-interview-switch">
+          <span>开书访谈 · {interview.fieldLabel}</span>
+          <button type="button" disabled={props.running || props.busy || choicesRefreshing || interviewBusy}
+            onClick={() => { void sendInterview("先写一幕", { kind: "pause", questionId: interview.questionId,
+              sessionId: props.session!.sessionId, chapterSequence }) }}>先写一幕</button>
+        </div> : null}
         <CreationDeskComposerInput
           compact={isRail}
           footerCollapse={isRail ? "full" : footerCollapse}
@@ -756,6 +781,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
           {...(props.draftRestore === undefined ? {} : { draftRestore: props.draftRestore })}
           {...(props.onStop === undefined ? {} : { onStop: props.onStop })}
         />
+        </>}
       </footer>
     </div>
   </div></SynopsisChoiceComposerProvider>
@@ -1339,7 +1365,6 @@ const AgentStructuredBody = memo(function AgentStructuredBody({
   chapterIngest?: ChapterIngestActivity | undefined
   onOpenSettingsLineage?(): void
 }>): React.JSX.Element {
-  const hasAny = segments.length > 0
   const processSegments = segments.filter((segment) => PROCESS_SEGMENT_KINDS.has(segment.kind))
   const outputSegments = segments.filter((segment) => !PROCESS_SEGMENT_KINDS.has(segment.kind))
   const lastThinkingIndex = (() => {
@@ -1355,6 +1380,10 @@ const AgentStructuredBody = memo(function AgentStructuredBody({
   const processActive = processSummary.active || backgroundActive || thinkingLive
   const showProcessPanel = processSegments.length > 0 || processActive
   const showThinkingPlaceholder = thinkingLive && lastThinkingIndex < 0
+  const waitingForReply = streaming && discussPhase === "generating"
+  const replyWaitLabel = backgroundActive && segments.length === 0
+    ? "后台任务进行中；正式回复稍后给出…"
+    : lastThinkingIndex >= 0 ? "正在整理正式回复…" : "正在生成正式回复…"
   return <div className="agent-structured-body">
     {showProcessPanel
       ? <LazyOpenDetails
@@ -1431,15 +1460,7 @@ const AgentStructuredBody = memo(function AgentStructuredBody({
           : null}
       </div>
     })}
-    {showThinkingPlaceholder ? <p className="creation-desk-pending">正在生成正式回复…</p> : null}
-    {!hasAny && streaming && backgroundActive && discussPhase !== "idle" && discussPhase !== "finalizing"
-      ? <p className="creation-desk-pending">后台任务进行中；正式回复稍后给出…</p>
-      : null}
-    {hasAny && streaming && !segments.some((item) => item.kind === "final") && discussPhase !== "finalizing"
-      ? <p className="creation-desk-pending">
-          {segments.some((item) => item.kind === "thinking") ? "正在整理正式回复…" : "正在生成正式回复…"}
-        </p>
-      : null}
+    {waitingForReply ? <p className="creation-desk-pending">{replyWaitLabel}</p> : null}
   </div>
 })
 

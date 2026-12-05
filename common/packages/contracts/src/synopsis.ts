@@ -113,7 +113,22 @@ export const synopsisStagingPromoteListResultSchema = z.object({
 })
 export type SynopsisStagingPromoteListResult = z.infer<typeof synopsisStagingPromoteListResultSchema>
 
+const setupBinding = z.object({
+  questionId: z.string().min(1).max(100), sessionId: idSchema, chapterSequence: z.number().int().positive(),
+})
+export const setupInterviewActionSchema = z.discriminatedUnion("kind", [
+  setupBinding.extend({ kind: z.literal("pause") }).strict(),
+  setupBinding.extend({ kind: z.literal("resume") }).strict(),
+  setupBinding.extend({ kind: z.literal("save"), expectedVersionId: idSchema.nullable(),
+    expectedBodyDigest: z.string().min(1).optional() }).strict(),
+]).refine(action => action.kind !== "save" || (action.expectedVersionId === null) === (action.expectedBodyDigest === undefined),
+  "保存到已有草稿时须绑定读到的版本与正文摘要")
+export type SetupInterviewAction = z.infer<typeof setupInterviewActionSchema>
+
 export const synopsisConversationSessionSchema = z.object({
+  /** Read model of the pending interview; scene mode never implies that settings are ready. */
+  setupInterview: z.object({ mode: z.enum(["questions", "scene"]), questionId: z.string().min(1),
+    scope: z.string().min(1), field: z.string().min(1), fieldLabel: z.string().min(1) }).optional(),
   sessionId: idSchema,
   projectId: idSchema,
   chapterSequence: z.number().int().positive(),

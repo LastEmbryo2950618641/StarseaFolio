@@ -24,6 +24,7 @@ import {
   type SynopsisConversationListResult,
   type SynopsisConversationMessage,
   type SynopsisConversationSendResult,
+  type SetupInterviewAction,
   type SynopsisConversationSession,
   type SynopsisConversationStartResult,
   type SynopsisConversationStreamEdit,
@@ -94,6 +95,7 @@ import {
   NOVEL_SUBCATEGORY_RULES_DIR,
   listWorkDescriptionRuleFiles,
   assessWorkStyleMarkdown,
+  workStyleVoiceExcerpt,
   WORK_STYLE_RULE_PATH,
 } from "../../core/index.js"
 import { renderRuntimePrompt } from "../../core/runtime-prompt.js"
@@ -105,7 +107,7 @@ import {
   canProceedPastWorkStyleGate,
 } from "../../core/workspace/work-style-gate-state.js"
 import type { GoalProposalPayload } from "@starseafolio/contracts"
-import type { AIModelPort, PromptResourcePort, TurnPhaseInput, TurnReadEvidence, TurnRetrievalGap } from "../turns/ports/ai-model-port.js"
+import type { AIModelPort, DraftVoiceReferences, PromptResourcePort, TurnPhaseInput, TurnReadEvidence, TurnRetrievalGap } from "../turns/ports/ai-model-port.js"
 import type { WorkspacePort, InternalStorePort } from "../workspace/index.js"
 import type { WorkspaceCatalogPort } from "../retrieval/ports/workspace-catalog.js"
 import type { WebResearchPort } from "../retrieval/ports/web-research-port.js"
@@ -252,7 +254,7 @@ import {
   type VolumePlanningState,
 } from "./volume-planning-gate.js"
 import { CreativeSetupCoordinator } from "./creative-setup-coordinator.js"
-import { buildCreativeSetupPrompt, type CreativeSetupState } from "./creative-setup-state.js"
+import { buildCreativeSetupPrompt, nextCreativeSetupField, type CreativeSetupState } from "./creative-setup-state.js"
 import type { SqliteCreativeSetupRepository } from "../../infrastructure/sqlite/repositories/sqlite-creative-setup-repository.js"
 import {
   detectsOriginalWorkContext,
@@ -844,6 +846,7 @@ export class SynopsisConversationService {
     workspaceRootRef: string
     message: string
     setupAnswerTo?: string
+    setupAction?: SetupInterviewAction
     publishDraftVersionId?: string
     /** Creation-desk direct controls: host-owned precise action for this turn. */
     preciseAction?: "start_compose" | "discuss_only" | "publish"
@@ -938,7 +941,13 @@ export class SynopsisConversationService {
         this.dependencies.now(),
       )
     }
+    // A background chapter request must not retarget a paused interview before it is checked.
     if (input.lockedChapterSequence !== undefined) {
+      const current = await this.dependencies.conversation.findActiveSession(input.projectId)
+      if (current !== undefined && current.chapterSequence !== input.lockedChapterSequence
+        && (await this.readFocusedVolume(input.workspaceRootRef, current)).interview?.scenePause !== undefined) {
+        throw new SynopsisInvalidStateError("访谈已暂停，不能由自动请求切换试写的焦点章。")
+      }
       await this.setFocus({
         projectId: input.projectId,
         workspaceRootRef: input.workspaceRootRef,
@@ -946,7 +955,9 @@ export class SynopsisConversationService {
         focusKind: input.lockedFocusKind ?? "chapter_body",
       })
     }
-    const session = await this.ensureActiveSession(input.projectId, input.workspaceRootRef)
+    const session = input.setupAction === undefined ? await this.ensureActiveSession(input.projectId, input.workspaceRootRef)
+      : await this.dependencies.conversation.findActiveSession(input.projectId)
+    if (!session) throw new SynopsisInvalidStateError("试写会话已失效，请重新打开原书。")
     if (preciseHostAction !== undefined && input.chapterSequence !== undefined
       && input.chapterSequence !== session.chapterSequence) {
       throw new SynopsisInvalidStateError("这组精准操作已过期：焦点章节已变化，请刷新后重试。")
@@ -959,6 +970,9 @@ export class SynopsisConversationService {
     }
     const confirmWrite = managedConfirmation && confirmationMode === "user_all" ? confirmChange : undefined
     const volume = await this.readFocusedVolume(input.workspaceRootRef, session)
+    if (input.setupAction !== undefined || volume.interview?.scenePause !== undefined) {
+      return this.handleSetupScene(input, session, volume)
+    }
     const boundaryAction = !volume.started ? "start"
       : volume.atCap && volume.state?.endedAtMs === undefined ? "end"
       : volume.state?.endedAtMs !== undefined && volume.state.revisionStartedAtMs === undefined ? "revise"
@@ -1356,8 +1370,9 @@ export class SynopsisConversationService {
         (item) => item.chapterSequence === session.chapterSequence && item.status !== "superseded",
       )
       const hookScheduleAudit = await this.dependencies.goals.auditHookSchedules(input.projectId)
+      const authorMessageId = this.dependencies.createId()
       await this.dependencies.conversation.appendMessage({
-        messageId: this.dependencies.createId(),
+        messageId: authorMessageId,
         projectId: input.projectId,
         sessionId: session.sessionId,
         role: "user",
@@ -1424,17 +1439,27 @@ export class SynopsisConversationService {
           && (writeScope === undefined || writeScope.draft === "write"))
       // The synthetic「开始构思」label replaces the user's actual brief. Carry the discussion
       // requirements the user typed before pressing Start into this turn's model history.
+      const earlierAuthorMessages = priorMessages.filter((message) => message.role === "user" && message.hidden !== true
+        && message.content.trim().length > 0 && !isPreciseHostSyntheticMessage(message.content))
       const startComposeRequirements = preciseHostAction === "start_compose"
-        ? priorMessages
-            .filter((message) => (
-              message.role === "user"
-              && message.hidden !== true
-              && message.content.trim().length > 0
-              && !isPreciseHostSyntheticMessage(message.content)
-            ))
-            .slice(-8)
-            .map((message) => message.content.trim().slice(0, 2_000))
-        : []
+        ? earlierAuthorMessages.slice(-8).map((message) => message.content.trim().slice(0, 2_000)) : []
+      // Read the preceding published body only if an independent review actually runs.
+      const reviewVoiceReferences = async (): Promise<DraftVoiceReferences> => {
+        const messages = batchAutomation || isPreciseHostSyntheticMessage(input.message) ? earlierAuthorMessages
+          : [...earlierAuthorMessages, { messageId: authorMessageId, content: input.message }]
+        const style = styleGateState.status === "ready" && styleMarkdown !== undefined
+          ? workStyleVoiceExcerpt(styleMarkdown) : ""
+        const previousSequence = session.chapterSequence - 1
+        const previous = previousSequence > 0
+          ? await this.readFocusedCommittedBody(input.projectId, input.workspaceRootRef, previousSequence) : undefined
+        const excerpt = previous?.replace(/^\uFEFF?#[ \t]+[^\r\n]*(?:\r?\n|$)/u, "").trim().slice(-600)
+        return {
+          authorMessages: messages.slice(-4).map(({ messageId, content }) => ({ messageId, text: content.trim().slice(0, 1_000) })),
+          ...(style && styleGateState.status === "ready" ? { workStyle: { sourcePath: WORK_STYLE_RULE_PATH,
+            selectedProseStylePath: styleGateState.selectedProseStylePath, text: style } } : {}),
+          ...(excerpt ? { previousChapter: { chapterSequence: previousSequence, text: excerpt } } : {}),
+        }
+      }
       const discussResult = await this.runSynopsisDiscuss({
         projectId: input.projectId,
         workspaceRootRef: input.workspaceRootRef,
@@ -1518,7 +1543,7 @@ export class SynopsisConversationService {
             projectId: input.projectId, workspaceRootRef: input.workspaceRootRef,
             sessionId: session.sessionId, chapterSequence: session.chapterSequence, model: input.model,
             draftVersionId: readyDraft.draftVersionId, draftLabel: readyDraft.draftLabel,
-            synopsis: synopsisMarkdown, outline: outlineMarkdown, assistantContent: content, readOnly: true,
+            synopsis: synopsisMarkdown, outline: outlineMarkdown, assistantContent: content, readOnly: true, reviewVoiceReferences,
             ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
             ...(input.signal === undefined ? {} : { signal: input.signal }),
             ...(input.deadlineMs === undefined ? {} : { deadlineAtMs: routeStartedAt + input.deadlineMs }),
@@ -2736,7 +2761,7 @@ export class SynopsisConversationService {
           draftLabel: draftToReview.draftLabel,
           synopsis: synopsisMarkdownAfterWrites,
           outline: outlineMarkdownAfterWrites,
-          assistantContent,
+          assistantContent, reviewVoiceReferences,
           ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
           ...(input.signal === undefined ? {} : { signal: input.signal }),
           ...(input.deadlineMs === undefined ? {} : { deadlineAtMs: routeStartedAt + input.deadlineMs }),
@@ -3141,6 +3166,7 @@ export class SynopsisConversationService {
     synopsis: string
     outline: string
     assistantContent: string
+    reviewVoiceReferences: () => Promise<DraftVoiceReferences>
     readOnly?: true
     confirmWrite?: DiscussConfirmationCheckpoint
     presentation?: SynopsisToolContext["presentation"]
@@ -3202,6 +3228,7 @@ export class SynopsisConversationService {
         synopsis: input.synopsis,
         outline: input.outline,
         draft: draft.body,
+        voiceReferences: await input.reviewVoiceReferences(),
         wordCount: {
           current: countDraftBodyCharacters(draft.body),
           ...(input.presentation === undefined ? {} : {
@@ -3410,6 +3437,9 @@ export class SynopsisConversationService {
     deadlineMs?: number
   }>): Promise<SynopsisConversationSendResult> {
     const session = await this.ensureActiveSession(input.projectId, input.workspaceRootRef)
+    if ((await this.readFocusedVolume(input.workspaceRootRef, session)).interview?.scenePause !== undefined) {
+      throw new SynopsisInvalidStateError("访谈已暂停，继续原访谈后才能刷新选项。")
+    }
     await this.hydrateDiscussUsage(input.projectId)
     const priorMessages = await this.dependencies.conversation.listMessages(session.sessionId)
     const target = resolveRefreshTargetMessage(priorMessages, input.messageId)
@@ -7655,7 +7685,10 @@ export class SynopsisConversationService {
     }))
     const wordsReady = wordCounts.every(count => count !== undefined && count > 0)
     const wordCount = wordCounts.reduce<number>((total, count) => total + (count ?? 0), 0)
-    return { folder, state, plan, started, atCap, wordsReady, lifecycle: buildVolumeLifecycle({
+    const interview = protagonistReady ? setup : protagonist
+    const sceneChapter = interview?.pendingQuestion !== undefined
+      && session.chapterSequence === index.reduce((max, row) => Math.max(max, row.sequence), 0) + 1
+    return { folder, state, plan, started, atCap, wordsReady, interview, sceneChapter, lifecycle: buildVolumeLifecycle({
       started, styleReady, protagonistReady, ...story, conceptionReady: planning.ready && wordsReady,
       chapterCount: consecutive, chapterLimit: plan?.targetChapterCount ?? 0, wordCount,
       targetWordCount: plan?.targetWordCount ?? 0, endedAtMs: state?.endedAtMs,
@@ -7672,7 +7705,80 @@ export class SynopsisConversationService {
 
   private async withVolumeLifecycle(workspaceRootRef: string, session: SynopsisConversationSession): Promise<SynopsisConversationSession> {
     const volume = await this.readFocusedVolume(workspaceRootRef, session)
-    return { ...session, volumeLifecycle: { ...volume.lifecycle, volumeFolderName: volume.folder } }
+    const state = volume.interview
+    const pending = state?.pendingQuestion
+    const pause = state?.scenePause
+    const bound = pause === undefined || (pause.sessionId === session.sessionId && pause.chapterSequence === session.chapterSequence)
+    const interview = state !== undefined && pending !== undefined && bound && volume.sceneChapter
+      ? { mode: pause === undefined ? "questions" as const : "scene" as const, questionId: pending.id,
+          field: pending.field, fieldLabel: nextCreativeSetupField(state)?.label ?? pending.field, scope: state.scope }
+      : undefined
+    // Returning to a chapter can reset the focus session's draft pointer; show the actual working version.
+    const latest = interview?.mode === "scene" ? await this.readLatestEditableDraft(session.projectId, session.chapterSequence) : undefined
+    return { ...session, ...(interview === undefined ? {} : { setupInterview: interview }),
+      ...(latest === undefined ? {} : { draftVersionId: latest.versionId, lastDraftDigest: latest.bodyDigest }),
+      volumeLifecycle: { ...volume.lifecycle, volumeFolderName: volume.folder } }
+  }
+
+  /** Host-only detour from one live interview question. Never enters planning, model or publication code. */
+  private async handleSetupScene(input: SynopsisConversationSendInput, session: SynopsisConversationSession,
+    volume: Awaited<ReturnType<SynopsisConversationService["readFocusedVolume"]>>): Promise<SynopsisConversationSendResult> {
+    const state = volume.interview
+    const pending = state?.pendingQuestion
+    const pause = state?.scenePause
+    const action = input.setupAction
+    if (!state || !pending || state.status !== "collecting" || !volume.sceneChapter
+      || (action && (action.sessionId !== session.sessionId || action.chapterSequence !== session.chapterSequence || action.questionId !== pending.id))
+      || (pause && (pause.sessionId !== session.sessionId || pause.chapterSequence !== session.chapterSequence))) {
+      throw new SynopsisInvalidStateError("试写操作已过期或焦点章已变化，请回到原章并刷新当前问题。")
+    }
+    if (input.setupAnswerTo !== undefined || input.preciseAction !== undefined || input.publishDraftVersionId !== undefined) {
+      throw new SynopsisInvalidStateError("开书访谈已暂停；请先继续原访谈，试写不会作为答案或发布。")
+    }
+    const { conversation, creativeSetup, revisions } = this.dependencies
+    const pausedState = { questionId: pending.id, field: pending.field, scope: state.scope }
+    let appendedDraft: SynopsisConversationSendResult["appendedDraft"]
+    if (action?.kind === "pause" && !pause) {
+      const messages = await conversation.listMessages(session.sessionId)
+      const original = messages.findLast(m => !m.hidden && m.role === "assistant" && m.choices?.some(c => c.setupQuestionId === pending.id))
+      const optionLabels = original?.choices?.filter(c => c.setupQuestionId === pending.id).map(c => c.label) ?? []
+      if (!original || optionLabels.length < 2) throw new SynopsisInvalidStateError("未找到当前访谈原题，请刷新后重试。")
+      await creativeSetup.save(input.projectId, { ...state, updatedAtMs: this.dependencies.now(), scenePause: {
+        sessionId: session.sessionId, chapterSequence: session.chapterSequence, questionText: original.content, optionLabels,
+      } })
+    } else if (action?.kind === "save") {
+      if (!pause || !revisions) throw new SynopsisInvalidStateError("当前未在试写模式，不能保存这一幕。")
+      const stored = await revisions.startForChapterSequence({ projectId: input.projectId, workspaceRootRef: input.workspaceRootRef,
+        chapterSequence: session.chapterSequence, volumeFolderName: volume.folder,
+        heading: parseSynopsisMarkdownPath(session.synopsisPath)?.titleLabel ?? session.title,
+        body: input.message, source: "manual", workingDraftOnly: true,
+        appendScene: { versionId: action.expectedVersionId,
+          ...(action.expectedBodyDigest === undefined ? {} : { bodyDigest: action.expectedBodyDigest }),
+          assertFocus: async () => {
+            const live = await conversation.findActiveSession(input.projectId)
+            if (live?.sessionId !== session.sessionId || live.chapterSequence !== session.chapterSequence || live.synopsisPath !== session.synopsisPath) {
+              throw new SynopsisInvalidStateError("试写的焦点章已变化，本次未保存。")
+            }
+          } }, ...(input.signal === undefined ? {} : { signal: input.signal }) })
+      const draft = await revisions.readRevision(stored.revisionTaskId)
+      appendedDraft = { revisionTaskId: stored.revisionTaskId, draftVersionId: stored.versionId, chapterId: draft.chapterId, draftLabel: stored.label }
+    } else if (action?.kind === "resume") {
+      if (!pause) throw new SynopsisInvalidStateError("当前访谈并未暂停，请使用当前问题。")
+      const messages = await conversation.listMessages(session.sessionId)
+      const last = messages.findLast(m => !m.hidden && m.role === "assistant")
+      // Usually the original question is still displayed. Restore its snapshot only if needed.
+      if (!last?.choices?.some(c => c.setupQuestionId === pending.id)) {
+        await conversation.appendMessage({ messageId: this.dependencies.createId(), projectId: input.projectId, sessionId: session.sessionId,
+          role: "assistant", content: pause.questionText, choices: pause.optionLabels.map(label => ({ label, action: "continue_discuss", setupQuestionId: pending.id })),
+          createdAtMs: Math.max(this.dependencies.now(), (messages.at(-1)?.createdAtMs ?? 0) + 1) })
+      }
+      const { scenePause: _finished, ...resumed } = state
+      await creativeSetup.save(input.projectId, { ...resumed, updatedAtMs: this.dependencies.now() })
+    }
+    const result = await this.list(input)
+    if (!result.session) throw new SynopsisInvalidStateError("讨论会话不存在")
+    return { ...result, session: result.session, ...(appendedDraft === undefined ? {} : { appendedDraft }),
+      ...(action?.kind === "resume" ? { awaitingSetupInput: pausedState } : {}) }
   }
 
   private async runVolumeBoundary(
@@ -9307,8 +9413,7 @@ function restrictPreciseInStageScope(scope: DiscussTurnWriteScope): DiscussTurnW
  */
 function isPreciseHostSyntheticMessage(message: string): boolean {
   const text = message.trim()
-  return /^开始构思（/u.test(text)
-    || /^仅讨论（/u.test(text)
+  return /^(?:开始构思|仅讨论)(?:$|（)/u.test(text)
     || /^草稿可以，发布正文/u.test(text)
 }
 

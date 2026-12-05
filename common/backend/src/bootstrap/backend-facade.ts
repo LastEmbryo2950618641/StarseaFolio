@@ -679,6 +679,7 @@ export class BackendFacade {
           ...(payload.chapterSequence === undefined ? {} : { chapterSequence: payload.chapterSequence }),
           ...(payload.publishDraftVersionId === undefined ? {} : { publishDraftVersionId: payload.publishDraftVersionId }),
           ...(payload.setupAnswerTo === undefined ? {} : { setupAnswerTo: payload.setupAnswerTo }),
+          ...(payload.setupAction === undefined ? {} : { setupAction: payload.setupAction }),
           model: this.resolveModel(payload.model),
           ...(payload.presentation === undefined ? {} : { presentation: payload.presentation }),
           ...(payload.chapterIntent === undefined ? {} : { chapterIntent: payload.chapterIntent }),
@@ -708,7 +709,9 @@ export class BackendFacade {
           ...(payload.discussWriteDecision === undefined ? {} : { discussWriteDecision: payload.discussWriteDecision }),
         })
         const assistant = [...result.messages].reverse().find((message) => message.role === "assistant")
-        if (!assistant?.choices?.some((choice) => choice.action === "confirm_discuss_write")) {
+        // Host-only interview controls and manual prose are not model conversation turns.
+        if (payload.setupAction === undefined && result.session.setupInterview?.mode !== "scene"
+          && !assistant?.choices?.some((choice) => choice.action === "confirm_discuss_write")) {
           const userText = payload.discussWriteDecision === undefined ? payload.message
             : [...result.messages].reverse().find((message) => message.role === "user" && !message.hidden)?.content
           if (userText !== undefined) {

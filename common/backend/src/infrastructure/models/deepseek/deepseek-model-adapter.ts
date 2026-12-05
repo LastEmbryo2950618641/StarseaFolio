@@ -254,7 +254,8 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     const signal = input.signal === undefined ? timeout : AbortSignal.any([timeout, input.signal])
     const invalid = () => new Error("模型未返回完整、有效的文风审核结果。")
     const availableSkills = input.readOnly === true || input.loadEditSkills === undefined ? [] : draftStyleEditSkillIds
-    const materials = { synopsis: input.synopsis, outline: input.outline, draft: input.draft, wordCount: input.wordCount }
+    const materials = { synopsis: input.synopsis, outline: input.outline, draft: input.draft,
+      wordCount: input.wordCount, voiceReferences: input.voiceReferences }
     const messages: DeepSeekMessage[] = [
       { role: "system", content: input.instructions },
       { role: "user", content: JSON.stringify({ ...materials, readOnly: input.readOnly,

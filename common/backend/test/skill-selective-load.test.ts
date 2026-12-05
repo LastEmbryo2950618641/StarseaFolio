@@ -56,7 +56,10 @@ describe("skill selective loading", () => {
     expect(draft.text).toContain("图的局部组织与查询路径")
     expect(draft.text).not.toContain("作者承担创作责任")
     const proseDiscuss = await adapter.loadSynopsisDiscussSystemRules({ includeProseRules: true })
-    expect(proseDiscuss.text).toContain("# 对话与台词（dialogue）")
+    for (const { text } of [draft, proseDiscuss]) {
+      expect(text).toContain("不强迫每句话承担战术")
+      expect(text).not.toContain("# 对话与台词（dialogue）")
+    }
     expect(proseDiscuss.text).not.toContain("图的局部组织与查询路径")
     expect(proseDiscuss.text).not.toContain("# 批量推演规划（卷粒度）")
     expect(proseDiscuss.text).not.toContain("Stage 6：文风档案生成与单独重建")
@@ -90,6 +93,12 @@ describe("skill selective loading", () => {
     expect(draftSkill.text).toContain("普通 `edit_file` 或专用 `edit_draft`")
     expect(draftSkill.text).toContain("普通 `write_file` 或专用 `write_draft`")
     expect(draftSkill.text).toContain("段末是否重述刚写过的动作或反应")
+    const references = await adapter.loadSkill("outline-to-draft", { includeReferences: true })
+    for (const heading of ["# 对话与台词（dialogue）", "命名、称谓、术语与可识别性一致性专项", "战术话轮与高密度台词专项"]) {
+      expect(draftSkill.text).not.toContain(heading)
+      expect(references.text).toContain(heading)
+    }
+    expect(draftSkill.text).toContain("铜铃只响一次")
     const review = await adapter.loadSkill("draft-style-review")
     expect(review.text).toContain('{"verdict":"pass","issues":[],"ops":[]}')
     expect(review.text).toContain('{"loadSkills":["outline-to-draft"]')

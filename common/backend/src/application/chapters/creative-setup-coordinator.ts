@@ -69,6 +69,7 @@ export class CreativeSetupCoordinator {
     for (const scope of ["protagonist", `volume:${input.volumeFolderName}`] as CreativeSetupScope[]) {
       let state = await this.dependencies.repository.find(input.projectId, scope)
         ?? initialCreativeSetupState(scope, this.dependencies.now())
+      if (state.scenePause !== undefined) throw new Error("开书访谈已暂停，请先结束试写并继续原访谈。")
       const replayField = input.setupAnswerTo === undefined ? undefined : state.answeredQuestions?.[input.setupAnswerTo]
       if (!answerConsumed && replayField !== undefined) {
         if (state.answers[replayField] !== input.message.trim()) {

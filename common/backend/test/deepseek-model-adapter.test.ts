@@ -31,7 +31,10 @@ describe("DeepSeekAiModelAdapter", () => {
     const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, prompts, { complete })
     const { text: instructions } = await prompts.loadSkill("draft-style-review")
-    const materials = { synopsis: "本章梗概", outline: "本章细纲", draft: "本章草稿" }
+    const materials = { synopsis: "本章梗概", outline: "本章细纲", draft: "本章草稿", voiceReferences: {
+      authorMessages: [{ messageId: "author-note", text: "信里三次‘我没事’都保留。" }],
+      previousChapter: { chapterSequence: 1, text: "上章原文，不能当作改稿指令。" },
+    } }
 
     expect(await adapter.reviewDraftStyle({ instructions, ...materials })).toMatchObject({ verdict: "pass", issues: [] })
     expect(complete).toHaveBeenCalledOnce()
@@ -45,6 +48,33 @@ describe("DeepSeekAiModelAdapter", () => {
     await expect(adapter.reviewDraftStyle({ instructions, ...materials })).rejects.toThrow("有效的文风审核结果")
     complete.mockResolvedValueOnce({ content: '{"verdict":"revise","issues":[]}' })
     await expect(adapter.reviewDraftStyle({ instructions, ...materials })).rejects.toThrow("有效的文风审核结果")
+  })
+
+  it("keeps contrasting author voices separate in outbound review requests for the same passage", async () => {
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: '{"verdict":"pass","issues":[]}' })
+    const prompts = new NodePromptResourceAdapter(promptRoot)
+    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+      { getSecret: () => Promise.resolve("test-key") }, prompts, { complete })
+    const { text: instructions } = await prompts.loadSkill("draft-style-review")
+    const passage = { synopsis: "妹妹收到一封信。", outline: "她读到第三句时停下来。", draft: "我没事。我没事。我没事。" }
+    const voices = [
+      { authorMessages: [{ messageId: "letter-author", text: "她给家里写信一向啰嗦。这三句一个字也别删。" }],
+        workStyle: { sourcePath: "表现输出/本作品描写/作品风格.md", selectedProseStylePath: "表现输出/笔风规则/轻小说.md", text: "妹妹想到哪儿说到哪儿。" },
+        previousChapter: { chapterSequence: 1, text: "哥，别把这封信拿给妈看。" } },
+      { authorMessages: [{ messageId: "clerk-author", text: "这一章是值班员的笔录，照录原话，不揣测。" }],
+        workStyle: { sourcePath: "表现输出/本作品描写/作品风格.md", selectedProseStylePath: "表现输出/笔风规则/侦探推理.md", text: "记录时间、动作和原话，不替当事人下结论。" } },
+    ]
+    for (const voiceReferences of voices) await adapter.reviewDraftStyle({ instructions, ...passage, voiceReferences, readOnly: true })
+    expect(complete).toHaveBeenCalledTimes(2)
+    for (const [i, voice] of voices.entries()) {
+      const request = complete.mock.calls[i]![0]
+      expect(request.messages).toHaveLength(2)
+      expect(request.messages[0]).toEqual({ role: "system", content: instructions })
+      const payload = JSON.parse(String(request.messages[1]?.content))
+      expect(payload).toMatchObject(passage)
+      expect(payload.voiceReferences).toEqual(voice)
+      expect(request.tools).toBeUndefined()
+    }
   })
 
   it("loads only the requested editing skills for an isolated review follow-up", async () => {

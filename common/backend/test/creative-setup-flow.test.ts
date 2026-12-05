@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
-import { afterEach, describe, expect, it } from "vitest"
-import { PROTOCOL_VERSION, type SynopsisConversationSendResult } from "@starseafolio/contracts"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { PROTOCOL_VERSION, type FolioUiState, type RevisionDraftVersion, type RevisionDraftVersionListResult, type SynopsisConversationSendResult } from "@starseafolio/contracts"
 import { taggedVolumeFixture } from "./helpers/tagged-volume-fixture.js"
 import { textFixtureModel } from "./helpers/discuss-fixture-text.js"
 import type { AIModelPort } from "../src/application/turns/ports/ai-model-port.js"
@@ -173,6 +173,88 @@ describe("user-confirmed protagonist and volume state machines", () => {
     await expect(invoke(h, "workspace.read", { relativePath: "大纲/第一卷 待命名.批量计划.md" })).rejects.toThrow()
     const original = await invoke<{ content: string }>(h, "workspace.read", { relativePath: first.session.synopsisPath })
     expect(original.content).not.toContain("非法跳过")
+  })
+
+  it("pauses after one confirmed answer, saves a scene, reopens and resumes the same unanswered field", async () => {
+    const { h } = await start()
+    const model = vi.spyOn(h.container.model, "execute")
+    const folioMessages = async () => (await invoke<FolioUiState>(h, "folio.uiState.read", {})).panels.creationDesk.messages
+    const first = await send(h, "先从旧站的末班车写起。")
+    const answer = "话少，喜欢收集旧车票。"
+    const next = await send(h, answer, first.awaitingSetupInput!.questionId)
+    const questionId = next.awaitingSetupInput!.questionId
+    const question = next.messages.at(-1)!
+    const binding = { questionId, sessionId: next.session.sessionId, chapterSequence: 1 }
+    const act = (kind: string, message: string, extra: object = {}) => invoke<SynopsisConversationSendResult>(h,
+      "synopsis.conversation.send", { message, setupAction: { kind, ...binding, ...extra } })
+    const modelCallsBeforePause = model.mock.calls.length
+    expect(modelCallsBeforePause).toBeGreaterThan(0)
+    const folioBeforePause = await folioMessages()
+    expect(JSON.stringify(folioBeforePause)).toContain(answer)
+    const paused = await act("pause", "先写一幕")
+    expect(paused.session.setupInterview).toMatchObject({ mode: "scene", questionId, field: "appearance" })
+    await expect(send(h, "不是样貌答案", questionId)).rejects.toThrow(/暂停|试写/u)
+    const text = "  他把末班车票塞回信封。\n\n　　窗外，卖票的人还等着。"
+    const saved = await act("save", text, { expectedVersionId: null })
+    expect(saved.autoContinue).toBeUndefined()
+    const version = saved.appendedDraft!.draftVersionId
+    const read = (versionId = version) => invoke<RevisionDraftVersion>(h, "chapter.revision.draftVersion.read", { versionId })
+    const firstDraft = await read()
+    expect(firstDraft).toMatchObject({ body: text, source: "manual" })
+    const versions = async () => (await invoke<RevisionDraftVersionListResult>(h, "chapter.revision.draftVersion.list", {
+      revisionTaskId: firstDraft.revisionTaskId,
+    })).versions
+    expect(saved.messages).toEqual(next.messages)
+    expect(model.mock.calls).toHaveLength(modelCallsBeforePause)
+    expect(await folioMessages()).toEqual(folioBeforePause)
+    await expect(act("save", "从失效窗口重复提交。", { expectedVersionId: null })).rejects.toThrow(/草稿已变更/u)
+    await expect(invoke(h, "synopsis.conversation.refreshChoices", { messageId: question.messageId })).rejects.toThrow(/暂停|试写/u)
+    await h.container.openProject(h.workspaceRootRef)
+    const opened = await invoke<SynopsisConversationSendResult>(h, "synopsis.conversation.list", {})
+    expect(opened.session.setupInterview).toEqual(paused.session.setupInterview)
+    expect(opened.session.draftVersionId).toBe(version)
+    expect((await read()).body).toBe(text)
+    for (const stale of [{ sessionId: randomUUID() }, { questionId: first.awaitingSetupInput!.questionId }, { chapterSequence: 2 }]) {
+      await expect(act("save", "不能错存到另一章或旧访谈。", { expectedVersionId: version,
+        expectedBodyDigest: firstDraft.bodyDigest, ...stale })).rejects.toThrow(/过期|焦点章/u)
+    }
+    for (const preciseAction of ["start_compose", "publish"]) {
+      await expect(invoke(h, "synopsis.conversation.send", { message: "从旧按钮触发", preciseAction, chapterSequence: 1,
+        ...(preciseAction === "publish" ? { publishDraftVersionId: version } : {}) })).rejects.toThrow(/暂停|试写/u)
+    }
+    const edited = `${text}\n他在背面写下站名。  `
+    const heading = "第一章 旧站来信"
+    await invoke(h, "chapter.updateRevision", { revisionTaskId: firstDraft.revisionTaskId, draftVersionId: version, heading, body: edited })
+    const edit = await read()
+    expect(edit).toMatchObject({ versionId: version, heading, body: edited })
+    expect(edit.bodyDigest).not.toBe(firstDraft.bodyDigest)
+    const second = "　　她把信推回窗口。\n\n  末班车还没来。  \n"
+    await expect(act("save", second, { expectedVersionId: version, expectedBodyDigest: firstDraft.bodyDigest })).rejects.toThrow(/草稿已变更/u)
+    expect((await versions()).map(v => v.versionId)).toEqual([version])
+    const appended = await act("save", second, { expectedVersionId: version, expectedBodyDigest: edit.bodyDigest })
+    const secondId = appended.appendedDraft!.draftVersionId
+    expect(secondId).not.toBe(version)
+    expect(await read(secondId)).toMatchObject({ parentVersionId: version, heading, body: `${edited}\n\n${second}`, source: "manual" })
+    expect((await read()).body).toBe(edited)
+    await expect(act("save", second, { expectedVersionId: version, expectedBodyDigest: edit.bodyDigest })).rejects.toThrow(/草稿已变更/u)
+    expect((await versions()).map(v => v.versionId)).toEqual([version, secondId])
+    expect(appended.messages).toEqual(next.messages)
+    const waiting = await send(h, "继续：批量推进。")
+    expect(waiting.autoContinue).toBeUndefined()
+    expect(waiting.session.setupInterview?.mode).toBe("scene")
+    expect(await invoke(h, "chapter.list", {})).toEqual([])
+    const resumed = await act("resume", "继续原访谈")
+    expect(resumed.awaitingSetupInput).toEqual(next.awaitingSetupInput)
+    expect(resumed.messages.at(-1)?.choices).toEqual(question.choices)
+    expect(resumed.messages.at(-1)?.content).toBe(question.content)
+    expect(model.mock.calls).toHaveLength(modelCallsBeforePause)
+    expect(await folioMessages()).toEqual(folioBeforePause)
+    expect(resumed.messages).toEqual(next.messages)
+    const advanced = await send(h, "眼角有颗小痣。", questionId)
+    expect(advanced.awaitingSetupInput?.field).toBe("age")
+    await expect(send(h, "把旧答案改成别的。", first.awaitingSetupInput!.questionId)).rejects.toThrow(/过期|已确认/u)
+    expect(await invoke(h, "chapter.list", {})).toEqual([])
+    await expect(invoke(h, "workspace.read", { relativePath: "设定集/人物/主角.json" })).rejects.toThrow()
   })
 
   it("rejects stale answer identities without advancing the questionnaire", async () => {

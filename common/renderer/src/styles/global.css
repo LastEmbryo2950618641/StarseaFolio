@@ -7207,6 +7207,18 @@ a.project-rail-download {
   /* Visible so Todo / advanced menus can open above the composer chrome. */
   overflow: visible;
 }
+.creation-desk-interview-switch {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 4px 12px; padding: 6px 12px; font-size: 12px; color: var(--text-secondary);
+  border-bottom: 1px solid var(--border);
+}
+.creation-desk-footer > .creation-desk-interview-switch { width: min(760px, 100%); margin-inline: auto; }
+.creation-desk-saved-scene { margin: 0 12px 6px; color: var(--text-secondary); font-size: 12px; }
+.creation-desk-saved-scene pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 18vh; overflow: auto; font: inherit; }
+.creation-desk-interview-switch button {
+  padding: 4px 2px; border: 0; background: transparent; color: var(--accent); cursor: pointer;
+}
+.creation-desk-interview-switch button:disabled { color: var(--text-muted); cursor: default; }
 .creation-desk-token-metrics-wrap {
   position: relative;
 }

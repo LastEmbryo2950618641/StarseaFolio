@@ -81,6 +81,27 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
   const edit = (label: string) => latest().getByRole("button", { name: `编辑选项：${label}`, exact: true })
   const sent = () => page.evaluate(() => window.choiceFixture.sent)
 
+  it.each([
+    ["desk", "?desk", 1920, 1128], ["rail", "", 390, 844],
+  ] as const)("shows one pending reply and keeps tool details usable in the %s", async (_layout, query, width, height) => {
+    await page.setViewportSize({ width, height })
+    await page.goto(`${url}${query}`)
+    await latest().waitFor()
+    await page.evaluate(() => { window.choiceFixture.configure({ busy: true, stream: {
+      status: "running", thinking: "", thinkingRounds: [], content: "", searching: [], editing: [], todos: [], compacting: false, updatedAtMs: 1,
+      toolRuns: [{ runId: "read-1", name: "read_file", action: "invoke", round: 1, status: "completed", resultSummary: "已读回本章梗概" }],
+    } }) })
+    const reply = page.locator(".creation-desk-message.pending")
+    const waiting = reply.getByText("正在生成正式回复…", { exact: true })
+    await expect.poll(() => waiting.count()).toBe(1)
+    expect(await waiting.isVisible()).toBe(true)
+    const activity = reply.getByTestId("agent-stream-activity")
+    await activity.locator(":scope > summary").click()
+    await activity.locator("summary").filter({ hasText: "read_file" }).click()
+    await activity.getByText("已读回本章梗概", { exact: true }).waitFor()
+    expect(await waiting.count()).toBe(1)
+  })
+
   it("keeps the long-draft caret visible when typing and when the composer width changes", async () => {
     await page.addInitScript(() => localStorage.setItem("worldseed.creationDeskFooterCollapse", "minimal"))
     await page.goto(`${url}?desk`)
