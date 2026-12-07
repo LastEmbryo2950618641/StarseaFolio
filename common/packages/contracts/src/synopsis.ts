@@ -424,7 +424,28 @@ export const synopsisConversationBudgetAdvisorySchema = z.object({
 })
 export type SynopsisConversationBudgetAdvisory = z.infer<typeof synopsisConversationBudgetAdvisorySchema>
 
+export const synopsisAuthorQuestionSchema = z.object({
+  question: z.string().trim().min(1).max(800),
+  options: z.array(z.object({
+    label: z.string().trim().min(1).max(120),
+    description: z.string().trim().max(700).optional(),
+  }).strict()).max(6),
+}).strict()
+export const pendingSynopsisAuthorQuestionSchema = synopsisAuthorQuestionSchema.extend({
+  questionId: idSchema,
+  chapterSequence: z.number().int().positive(),
+})
+export type PendingSynopsisAuthorQuestion = z.infer<typeof pendingSynopsisAuthorQuestionSchema>
+
+export const synopsisAuthorAnswerSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("option"), optionIndex: z.number().int().min(0).max(5) }).strict(),
+  z.object({ kind: z.literal("custom"), text: z.string().trim().min(1).max(4000) }).strict(),
+  z.object({ kind: z.literal("skip") }).strict(),
+])
+export type SynopsisAuthorAnswer = z.infer<typeof synopsisAuthorAnswerSchema>
+
 export const synopsisConversationStreamSnapshotSchema = z.object({
+  pendingQuestion: pendingSynopsisAuthorQuestionSchema.optional(),
   sessionId: idSchema.optional(),
   status: z.enum(["idle", "running", "completed", "failed"]),
   thinking: z.string().default(""),

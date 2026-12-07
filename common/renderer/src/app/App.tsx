@@ -23,6 +23,7 @@ import type {
   SetupInterviewAction,
   SynopsisConversationStartResult,
   SynopsisConversationStreamSnapshot,
+  SynopsisAuthorAnswer,
   DiscussConfirmationMode,
   DiscussFocusKind,
   SynopsisConversationBudgetAdvisory,
@@ -198,7 +199,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
       setupAnswerTo?: string
       setupAction?: SetupInterviewAction
       publishDraftVersionId?: string
-      preciseAction?: "start_compose" | "discuss_only" | "publish"
+      preciseAction?: import("@starseafolio/contracts").SynopsisPreciseAction
       chapterSequence?: number
     }>,
   ) => Promise<boolean>) | undefined>(undefined)
@@ -1719,6 +1720,13 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
     }
   }
 
+  const answerSynopsisQuestion = async (sessionId: string, questionId: string, answer: SynopsisAuthorAnswer): Promise<void> => {
+    if (project === undefined || synopsisConversation.session?.sessionId !== sessionId) throw new Error("该提问已失效。")
+    await invokeBackend<{ accepted: true }>("synopsis.conversation.answerQuestion", {
+      projectId: project.projectId, workspaceRootRef: project.workspaceRootRef, sessionId, questionId, answer,
+    }, { waitTimeoutMs: 15_000, onWaitTimeout: async () => "abandon" })
+  }
+
   const sendSynopsisMessage = async (
     message: string,
     options?: Readonly<{
@@ -1733,7 +1741,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
       setupAnswerTo?: string
       setupAction?: SetupInterviewAction
       publishDraftVersionId?: string
-      preciseAction?: "start_compose" | "discuss_only" | "publish"
+      preciseAction?: import("@starseafolio/contracts").SynopsisPreciseAction
       chapterSequence?: number
       discussWriteDecision?: { confirmationId: string; decision: "approve" | "reject" }
     }>,
@@ -1887,6 +1895,9 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
         projectId: project.projectId,
         workspaceRootRef: project.workspaceRootRef,
         message,
+        ...(options?.automation === undefined && options?.autoContinued !== true && options?.setupAnswerTo === undefined
+          && options?.preciseAction === undefined && options?.publishDraftVersionId === undefined
+          && options?.discussWriteDecision === undefined && options?.focusLocked !== true ? { interactiveQuestions: true } : {}),
         presentation: {
           ...(novelMajorCategoryRulePath.trim().length === 0 ? {} : { novelMajorCategoryRulePath }),
           ...(novelSubcategoryRulePath.trim().length === 0 ? {} : { novelSubcategoryRulePath }),
@@ -1939,6 +1950,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
           if (
             batchRunningRef.current
             || options?.automation === "batch_chapter"
+            || synopsisStreamRef.current?.pendingQuestion !== undefined
           ) {
             resolve("continue")
             return
@@ -2004,8 +2016,9 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
         synopsisAutoContinueCountRef.current += 1
         return await sendSynopsisMessageRef.current?.(sent.autoContinue.message, { ...options, autoContinued: true }) ?? false
       }
-      const willAutoContinue = options?.automation === undefined && options?.preciseAction === undefined && sent.awaitingSetupInput === undefined
-        && sent.autoContinue !== undefined && synopsisAutoContinueCountRef.current < 40
+      const fromExplicitFlow = options?.setupAnswerTo !== undefined || options?.publishDraftVersionId !== undefined || options?.autoContinued === true
+      const willAutoContinue = fromExplicitFlow && options?.automation === undefined && options?.preciseAction === undefined
+        && sent.awaitingSetupInput === undefined && sent.autoContinue !== undefined && synopsisAutoContinueCountRef.current < 40
       setAgentAutoChainActive(willAutoContinue)
       if (willAutoContinue && sent.autoContinue !== undefined) {
         synopsisAutoContinueCountRef.current += 1
@@ -3893,6 +3906,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
           pendingStagingPromotes={pendingStagingPromotes}
           onSynopsisSend={sendSynopsisMessage}
           onSynopsisStop={stopSynopsisMessage}
+          onSynopsisAnswerQuestion={answerSynopsisQuestion}
           onSynopsisRefreshChoices={refreshSynopsisChoices}
           onSynopsisDeleteTurn={deleteSynopsisTurn}
           onPromoteStaging={promoteStaging}
@@ -4040,6 +4054,8 @@ function synopsisStreamPeekUnchanged(
   next: SynopsisConversationStreamSnapshot,
 ): boolean {
   return previous.status === next.status
+    && previous.sessionId === next.sessionId
+    && previous.pendingQuestion?.questionId === next.pendingQuestion?.questionId
     && previous.updatedAtMs === next.updatedAtMs
     && previous.thinking === next.thinking
     && previous.content === next.content

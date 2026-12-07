@@ -54,8 +54,8 @@ function request(harness: ChapterHarness, method: string, payload: Record<string
   })
 }
 
-async function send(harness: ChapterHarness, message: string): Promise<SynopsisConversationSendResult> {
-  const response = await request(harness, "synopsis.conversation.send", { message, batchProceed: true })
+async function send(harness: ChapterHarness, preciseAction: "volume_start" | "volume_end" | "volume_revise", message: string): Promise<SynopsisConversationSendResult> {
+  const response = await request(harness, "synopsis.conversation.send", { message, preciseAction, chapterSequence: 1, batchProceed: true })
   if (!response.ok) throw new Error(response.error.message)
   return response.data as SynopsisConversationSendResult
 }
@@ -87,11 +87,18 @@ describe("volume boundary marker handshake", () => {
     const message = "开始新卷并继续。"
 
     expect((await start(harness)).session.volumeLifecycle?.phase).toBe("volume_start")
-    const result = await send(harness, message)
+    expect(await request(harness, "synopsis.conversation.send", {
+      message, preciseAction: "volume_end", chapterSequence: 1,
+    })).toMatchObject({ ok: false, error: { message: expect.stringContaining("阶段已变化") } })
+    expect(await request(harness, "synopsis.conversation.send", {
+      message, preciseAction: "volume_start", chapterSequence: 2,
+    })).toMatchObject({ ok: false, error: { message: expect.stringContaining("焦点章节已变化") } })
+    expect(prompts).toEqual([])
+    const result = await send(harness, "volume_start", message)
 
     expect(prompts).toEqual([expect.stringMatching(/^【卷始门禁】.*独立一行输出 <volume-start\/>。/u)])
     expect(result.session.volumeLifecycle?.phase).toBe("protagonist_selection")
-    expect(result.autoContinue).toEqual({ message })
+    expect(result.autoContinue).toBeUndefined()
     expect(await readLifecycle(harness)).toEqual({
       volumeFolderName: DEFAULT_VOLUME_FOLDER_NAME,
       startedAtMs: expect.any(Number),
@@ -102,7 +109,7 @@ describe("volume boundary marker handshake", () => {
     const { model, prompts } = boundaryFixture("确认开始。\n<volume-start/>")
     const harness = await openHarness("Rejected volume start", model, false)
 
-    const result = await send(harness, "开始新卷并继续。")
+    const result = await send(harness, "volume_start", "开始新卷并继续。")
 
     expect(prompts).toEqual([expect.stringMatching(/^【卷始门禁】.*独立一行输出 <volume-start\/>。/u)])
     expect(result.session.volumeLifecycle?.phase).toBe("volume_start")
@@ -120,7 +127,7 @@ describe("volume boundary marker handshake", () => {
     const focusBlocked = { ok: false, error: { message: expect.stringContaining("<volume-end/>") } }
 
     expect(await focusNext()).toMatchObject(focusBlocked)
-    const rejected = await send(harness, "结束本卷。")
+    const rejected = await send(harness, "volume_end", "结束本卷。")
     expect(rejected.session).toMatchObject({
       chapterSequence: 1,
       volumeLifecycle: {
@@ -131,7 +138,7 @@ describe("volume boundary marker handshake", () => {
     expect(await focusNext()).toMatchObject(focusBlocked)
     expect(await readLifecycle(harness)).toBeUndefined()
 
-    const accepted = await send(harness, "结束本卷。")
+    const accepted = await send(harness, "volume_end", "结束本卷。")
     expect(prompts).toHaveLength(2)
     for (const prompt of prompts) expect(prompt).toMatch(/^【卷末门禁】.*独立一行输出 <volume-end\/>。/u)
     expect(accepted.autoContinue).toBeUndefined()
@@ -167,11 +174,11 @@ describe("volume boundary marker handshake", () => {
     })
     const message = "修订当前卷规划。"
 
-    const result = await send(harness, message)
+    const result = await send(harness, "volume_revise", message)
 
     expect(prompts).toEqual([expect.stringMatching(/^【修订门禁】.*独立一行输出 <volume-revise\/>。/u)])
     expect(result.session.volumeLifecycle).toMatchObject({ phase: "revision", ended: true, revision: true })
-    expect(result.autoContinue).toEqual({ message })
+    expect(result.autoContinue).toBeUndefined()
     expect(await readLifecycle(harness)).toMatchObject({ endedAtMs: 2, revisionStartedAtMs: expect.any(Number) })
   })
 })

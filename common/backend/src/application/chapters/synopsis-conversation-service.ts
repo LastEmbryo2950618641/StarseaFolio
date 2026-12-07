@@ -23,6 +23,7 @@ import {
   type SynopsisConversationDeleteTurnResult,
   type SynopsisConversationListResult,
   type SynopsisConversationMessage,
+  type SynopsisAuthorAnswer,
   type SynopsisConversationSendResult,
   type SetupInterviewAction,
   type SynopsisConversationSession,
@@ -669,6 +670,7 @@ export class SynopsisConversationService {
       const placeholder = assembleSynopsisPlaceholderDocument(chapterSequence, title)
       await this.dependencies.workspace.saveSynopsisMarkdown(input.workspaceRootRef, synopsisPath, placeholder)
     }
+    await this.cancelPendingQuestion(input.projectId, input.workspaceRootRef, session.sessionId)
     const nowMs = this.dependencies.now()
     await this.dependencies.conversation.updateSession({
       sessionId: session.sessionId,
@@ -727,6 +729,29 @@ export class SynopsisConversationService {
     return budgetAdvisory === undefined
       ? snapshot
       : { ...snapshot, budgetAdvisory }
+  }
+
+  public async answerQuestion(input: Readonly<{
+    projectId: ProjectId
+    workspaceRootRef: string
+    sessionId: string
+    questionId: string
+    answer: SynopsisAuthorAnswer
+  }>): Promise<{ accepted: true }> {
+    const session = await this.dependencies.conversation.findActiveSession(input.projectId)
+    if (session?.sessionId !== input.sessionId || !synopsisConversationStreamHub.answerQuestion(
+      input.projectId, input.workspaceRootRef, input.sessionId, session.chapterSequence, input.questionId, input.answer,
+    )) {
+      throw new SynopsisInvalidStateError("该提问已处理、已失效，或选项不属于这道题。")
+    }
+    return { accepted: true }
+  }
+
+  public async cancelPendingQuestion(projectId: ProjectId, workspaceRootRef: string, sessionId?: string): Promise<void> {
+    if (!synopsisConversationStreamHub.hasPendingQuestion(projectId, workspaceRootRef, sessionId)) return
+    const active = activeDiscussSends.get(projectId)
+    markSynopsisSendCancelled(projectId)
+    await active
   }
 
   public async contextUsage(input: Readonly<{
@@ -862,12 +887,13 @@ export class SynopsisConversationService {
     projectId: ProjectId
     workspaceRootRef: string
     message: string
+    interactiveQuestions?: true
     autoContinued?: true
     setupAnswerTo?: string
     setupAction?: SetupInterviewAction
     publishDraftVersionId?: string
     /** Creation-desk direct controls: host-owned precise action for this turn. */
-    preciseAction?: "start_compose" | "discuss_only" | "publish"
+    preciseAction?: import("@starseafolio/contracts").SynopsisPreciseAction
     /** Chapter the direct control was rendered for; stale bindings are rejected. */
     chapterSequence?: number
     model: AIModelPort
@@ -914,6 +940,8 @@ export class SynopsisConversationService {
     const batchAutomation = input.automation === "batch_chapter"
     const inputOrigin = conversationInputOrigin(input)
     const preciseHostAction = batchAutomation ? undefined : input.preciseAction
+    // Only explicit workflow entries can consume a message as a setup or progression step.
+    const authorTurn = inputOrigin === "author" && input.setupAnswerTo === undefined
     const confirmationMode = input.confirmationMode ?? "user_key"
     const managedConfirmation = !batchAutomation && (input.confirmationMode !== undefined
       || (input.proceedMode === undefined && input.batchProceed === undefined && input.agentMode === undefined))
@@ -988,7 +1016,7 @@ export class SynopsisConversationService {
     }
     const confirmWrite = managedConfirmation && confirmationMode === "user_all" ? confirmChange : undefined
     const volume = await this.readFocusedVolume(input.workspaceRootRef, session)
-    if (input.setupAction !== undefined || volume.interview?.scenePause !== undefined) {
+    if (input.setupAction !== undefined || (!authorTurn && volume.interview?.scenePause !== undefined)) {
       return this.handleSetupScene(input, session, volume)
     }
     // A bound discussion-only click is local even if a volume or interview still needs work.
@@ -1003,8 +1031,22 @@ export class SynopsisConversationService {
       : volume.atCap && volume.state?.endedAtMs === undefined ? "end"
       : volume.state?.endedAtMs !== undefined && volume.state.revisionStartedAtMs === undefined ? "revise"
       : undefined
+    const requestedBoundary = preciseHostAction === "volume_start" ? "start"
+      : preciseHostAction === "volume_end" ? "end"
+      : preciseHostAction === "volume_revise" ? "revise" : undefined
+    if (requestedBoundary !== undefined && requestedBoundary !== boundaryAction) {
+      throw new SynopsisInvalidStateError("当前卷阶段已变化，请刷新后重试。")
+    }
+    if (agentMode === "plan" && (preciseHostAction === "prepare_volume" || input.setupAnswerTo !== undefined)) {
+      throw new SynopsisInvalidStateError("Plan 模式不能推进开书访谈或写入卷阶段材料。")
+    }
     if (boundaryAction !== undefined) {
-      return this.runVolumeBoundary(input, session, volume, boundaryAction, managedConfirmation ? confirmChange : undefined, confirmWrite)
+      if (requestedBoundary !== undefined || inputOrigin === "automation") {
+        return this.runVolumeBoundary(input, session, volume, boundaryAction, managedConfirmation ? confirmChange : undefined, confirmWrite)
+      }
+      if (preciseHostAction === "start_compose" || preciseHostAction === "prepare_volume" || input.setupAnswerTo !== undefined) {
+        throw new SynopsisInvalidStateError(`请先在卷阶段栏完成「${VOLUME_BOUNDARY_LABEL[boundaryAction]}」。`)
+      }
     }
     await this.hydrateDiscussUsage(input.projectId)
     const priorMessages = await this.dependencies.conversation.listMessages(session.sessionId)
@@ -1029,7 +1071,7 @@ export class SynopsisConversationService {
     let availableProseStylePaths: string[] = []
     let availableNovelMajorCategoryRulePaths: string[] = []
     let availableNovelSubcategoryRulePaths: string[] = []
-    if (styleGateState.status !== "ready") {
+    if (!authorTurn && styleGateState.status !== "ready") {
       const catalog = await this.dependencies.catalog.createSnapshot({
         snapshotId: this.dependencies.createId(),
         projectId: input.projectId,
@@ -1118,7 +1160,7 @@ export class SynopsisConversationService {
         if (!canPublish) throw new SynopsisInvalidStateError("当前模式不能通过讨论确认发布。")
         return await publish(input.publishDraftVersionId)
       }
-      if (workStyleGateReadyAtStart) {
+      if (!authorTurn && workStyleGateReadyAtStart) {
         const gateReply = await new CreativeSetupCoordinator({
           repository: this.dependencies.creativeSetup,
           workspace: this.dependencies.workspace,
@@ -1222,9 +1264,6 @@ export class SynopsisConversationService {
         && session.draftContentState !== "empty" ? focusedWorkingDraft : undefined
       const previousChapterPublished = session.chapterSequence === 1
         || await this.dependencies.chapters.nextChapterSequence(input.projectId) >= session.chapterSequence
-      // Entry provenance and book state, never the wording of the author's message.
-      const authorTurn = !batchAutomation && preciseHostAction === undefined && input.setupAnswerTo === undefined
-        && workStyleGateReadyAtStart && volumePlanningGateWasReady
       if (!authorTurn && preciseMode && preciseHostAction === undefined) writeScope = {}
       const chapterBodyMarkdown = await this.readFocusedCommittedBody(
         input.projectId,
@@ -1378,9 +1417,15 @@ export class SynopsisConversationService {
         ...(startComposeRequirements.length === 0 ? {} : { startComposeRequirements }),
         ...(fullCompose ? { businessStage: "compose" as const } : {}),
         ...(authorTurn || (fullCompose && workStyleGateReadyAtStart && volumePlanningGateWasReady) ? {
-          piTurn: { source: fullCompose ? "start_compose" : inputOrigin === "author" ? "author" : "continuation",
-            synopsisExists: synopsisSnapshot !== undefined, outlineExists: outlineSnapshot !== undefined },
+          piTurn: { source: fullCompose ? "start_compose" : "author",
+            synopsisExists: synopsisSnapshot !== undefined, outlineExists: outlineSnapshot !== undefined,
+            interactiveQuestions: authorTurn && input.interactiveQuestions === true },
         } : {}),
+        ...(authorTurn ? { authorVolumeContext: {
+          ...volume.lifecycle, volumeFolderName: volume.folder,
+          planningReady: volumePlanningGateWasReady, missingPlanning: initialVolumePlanningContext.missing,
+          styleStatus: styleGateState.status,
+        } } : {}),
         ...(fullCompose ? { authorMessage: null } : {}),
         ...(batchAutomation ? { batchAutomation: true } : {}),
         // Allows mid-chapter continueTurn / skip choice gate for single & partial custom.
@@ -1405,10 +1450,10 @@ export class SynopsisConversationService {
         ...(writeScope === undefined ? {} : { writeScope }),
         allowWorkflowTools: workStyleGateReadyAtStart,
         allowChapterWorkflowTools: workStyleGateReadyAtStart && volumePlanningGateWasReady,
-        ...(workStyleGateReadyAtStart
+        ...(!authorTurn && workStyleGateReadyAtStart
           ? { volumePlanning: initialVolumePlanningContext }
           : {}),
-        ...(!workStyleGateReadyAtStart
+        ...(!authorTurn && !workStyleGateReadyAtStart
           ? {
               workStyleGate: {
                 status: styleGateState.status as "awaiting_choice" | "style_selected",
@@ -1446,6 +1491,7 @@ export class SynopsisConversationService {
         const fresh = await this.dependencies.conversation.findSession(session.sessionId) ?? current
         const candidate = draft === undefined ? undefined : await this.findPublishableFocusDraft(input.projectId, fresh.chapterSequence)
         const mayPublish = candidate !== undefined && candidate.draftVersionId === draft?.draftVersionId && canPublish
+          && volumePlanningGateWasReady && boundaryAction === undefined && volume.interview?.scenePause === undefined
           && previousChapterPublished && await this.hasCompleteFocusedPlanning(input.workspaceRootRef, fresh)
         const stream = synopsisConversationStreamHub.peek(input.projectId, session.sessionId)
         const choices = mayPublish ? withDraftConfirmationChoice(discussResult.choices, candidate) : discussResult.choices
@@ -3735,7 +3781,10 @@ export class SynopsisConversationService {
     volumeBoundary?: VolumeBoundaryAction
     /** Host-owned stage entry. Ordinary user turns do not carry a business-stage document. */
     businessStage?: "new-chapter" | "compose"
-    piTurn?: Readonly<{ source: "author" | "continuation" | "start_compose"; synopsisExists: boolean; outlineExists: boolean }>
+    piTurn?: Readonly<{ source: "author" | "start_compose"; synopsisExists: boolean; outlineExists: boolean; interactiveQuestions?: boolean }>
+    authorVolumeContext?: Readonly<ReturnType<typeof buildVolumeLifecycle> & {
+      planningReady: boolean; missingPlanning: readonly string[]; styleStatus: string
+    }>
     directMaterialEdit?: true
     readOnlyCompose?: true
     /** Exact author text. Null for host actions, including stage-entry prompts and button labels. */
@@ -4662,18 +4711,28 @@ export class SynopsisConversationService {
           committedBody: input.chapterBodyMarkdown, workingDraft: focusedDraftMarkdown },
         activeGoals: input.activeGoals, chapterProgress: input.chapterProgress, presentation: input.presentation,
         chapterIntent: input.chapterIntent, readEvidence,
+        volume: fullCompose ? input.volumePlanning : input.authorVolumeContext,
         ...(fullCompose ? { priorAuthorRequirements: input.startComposeRequirements ?? [], writeScope: input.writeScope,
-          volume: input.volumePlanning, hookScheduleAudit: input.hookScheduleAudit } : {}),
+          hookScheduleAudit: input.hookScheduleAudit } : {}),
         workspacePaths: catalog.entries.filter(entry => entry.entryKind === "file").map(entry => entry.relativePath),
       }
       const content = await runPiChapterTurn({ projectId: input.projectId, sessionId: input.sessionId, turnId: sendTurnId,
         binding, history: storedContext, now: this.dependencies.now,
         entry: piTurn.source === "author" ? { source: "author", text: input.userMessage, ...(brackets ? { brackets } : {}) }
-          : { source: "host", instruction: fullCompose ? "宿主操作：按构思阶段说明处理当前章。作者此前提出的要求见材料快照。"
-            : `宿主自动续接（不是作者原话）：${input.userMessage}` },
+          : { source: "host", instruction: "宿主操作：按构思阶段说明处理当前章。作者此前提出的要求见材料快照。" },
         ...(input.signal ? { signal: input.signal } : {}),
         ...(wallLimitMs === undefined ? {} : { deadlineAtMs }),
+        ...(piTurn.interactiveQuestions === true ? { askAuthor: async (question, signal) => {
+          const session = await this.dependencies.conversation.findActiveSession(input.projectId)
+          if (session?.sessionId !== input.sessionId || session.chapterSequence !== input.chapterSequence) {
+            throw new SynopsisInvalidStateError("焦点章已变化，无法向作者提问。")
+          }
+          return synopsisConversationStreamHub.waitForQuestionAnswer(input.projectId, input.workspaceRootRef, input.sessionId, {
+            ...question, questionId: this.dependencies.createId(), chapterSequence: input.chapterSequence,
+          }, signal)
+        } } : {}),
         systemPrompt: [systemRules.text, phasePrompt.text, catalogText(),
+          ...(piTurn.interactiveQuestions === true ? ["需要作者选择剧情方向或补充关键事实时，使用 ask_question 把问题和选项直接呈现在创作台，等待真实回答。避免在正文重复同一组选项；可以先说明取舍。有足够依据时直接推进。"] : []),
           ...(input.agentMode === "plan" ? ["当前是 Plan 只读模式；可以查阅和讨论，不能写入或发布。"] : [])].join("\n\n"),
         materials: `以下是本书当前材料快照，不是作者的新指令。\n${JSON.stringify(material)}`,
         available: name => name === "request_read" || isSynopsisToolAvailable(name, callbacks()),
@@ -7999,7 +8058,8 @@ export class SynopsisConversationService {
       return {
         session: await this.withVolumeLifecycle(input.workspaceRootRef, focused),
         messages: [...await this.projectMessages(input)],
-        ...(accepted && action !== "end" ? { autoContinue: { message: input.message } } : {}),
+        ...(accepted && action !== "end" && conversationInputOrigin(input) === "automation"
+          ? { autoContinue: { message: input.message } } : {}),
       }
     } finally {
       synopsisConversationStreamHub.clear(input.projectId)

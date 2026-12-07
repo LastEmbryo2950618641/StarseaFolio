@@ -145,7 +145,7 @@ describe("creative setup real model boundary", () => {
       const planPath = `大纲/${volumeFolderName}.批量计划.md`
       const send = (message: string, setupAnswerTo?: string) => invoke<SynopsisConversationSendResult>(h,
         "synopsis.conversation.send", { message, batchProceed: true,
-          ...(setupAnswerTo === undefined ? {} : { setupAnswerTo }) })
+          ...(setupAnswerTo === undefined ? { preciseAction: "prepare_volume", chapterSequence: 1 } : { setupAnswerTo }) })
       const issuedIds = new Set<string>()
       const confirmed = { protagonist: {} as Record<string, string>, volume: {} as Record<string, string> }
       const assertQuestion = async (result: SynopsisConversationSendResult, scope: string, field: string) => {
@@ -170,8 +170,10 @@ describe("creative setup real model boundary", () => {
       expect(await repository.find(h.projectId, "protagonist")).toBeUndefined()
       expect(await repository.find(h.projectId, volumeScope)).toBeUndefined()
       await invoke(h, "synopsis.conversation.start")
-      const boundary = await send("开始第一卷。")
-      expect(boundary.autoContinue?.message).toBe("开始第一卷。")
+      const boundary = await invoke<SynopsisConversationSendResult>(h, "synopsis.conversation.send", {
+        message: "开始第一卷。", preciseAction: "volume_start", chapterSequence: 1, batchProceed: true,
+      })
+      expect(boundary.autoContinue).toBeUndefined()
       complete.mockClear()
       let result = await send("矿工少年修仙，靠锻造改变命运；先确认主角与本卷设定。")
       expect(complete).toHaveBeenCalledTimes(1)

@@ -34,6 +34,7 @@ async function invoke<T>(harness: ChapterHarness, method: string, payload: Recor
 function volumeStartFixtureModel(model: AIModelPort = new FakeAiModelAdapter(randomUUID)): AIModelPort {
   return {
     info: model.info,
+    ...(model.compressContext === undefined ? {} : { compressContext: model.compressContext.bind(model) }),
     execute: async (request, options) => {
       if (options?.phasePrompt?.text.includes("独立一行输出 <volume-start/>")) {
         return {
@@ -193,7 +194,7 @@ describe("cold-start style gate flow", () => {
       }> }>
     }>(harness, "synopsis.conversation.send", {
       ...base,
-      message: "根据我的构思规划第一卷。",
+      message: "根据我的构思规划第一卷。", preciseAction: "prepare_volume", chapterSequence: 1,
       batchProceed: true,
     })
 
@@ -345,7 +346,7 @@ describe("cold-start style gate flow", () => {
       messages: Array<{ role: string; content: string }>
     }>(harness, "synopsis.conversation.send", {
       ...base,
-      message: "先完成剧情梗概。",
+      message: "先完成剧情梗概。", preciseAction: "prepare_volume", chapterSequence: 1, proceedMode: "single",
     })
     const assistant = discussion.messages.filter((message) => message.role === "assistant").at(-1)
     expect(assistant?.content).toContain("当前卷规划仍未完成")
@@ -400,6 +401,7 @@ describe("cold-start style gate flow", () => {
     const discussOptions: Array<{ outputMode?: string; onSchemaRepair?: unknown; prompt?: string }> = []
     const model: AIModelPort = {
       info: delegate.info,
+      compressContext: delegate.compressContext.bind(delegate),
       execute: async (request, options) => {
         modelRequests.push(request)
         if (request.phase === "synopsis_discuss") {
@@ -433,15 +435,15 @@ describe("cold-start style gate flow", () => {
     expect(assessWorkStyleMarkdown(seededStyle).complete).toBe(false)
     const boundary = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.send", {
       ...base,
-      message: "开始第一卷。",
+      message: "开始第一卷。", preciseAction: "volume_start", chapterSequence: 1, batchProceed: true,
     })
-    expect(boundary.autoContinue?.message).toBe("开始第一卷。")
+    expect(boundary.autoContinue).toBeUndefined()
     const sent = await invoke<{
       session: { synopsisPath: string }
       messages: Array<{ role: string; content: string; choices?: SynopsisConversationChoice[] }>
     }>(harness, "synopsis.conversation.send", {
       ...base,
-      message: "灾变来临前，主角发现自己能预知危险。",
+      message: "灾变来临前，主角发现自己能预知危险。", preciseAction: "prepare_volume", chapterSequence: 1, proceedMode: "single",
     })
 
     const assistant = sent.messages.filter((message) => message.role === "assistant").at(-1)
@@ -482,7 +484,7 @@ describe("cold-start style gate flow", () => {
       autoContinue?: { message: string }
     }>(harness, "synopsis.conversation.send", {
       ...base,
-      message: "按你的推荐来定风格",
+      message: "按你的推荐来定风格", preciseAction: "prepare_volume", chapterSequence: 1,
       batchProceed: true,
     })
     expect(discussOptions.at(-1)?.prompt).toContain("<compose-work-style>")
@@ -540,9 +542,9 @@ describe("cold-start style gate flow", () => {
     )
     const boundary = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.send", {
       ...base,
-      message: "开始第一卷。",
+      message: "开始第一卷。", preciseAction: "volume_start", chapterSequence: 1, batchProceed: true,
     })
-    expect(boundary.autoContinue?.message).toBe("开始第一卷。")
+    expect(boundary.autoContinue).toBeUndefined()
 
     const sent = await invoke<{
       session: { synopsisPath: string }
@@ -553,7 +555,7 @@ describe("cold-start style gate flow", () => {
       }>
     }>(harness, "synopsis.conversation.send", {
       ...base,
-      message: "重生回到灾变前，我提前囤满物资。",
+      message: "重生回到灾变前，我提前囤满物资。", preciseAction: "prepare_volume", chapterSequence: 1,
       batchProceed: true,
     })
 

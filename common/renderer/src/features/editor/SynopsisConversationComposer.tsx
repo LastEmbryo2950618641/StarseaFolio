@@ -7,6 +7,7 @@ import {
   windowCreationDeskMessages,
 } from "./creation-desk-render-budget.js"
 import {
+  synopsisAuthorQuestionSchema,
   type DiscussConfirmationMode,
   type DiscussFocusKind,
   type DiscussProceedStage,
@@ -14,6 +15,8 @@ import {
   type SetupInterviewAction,
   type SynopsisConversationSession,
   type SynopsisConversationStreamSnapshot,
+  type PendingSynopsisAuthorQuestion,
+  type SynopsisAuthorAnswer,
   type SynopsisConversationTodo,
   type SynopsisStagingPromoteProposal,
   type ChapterNarrativeIntent,
@@ -83,7 +86,7 @@ import { type DiscussFocusChapterOption } from "./synopsis-path.js"
 import { useDeductionGoals } from "./use-deduction-goals.js"
 import { SynopsisChoiceComposerProvider, useChoiceDraft } from "./SynopsisChoiceComposerContext.js"
 import { SynopsisChoiceGroup } from "./SynopsisChoiceGroup.js"
-import { choiceContribution, choiceIdentity, latestSetupQuestionId, directSynopsisChoiceOptions, type DirectSynopsisChoiceOptions } from "./synopsis-choice-state.js"
+import { choiceContribution, choiceIdentity, directSynopsisChoiceOptions, type DirectSynopsisChoiceOptions } from "./synopsis-choice-state.js"
 import {
   formatChapterIngestDetail,
   useChapterIngestActivity,
@@ -151,11 +154,12 @@ type Props = Readonly<{
     setupAnswerTo?: string
     setupAction?: SetupInterviewAction
     publishDraftVersionId?: string
-    preciseAction?: "start_compose" | "discuss_only" | "publish"
+    preciseAction?: import("@starseafolio/contracts").SynopsisPreciseAction
     chapterSequence?: number
     discussWriteDecision?: { confirmationId: string; decision: "approve" | "reject" }
   }>): Promise<boolean | void>
   onStop?(): Promise<void>
+  onAnswerQuestion?: ((sessionId: string, questionId: string, answer: SynopsisAuthorAnswer) => Promise<void>) | undefined
   onRefreshChoices(messageId: string): Promise<void>
   onDeleteTurn?(messageId: string): Promise<void>
   onPromoteStaging(): Promise<void>
@@ -224,14 +228,27 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
     workspaceRootRef: props.workspaceRootRef,
   })
   const chapterSequence = props.session?.chapterSequence ?? 1
+  const questionSessionId = props.stream?.sessionId
+  const pendingQuestion = props.busy && props.stream?.status === "running" && questionSessionId === props.session?.sessionId
+    && props.stream.pendingQuestion?.chapterSequence === chapterSequence ? props.stream.pendingQuestion : undefined
   const threadRef = useRef<HTMLDivElement>(null)
   const composerInputRef = useRef<HTMLTextAreaElement>(null)
+  const questionCardRef = useRef<HTMLElement>(null)
   const advancedMenuRef = useRef<HTMLDivElement>(null)
   const stickToLatestRef = useRef(true)
   const [showJumpToLatest, setShowJumpToLatest] = useState(false)
   const isRail = props.layout === "rail"
   const showFooterToolbar = !isRail && footerCollapse === "full"
-  const visibleMessages = props.messages.filter((message) => message.hidden !== true)
+  const interview = props.session?.setupInterview
+  const lifecycle = props.session?.volumeLifecycle
+  const publicationBlocked = interview !== undefined
+    || (lifecycle !== undefined && lifecycle.phase !== "writing" && lifecycle.phase !== "revision")
+  // Saved conversations can contain actions offered under an older workflow or focus.
+  const visibleMessages = props.messages.filter((message) => message.hidden !== true).map((message) => {
+    if (message.choices === undefined || !publicationBlocked) return message
+    const choices = message.choices.filter((choice) => choice.action !== "promote_draft_to_body" || choice.publishDraftVersionId === undefined)
+    return choices.length === message.choices.length ? message : { ...message, choices }
+  })
   const windowedMessages = windowCreationDeskMessages(visibleMessages, historyExpanded)
   const streamPreview = extractAssistantPreview(props.stream?.content)
   // Stream can be "completed" while send() still persists; don't keep showing Stop.
@@ -262,27 +279,23 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
   const sendMessage = useCallback(async (message: string, selection?: DirectSynopsisChoiceOptions): Promise<void> => {
     stickToLatestRef.current = true
     setShowJumpToLatest(false)
-    const setupAnswerTo = selection === undefined && props.session?.setupInterview?.mode !== "scene"
-      ? latestSetupQuestionId(props.messages) : undefined
     await props.onSend(message, {
       confirmationMode,
       noProgressGuardEnabled: noProgressGuard.enabled,
       noProgressGuardLimit: noProgressGuard.limit,
-      ...(setupAnswerTo === undefined ? {} : { setupAnswerTo }),
       ...selection,
     })
     await goals.refresh()
-  }, [
-    confirmationMode,
-    goals.refresh,
-    noProgressGuard,
-    props.messages,
-    props.session?.setupInterview?.mode,
-    props.onSend,
-  ])
+  }, [confirmationMode, goals.refresh, noProgressGuard, props.onSend])
 
-  const interview = props.session?.setupInterview
   const sceneMode = interview?.mode === "scene"
+  const volumeControl = lifecycle === undefined || interview !== undefined || isRail ? undefined
+    : lifecycle.phase === "volume_start" ? { action: "volume_start", label: "开始本卷" } as const
+    : lifecycle.phase === "volume_end" ? (lifecycle.ended
+      ? { action: "volume_revise", label: "开始卷修订" } as const
+      : { action: "volume_end", label: "结束本卷" } as const)
+    : lifecycle.phase === "writing" || lifecycle.phase === "revision" ? undefined
+    : { action: "prepare_volume", label: "准备本卷" } as const
   const [interviewBusy, setInterviewBusy] = useState(false)
   const sendInterview = async (message: string, action: SetupInterviewAction): Promise<boolean> => {
     if (interviewBusy || props.busy || props.running) return false
@@ -307,12 +320,20 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
     composerInputRef.current?.focus()
   }, [])
 
+  const pendingQuestionId = pendingQuestion?.questionId
+  useLayoutEffect(() => {
+    const thread = threadRef.current
+    const card = questionCardRef.current
+    if (pendingQuestionId === undefined || thread === null || card === null) return
+    thread.scrollTop += card.getBoundingClientRect().top - thread.getBoundingClientRect().top - 8
+  }, [pendingQuestionId])
+
   useEffect(() => {
-    if (!stickToLatestRef.current) return
+    if (pendingQuestionId !== undefined || !stickToLatestRef.current) return
     const thread = threadRef.current
     if (thread === null) return
     thread.scrollTop = thread.scrollHeight
-  }, [props.messages.length, props.busy, props.stream?.thinking, props.stream?.thinkingRounds, props.stream?.content, props.stream?.searching, props.stream?.editing, props.stream?.toolRuns, props.stream?.compacting, chapterIngest?.current, chapterIngest?.phaseLabel])
+  }, [props.messages.length, props.busy, pendingQuestionId, props.stream?.thinking, props.stream?.thinkingRounds, props.stream?.content, props.stream?.searching, props.stream?.editing, props.stream?.toolRuns, props.stream?.compacting, chapterIngest?.current, chapterIngest?.phaseLabel])
 
   useEffect(() => {
     if (!advancedMenuOpen) return
@@ -537,17 +558,26 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
                   ? <article className="creation-desk-message assistant pending" aria-live="polite">
                       <div className="creation-desk-message-avatar" aria-hidden="true"><Bot size={16} /></div>
                       <div className="creation-desk-message-body">
-                        <header>Agent{discussPhase === "finalizing" ? " · 收尾中" : " · 进行中"}</header>
+                        <header>Agent{pendingQuestion ? " · 等待你回答" : discussPhase === "finalizing" ? " · 收尾中" : " · 进行中"}</header>
                         <AgentStructuredBody
                           segments={buildLiveTimeline(props.stream, streamPreview, discussPhase)}
                           streaming
-                          discussPhase={discussPhase}
+                          discussPhase={pendingQuestion ? "idle" : discussPhase}
                           compacting={compacting}
                           chapterIngest={chapterIngest}
                           {...(props.onOpenSettingsLineage === undefined
                             ? {}
                             : { onOpenSettingsLineage: props.onOpenSettingsLineage })}
                         />
+                        {pendingQuestion && questionSessionId && props.onAnswerQuestion && <AuthorQuestionCard
+                          key={pendingQuestion.questionId}
+                          cardRef={questionCardRef}
+                          question={pendingQuestion}
+                          onAnswer={async (answer) => {
+                            await props.onAnswerQuestion!(questionSessionId, pendingQuestion.questionId, answer)
+                            scrollThreadToLatest()
+                          }}
+                        />}
                       </div>
                     </article>
                   : showBackgroundActivity
@@ -567,7 +597,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
                     : null}
               </>}
         </div>
-        {showJumpToLatest
+        {showJumpToLatest && pendingQuestionId === undefined
           ? <button
               type="button"
               className="creation-desk-jump-latest"
@@ -582,10 +612,10 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
       </div>
 
       <footer
-        className={`creation-desk-footer${isRail ? "" : ` collapse-${footerCollapse}`}`}
+        className={`creation-desk-footer${isRail ? "" : ` collapse-${footerCollapse}`}${pendingQuestion ? " is-waiting-for-answer" : ""}`}
         data-footer-collapse={isRail ? undefined : footerCollapse}
       >
-        {isRail
+        {isRail || pendingQuestion
           ? null
           : <button
               type="button"
@@ -603,7 +633,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
             >
               <span className="creation-desk-footer-handle-grip" aria-hidden="true" />
             </button>}
-        {showFooterToolbar
+        {!pendingQuestion && showFooterToolbar
           ? <div className="creation-desk-control-stack">
               {props.session !== undefined && props.onSetFocus !== undefined
                 ? <CreationDeskFocusBar
@@ -718,7 +748,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
         {goals.error !== undefined
           ? <div className="creation-desk-goals-error" role="alert">{goals.error}</div>
           : null}
-        {discussStatusLabel === undefined || footerCollapse === "minimal"
+        {pendingQuestion || discussStatusLabel === undefined || footerCollapse === "minimal"
           ? null
           : <p className="creation-desk-discuss-status" data-testid="creation-desk-discuss-status" aria-live="polite">
               {discussStatusLabel}
@@ -728,7 +758,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
           key={JSON.stringify([props.workspaceRootRef, props.projectId, props.session.sessionId, chapterSequence, interview.questionId])}
           session={props.session} fieldLabel={interview.fieldLabel} questionId={interview.questionId}
           workspaceRootRef={props.workspaceRootRef} busy={interviewBusy || props.busy || props.running} onAction={sendInterview}
-        /> : <>
+        /> : null}
         {interview?.mode === "questions" && props.session ? <div className="creation-desk-interview-switch">
           <span>开书访谈 · {interview.fieldLabel}</span>
           <button type="button" disabled={props.running || props.busy || choicesRefreshing || interviewBusy}
@@ -738,11 +768,19 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
         <CreationDeskComposerInput
           compact={isRail}
           footerCollapse={isRail ? "full" : footerCollapse}
+          {...(interview?.mode === "questions" ? {
+            explicitSubmit: { label: "提交访谈答案", run: (message: string) => sendMessage(message, { setupAnswerTo: interview.questionId }) },
+          } : volumeControl !== undefined && props.session !== undefined ? {
+            explicitSubmit: { label: volumeControl.label, allowEmpty: true, run: (message: string) => sendMessage(message || volumeControl.label, {
+              preciseAction: volumeControl.action, chapterSequence: props.session!.chapterSequence,
+            }) },
+          } : {})}
           projectId={props.projectId}
           workspaceRootRef={props.workspaceRootRef}
           sessionId={props.session?.sessionId}
           inputRef={composerInputRef}
           busy={props.busy}
+          waitingForAnswer={pendingQuestionId !== undefined}
           running={props.running}
           showStop={showStop}
           replyFinalizing={replyFinalizing}
@@ -781,7 +819,6 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
           {...(props.draftRestore === undefined ? {} : { draftRestore: props.draftRestore })}
           {...(props.onStop === undefined ? {} : { onStop: props.onStop })}
         />
-        </>}
       </footer>
     </div>
   </div></SynopsisChoiceComposerProvider>
@@ -795,6 +832,7 @@ type ComposerInputProps = Readonly<{
   sessionId: string | undefined
   inputRef: React.RefObject<HTMLTextAreaElement | null>
   busy: boolean
+  waitingForAnswer: boolean
   running: boolean
   showStop: boolean
   replyFinalizing: boolean
@@ -819,6 +857,7 @@ type ComposerInputProps = Readonly<{
   onNoProgressGuardChange(next: NoProgressGuardPrefs): void
   publishSelections: readonly Readonly<{ identity: string; text: string; versionId: string }>[]
   onSend(message: string, publishDraftVersionId?: string): Promise<void>
+  explicitSubmit?: Readonly<{ label: string; allowEmpty?: boolean; run(message: string): Promise<void> }>
   onStop?(): Promise<void>
   onStartTurn(): void
   chapterWorkflowEnabled?: boolean
@@ -873,7 +912,7 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
       if (frame !== 0) window.cancelAnimationFrame(frame)
       observer.disconnect()
     }
-  }, [draft, hideChrome, props.inputRef])
+  }, [draft, hideChrome, props.inputRef, props.waitingForAnswer])
 
   useEffect(() => {
     if (bookIdeaPrompts.length < 2) return
@@ -956,6 +995,16 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
     }
   }, [activeProfile, props.compact])
 
+  const stopButton = <button
+    type="button"
+    className="creation-desk-stop"
+    data-testid="creation-desk-stop"
+    title="讨论仍在进行，停止将丢弃本轮未完成回复"
+    disabled={props.onStop === undefined}
+    onClick={() => { void props.onStop?.() }}
+  >
+    <Square size={15} aria-hidden="true" />停止
+  </button>
   const submit = async (): Promise<void> => {
     const message = (draft ?? "").trim()
     if (message.length === 0 || props.busy || props.running) return
@@ -1044,7 +1093,7 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
         />
       </label>
       <p className="creation-desk-advanced-hint">
-        默认关闭。开启后：工作区无实质进展、Todo/工具空转、步骤连续失败达到此次数后硬停；关闭则不因空转硬停（预算上限仍生效）。
+        此设置用于批量和阶段流程。普通创作对话达到调用阈值时，Agent 会在自行发起的下一次请求中收到进度和资源复核提醒。
       </p>
     </div>
     <p className="creation-desk-advanced-hint">先补齐剧情梗概与细纲，再开始正文</p>
@@ -1055,6 +1104,13 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
           <span><Play size={15} aria-hidden="true" />{props.running ? "正文推演工具运行中" : "调用正文推演工具"}</span><small>根据当前梗概生成新草稿</small>
         </button>}
   </div>
+
+  if (props.waitingForAnswer) {
+    return <div className="creation-desk-answer-status">
+      <span role="status" data-testid="creation-desk-discuss-status">等待你回答</span>
+      {stopButton}
+    </div>
+  }
 
   return <div className={`creation-desk-composer${props.compact === true ? " is-compact" : ""}${isMinimal ? " is-minimal" : ""}`}>
     {hideChrome
@@ -1103,6 +1159,15 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
       }}
     />
     <div className="creation-desk-composer-actions">
+      {props.explicitSubmit !== undefined && !props.showStop && !props.replyFinalizing && <button
+        type="button" className="synopsis-open-file" data-testid="creation-desk-explicit-submit"
+        disabled={props.busy || props.running || (!props.explicitSubmit.allowEmpty && !draft?.trim())}
+        onClick={() => {
+          const message = draft?.trim() ?? ""
+          composer.reset()
+          void props.explicitSubmit?.run(message)
+        }}
+      >{props.explicitSubmit.label}</button>}
       {hideChrome || mobile ? null : modelControls}
       {hideChrome
         ? null
@@ -1133,16 +1198,7 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
               : null}
           </div>}
       {props.showStop
-        ? <button
-            type="button"
-            className="creation-desk-stop"
-            data-testid="creation-desk-stop"
-            title="讨论仍在进行，停止将丢弃本轮未完成回复"
-            disabled={props.onStop === undefined}
-            onClick={() => { void props.onStop?.(); }}
-          >
-            <Square size={15} aria-hidden="true" />停止
-          </button>
+        ? stopButton
         : props.replyFinalizing
           ? <button
               type="button"
@@ -1191,6 +1247,89 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
 
 function isChapterIngestFailureContent(content: string): boolean {
   return /章节入库失败|图治理执行失败|重试图修订|重试图治|请排查错误后重试/u.test(content)
+}
+
+function AuthorQuestionHistory({ args }: { args: string | undefined }): React.JSX.Element | null {
+  if (args === undefined) return null
+  let parsed: unknown
+  try { parsed = JSON.parse(args) } catch { return null }
+  const question = synopsisAuthorQuestionSchema.safeParse(parsed)
+  if (!question.success) return null
+  return <div className="creation-desk-author-question-history">
+    <p>{question.data.question}</p>
+    {question.data.options.length > 0 && <ol>
+      {question.data.options.map((option, index) => <li key={index}>
+        <strong>{option.label}</strong>{option.description && <p>{option.description}</p>}
+      </li>)}
+    </ol>}
+  </div>
+}
+
+function AuthorQuestionCard({ cardRef, question, onAnswer }: Readonly<{
+  cardRef: React.RefObject<HTMLElement | null>
+  question: PendingSynopsisAuthorQuestion
+  onAnswer(answer: SynopsisAuthorAnswer): Promise<void>
+}>): React.JSX.Element {
+  const [text, setText] = useState("")
+  const [customOpen, setCustomOpen] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState<string>()
+  const submitted = useRef(false)
+  const customInputRef = useRef<HTMLTextAreaElement>(null)
+  const hasOptions = question.options.length > 0
+  const showCustom = !hasOptions || customOpen
+  const displayText = text.trim()
+  const titleId = `author-question-${question.questionId}`
+  const customId = `${titleId}-custom`
+  useEffect(() => {
+    if (!customOpen) return
+    const input = customInputRef.current
+    input?.focus({ preventScroll: true })
+    input?.form?.scrollIntoView({ block: "end", inline: "nearest" })
+  }, [customOpen])
+  const submit = async (answer: SynopsisAuthorAnswer) => {
+    if (submitted.current) return
+    submitted.current = true
+    setSubmitting(true)
+    setError(undefined)
+    try {
+      await onAnswer(answer)
+      // Keep controls disabled until the next stream snapshot removes this question.
+    } catch (reason) {
+      submitted.current = false
+      setSubmitting(false)
+      setError(reason instanceof Error ? reason.message : "回答未送达，请重试。")
+    }
+  }
+  return <section ref={cardRef} className="creation-desk-author-question" aria-labelledby={titleId} aria-busy={submitting}>
+    <p id={titleId} className="creation-desk-author-question-title">{question.question}</p>
+    {hasOptions && <div className="creation-desk-author-question-options">
+      {question.options.map((option, index) => <button
+        type="button" key={index} disabled={submitting}
+        onClick={() => { void submit({ kind: "option", optionIndex: index }) }}
+      >
+        <strong>{option.label}</strong>
+        {option.description && <span>{option.description}</span>}
+      </button>)}
+    </div>}
+    <form onSubmit={(event) => {
+      event.preventDefault()
+      if (showCustom && displayText) void submit({ kind: "custom", text: displayText })
+    }}>
+      <div id={`${customId}-field`} className="creation-desk-author-question-field" hidden={!showCustom}>
+        <label htmlFor={customId}>自定义回答</label>
+        <textarea ref={customInputRef} id={customId} rows={2} maxLength={4000} value={text}
+          disabled={submitting || !showCustom} onChange={(event) => setText(event.target.value)} />
+      </div>
+      <div className="creation-desk-author-question-actions">
+        {showCustom && <button type="submit" disabled={submitting || !displayText}>{submitting ? "提交中…" : "提交回答"}</button>}
+        {hasOptions && <button type="button" disabled={submitting} aria-expanded={showCustom} aria-controls={`${customId}-field`}
+          onClick={() => setCustomOpen(open => !open)}>{showCustom ? "收起自填" : "自己填写"}</button>}
+        <button type="button" disabled={submitting} onClick={() => { void submit({ kind: "skip" }) }}>跳过这题</button>
+      </div>
+      {error && <p role="alert">{error}</p>}
+    </form>
+  </section>
 }
 
 const CreationDeskMessage = memo(function CreationDeskMessage(props: Readonly<{
@@ -1629,6 +1768,7 @@ function renderAgentProcessSegment(input: Readonly<{
               <code className="agent-stream-run-call" title={call}>{call}</code>
               <small>{formatSynopsisToolRunStatus(item)}</small>
             </div>
+            {item.name === "ask_question" && item.status !== "running" && <AuthorQuestionHistory args={item.arguments} />}
             {item.resultSummary === undefined
               ? null
               : <pre className="agent-stream-run-output">{item.resultSummary}</pre>}

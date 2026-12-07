@@ -66,6 +66,7 @@ import {
   synopsisConversationListPayloadSchema,
   synopsisConversationSetFocusPayloadSchema,
   synopsisConversationSendPayloadSchema,
+  synopsisConversationAnswerQuestionPayloadSchema,
   synopsisConversationRefreshChoicesPayloadSchema,
   synopsisConversationDiscardLastUserTurnPayloadSchema,
   synopsisConversationDeleteTurnPayloadSchema,
@@ -675,6 +676,7 @@ export class BackendFacade {
           projectId: payload.projectId,
           workspaceRootRef: payload.workspaceRootRef,
           message: payload.message,
+          ...(payload.interactiveQuestions === true ? { interactiveQuestions: true } : {}),
           ...(payload.preciseAction === undefined ? {} : { preciseAction: payload.preciseAction }),
           ...(payload.chapterSequence === undefined ? {} : { chapterSequence: payload.chapterSequence }),
           ...(payload.publishDraftVersionId === undefined ? {} : { publishDraftVersionId: payload.publishDraftVersionId }),
@@ -724,6 +726,11 @@ export class BackendFacade {
           }
         }
         return result
+      }
+      case "synopsis.conversation.answerQuestion": {
+        const payload = synopsisConversationAnswerQuestionPayloadSchema.parse(request.payload)
+        const runtime = await this.container.getRuntime(payload.projectId, payload.workspaceRootRef)
+        return runtime.createSynopsisConversationService().answerQuestion(payload)
       }
       case "synopsis.conversation.refreshChoices": {
         const payload = synopsisConversationRefreshChoicesPayloadSchema.parse(request.payload)

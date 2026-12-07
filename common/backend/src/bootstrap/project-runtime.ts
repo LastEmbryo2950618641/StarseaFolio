@@ -1797,6 +1797,7 @@ export class ProjectRuntime {
   public async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    await this.createSynopsisConversationService().cancelPendingQuestion(this.projectId, this.workspaceRootRef)
     for (const job of this.revisionJobs.values()) job.controller.abort(new Error("应用关闭，图同步已中断"))
     await Promise.all([...this.revisionJobs.values()].map((job) => job.done))
     await this.waitForHistoryWrites()

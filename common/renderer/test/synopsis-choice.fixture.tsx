@@ -16,11 +16,13 @@ type FixtureContext = {
   emptyChoices: boolean
   focusLocked: boolean
   chapterWorkflowEnabled: boolean
+  pendingVolumeStart?: boolean
 }
 
 export type ChoiceFixture = {
   sent: { message: string; options: unknown }[]
   actions: string[]
+  answers: { sessionId: string; questionId: string; answer: unknown }[]
   configure(patch: Partial<FixtureContext>): void
   restore(text: string): void
 }
@@ -29,7 +31,7 @@ declare global {
   interface Window { choiceFixture: ChoiceFixture }
 }
 
-window.choiceFixture = { sent: [], actions: [], configure: () => {}, restore: () => {} }
+window.choiceFixture = { sent: [], actions: [], answers: [], configure: () => {}, restore: () => {} }
 const confirmationFixture = new URLSearchParams(window.location.search).get("confirmation")
 const fixtureChoices: SynopsisConversationChoice[] = confirmationFixture === "write"
   ? [
@@ -40,6 +42,9 @@ const fixtureChoices: SynopsisConversationChoice[] = confirmationFixture === "wr
       confirmationFixture === "publish"
         ? { label: "发布正文", action: "promote_draft_to_body", chapterSequence: 1, publishDraftVersionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }
         : { label: "开始构思", action: "start_compose", chapterSequence: 1 },
+      ...(confirmationFixture === "publish" ? [{
+        label: "草稿可以，发布正文（v3）", action: "promote_draft_to_body" as const, publishDraftVersionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      }] : []),
       { label: "只讨论", action: "discuss_only", chapterSequence: 1 },
     ]
 
@@ -86,15 +91,23 @@ function Fixture(): React.JSX.Element {
       sessionId: context.sessionId, projectId: context.projectId, chapterSequence, title: "测试",
       synopsisPath: "测试梗概.md", focusKind: "plot_synopsis", status: "active", createdAtMs: 1, updatedAtMs: 1,
       volumeLifecycle: { ...buildVolumeLifecycle({
-        started: chapterSequence === 1, styleReady: false, protagonistReady: false,
-        conceptionReady: false, chapterCount: 0, chapterLimit: 0,
+        started: chapterSequence === 1 && context.pendingVolumeStart !== true,
+        styleReady: confirmationFixture === "publish", protagonistReady: confirmationFixture === "publish",
+        ...(confirmationFixture === "publish" ? { opening: "开端", climaxes: "高潮", ending: "结局", subplots: "暂无" } : {}),
+        conceptionReady: confirmationFixture === "publish", chapterCount: 0, chapterLimit: 0,
       }), volumeFolderName: volumeName },
+      ...(context.questionId === undefined || confirmationFixture !== null ? {} : {
+        setupInterview: { mode: "questions", questionId: context.questionId, scope: "protagonist", field: "personality", fieldLabel: "性格爱好" },
+      }),
       synopsisContentState: "empty", outlineContentState: "empty", draftContentState: "empty",
     }}
     messages={[{ ...message, messageId: "message-1", choices: context.emptyChoices ? [] : choices }, message]}
     busy={context.busy} stream={context.stream} running={context.running} focusLocked={context.focusLocked}
     chapterWorkflowEnabled={context.chapterWorkflowEnabled} draftRestore={draftRestore}
     onSend={(text, options) => { window.choiceFixture.sent.push({ message: text, options }); return Promise.resolve() }}
+    onAnswerQuestion={async (sessionId, questionId, answer) => {
+      window.choiceFixture.answers.push({ sessionId, questionId, answer })
+    }}
     onStartTurn={() => { window.choiceFixture.actions.push("start-turn") }}
     onPromoteStaging={() => { window.choiceFixture.actions.push("promote-staging"); return Promise.resolve() }}
     onRejectStagingPromote={() => { window.choiceFixture.actions.push("reject-staging"); return Promise.resolve() }}

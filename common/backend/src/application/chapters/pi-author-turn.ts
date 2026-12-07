@@ -1,6 +1,6 @@
 import { Agent, type AgentTool } from "@earendil-works/pi-agent-core"
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai"
-import { readRequestSchema, type ModelContextMessage, type ModelContextMessageDraft, type ReadRequest, type VisibleModelContextMessage } from "@starseafolio/contracts"
+import { readRequestSchema, synopsisAuthorQuestionSchema, type ModelContextMessage, type ModelContextMessageDraft, type ReadRequest, type SynopsisAuthorAnswer, type VisibleModelContextMessage } from "@starseafolio/contracts"
 import type { AuthorModelBinding, UserMessageBrackets } from "../turns/ports/ai-model-port.js"
 import { omitHistoricalToolRequests } from "./compose-tool-request.js"
 import { DISCUSS_PROVIDER_TOOLS, type DiscussProviderToolName } from "./discuss-provider-tools.js"
@@ -94,6 +94,7 @@ type ChapterTurnInput = Readonly<{
   invoke: (name: DiscussProviderToolName, args: unknown, signal: AbortSignal, round: number) => Promise<Record<string, unknown>>
   persist: (messages: ModelContextMessageDraft[]) => Promise<void>
   summarize: (receipt: Record<string, unknown>) => string
+  askAuthor?: (question: ReturnType<typeof synopsisAuthorQuestionSchema.parse>, signal: AbortSignal) => Promise<SynopsisAuthorAnswer>
   nextNotice: (completedRounds: number) => string | undefined
   declined: () => string | undefined
   onUsage: (message: AssistantMessage) => Promise<void>
@@ -121,6 +122,45 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string>
       return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: { summary: input.summarize(receipt) }, isError: receipt.status === "error" }
     },
   }))
+  const askAuthor = input.askAuthor
+  if (askAuthor) {
+    tools.push({
+      name: "ask_question",
+      label: "询问作者",
+      description: "在需要作者在创作方向之间作决定、或缺少关键信息而不能可靠推断时，直接展示一道可回答的问题。提供少量有区别的选项，开放问题用空数组。等待作者点选、自填或跳过，再按实际回执推进。回答只提供创作意见，不代替写入确认。",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["question", "options"],
+        properties: {
+          question: { type: "string", minLength: 1, maxLength: 800 },
+          options: {
+            type: "array", maxItems: 6,
+            items: {
+              type: "object", additionalProperties: false, required: ["label"],
+              properties: {
+                label: { type: "string", minLength: 1, maxLength: 120 },
+                description: { type: "string", maxLength: 700 },
+              },
+            },
+          },
+        },
+      },
+      async execute(_id, args, piSignal) {
+        check()
+        const operationSignal = piSignal ? AbortSignal.any([signal, piSignal]) : signal
+        const question = synopsisAuthorQuestionSchema.parse(args)
+        const answer = await askAuthor(question, operationSignal)
+        operationSignal.throwIfAborted()
+        const option = answer.kind === "option" ? question.options[answer.optionIndex] : undefined
+        const summary = answer.kind === "skip" ? "作者跳过了提问" : `作者回答：${answer.kind === "custom" ? answer.text : option!.label}`
+        return {
+          content: [{ type: "text", text: JSON.stringify({ name: "ask_question", question: question.question, answer, ...(option === undefined ? {} : { option }) }) }],
+          details: { summary },
+        }
+      },
+    })
+  }
   const agent = new Agent({
     initialState: { model: binding.model, thinkingLevel: binding.thinkingLevel, systemPrompt: input.systemPrompt,
       tools, messages: restoreHistory(input.history, binding.model) },

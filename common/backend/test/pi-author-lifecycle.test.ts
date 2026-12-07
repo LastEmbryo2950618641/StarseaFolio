@@ -3,11 +3,11 @@ import { access, copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall, type Message } from "@earendil-works/pi-ai"
-import { PROTOCOL_VERSION, type SynopsisConversationDeleteTurnResult, type SynopsisConversationSendResult } from "@starseafolio/contracts"
+import { PROTOCOL_VERSION, type SynopsisConversationDeleteTurnResult, type SynopsisConversationSendResult, type SynopsisConversationStreamSnapshot } from "@starseafolio/contracts"
 import Database from "better-sqlite3"
 import { afterEach, expect, it, vi } from "vitest"
 import { BackendContainer, BackendFacade } from "../src/index.js"
-import { openChapterHarness, prepareChapterPlanning, type ChapterHarness } from "./helpers/chapter-coordination-harness.js"
+import { openChapterHarness, prepareChapterPlanning, seedCommittedChapter, type ChapterHarness } from "./helpers/chapter-coordination-harness.js"
 import { piAuthorFixture, piCall } from "./helpers/pi-author-fixture.js"
 import { bindPiAuthorModel } from "../src/infrastructure/models/pi-author-model.js"
 import { defaultDeepSeekRuntimeConfig } from "@starseafolio/config"
@@ -50,6 +50,131 @@ function nativeRows(h: Pick<ChapterHarness, "applicationDataRoot" | "projectId">
 }
 const missing = (h: Scope, p: string) => expect(access(join(h.workspaceRootRef, p))).rejects.toMatchObject({ code: "ENOENT" })
 
+const question = { question: "第二章从哪里切入？", options: [{ label: "从修伞铺开始", description: "先写熟悉的街坊。" }] }
+const peekQuestion = (h: ChapterHarness, sessionId: string) => rpc<SynopsisConversationStreamSnapshot>(h.facade, h, "synopsis.conversation.streamPeek", { sessionId })
+const answerQuestion = (h: ChapterHarness, payload: object) => rpc<{ accepted: true }>(h.facade, h, "synopsis.conversation.answerQuestion", payload)
+
+it.each([
+  [{ kind: "option", optionIndex: 0 }, "作者回答：从修伞铺开始"],
+  [{ kind: "custom", text: "让林棠先去车站。" }, "作者回答：让林棠先去车站。"],
+  [{ kind: "skip" }, "作者跳过了提问"],
+] as const)("waits for a real author answer inside the original Pi call (%j)", async (answer, summary) => {
+  let calls = 0
+  const h = await book(context => {
+    if (++calls === 1) {
+      expect(context.messages.some(message => message.role === "system" && message.toolsAdded?.some(tool => tool.name === "ask_question"))).toBe(true)
+      return batch(fauxToolCall("ask_question", question, { id: "ask-1" }))
+    }
+    expect(calls).toBe(2)
+    const results = context.messages.filter(message => message.role === "toolResult")
+    expect(results).toMatchObject([{ toolName: "ask_question", toolCallId: "ask-1", isError: false }])
+    const payload = results[0]?.content[0]
+    expect(payload?.type === "text" && JSON.parse(payload.text)).toMatchObject({ question: question.question, answer,
+      ...(answer.kind === "option" ? { option: question.options[0] } : {}) })
+    expect(context.messages.filter(message => message.role === "user" && message.content === "帮我决定第二章的方向。")).toHaveLength(1)
+    return fauxAssistantMessage("我会按这个结果继续构思。")
+  })
+  const { session } = await rpc(h.facade, h, "synopsis.conversation.list")
+  const sessionId = session.sessionId
+  const running = chat(h, "帮我决定第二章的方向。", { interactiveQuestions: true })
+  void running.catch(() => undefined)
+  try {
+    const pending = await vi.waitFor(async () => {
+      const snapshot = await peekQuestion(h, sessionId)
+      expect(snapshot.pendingQuestion).toMatchObject({ ...question, chapterSequence: session.chapterSequence })
+      return snapshot.pendingQuestion!
+    }, { timeout: 5000 })
+    const { questionId } = pending
+    expect(calls).toBe(1)
+    expect(nativeRows(h, sessionId)).toMatchObject([{ role: "assistant", content: [{ id: "ask-1" }] }])
+    const otherSession = randomUUID()
+    expect((await peekQuestion(h, otherSession)).pendingQuestion).toBeUndefined()
+    await expect(answerQuestion(h, { sessionId: otherSession, questionId, answer })).rejects.toThrow("已失效")
+    await expect(answerQuestion(h, { sessionId, questionId: randomUUID(), answer })).rejects.toThrow("已失效")
+    await expect(answerQuestion(h, { sessionId, questionId, answer: { kind: "option", optionIndex: 1 } })).rejects.toThrow("不属于这道题")
+    const responses = await Promise.allSettled([1, 2].map(() => answerQuestion(h, { sessionId, questionId, answer })))
+    expect(responses.filter(result => result.status === "fulfilled")).toEqual([{ status: "fulfilled", value: { accepted: true } }])
+    const result = await running
+    expect(calls).toBe(2)
+    expect(result.autoContinue).toBeUndefined()
+    expect(result.messages.at(-1)?.toolRuns).toMatchObject([{ name: "ask_question", status: "completed", resultSummary: summary }])
+    const rows = nativeRows(h, sessionId)
+    expect(rows).toMatchObject([{ role: "assistant" }, { role: "toolResult", toolCallId: "ask-1" }, { role: "assistant" }])
+    if (answer.kind === "option") {
+      await h.facade.close()
+      facades.delete(h.facade)
+      const reopened = new BackendFacade(await BackendContainer.open({ applicationDataRoot: h.applicationDataRoot, promptPackageRoot }))
+      facades.add(reopened)
+      const restored = { ...h, facade: reopened }
+      expect((await rpc(reopened, restored, "synopsis.conversation.list")).messages.at(-1)?.toolRuns).toMatchObject([{ name: "ask_question", resultSummary: summary }])
+      expect(nativeRows(h, sessionId)).toEqual(rows)
+      expect((await peekQuestion(restored, sessionId)).pendingQuestion).toBeUndefined()
+      await expect(answerQuestion(restored, { sessionId, questionId, answer })).rejects.toThrow("已失效")
+    }
+  } finally {
+    if ((await peekQuestion(h, sessionId).catch(() => undefined))?.pendingQuestion) {
+      await rpc(h.facade, h, "synopsis.conversation.discardLastUserTurn", { sessionId })
+    }
+  }
+})
+
+it("ends a waiting question on Stop without starting a second model request", async () => {
+  let calls = 0
+  const h = await book(() => { expect(++calls).toBe(1); return batch(fauxToolCall("ask_question", question, { id: "stopped-ask" })) })
+  const { session: { sessionId } } = await rpc(h.facade, h, "synopsis.conversation.list")
+  const running = chat(h, "需要选择时问我。", { interactiveQuestions: true }).catch(error => error)
+  const pending = await vi.waitFor(async () => {
+    const snapshot = await peekQuestion(h, sessionId)
+    expect(snapshot.pendingQuestion).toBeDefined()
+    return snapshot.pendingQuestion!
+  }, { timeout: 5000 })
+  const stopped = await rpc(h.facade, h, "synopsis.conversation.discardLastUserTurn", { sessionId })
+  await running
+  expect(stopped.messages.at(-1)?.error).toBe("用户停止对话")
+  expect((await peekQuestion(h, sessionId)).pendingQuestion).toBeUndefined()
+  expect(nativeRows(h, sessionId)).toMatchObject([
+    { role: "assistant", stopReason: "toolUse" },
+    { role: "toolResult", toolCallId: "stopped-ask", isError: true },
+    { role: "assistant", stopReason: "aborted" },
+  ])
+  await expect(answerQuestion(h, { sessionId, questionId: pending.questionId, answer: { kind: "skip" } })).rejects.toThrow("已失效")
+  expect(calls).toBe(1)
+})
+
+it("cancels a live question when the author moves to another chapter", async () => {
+  let calls = 0
+  const h = await book(() => {
+    expect(++calls).toBe(1)
+    return batch(fauxToolCall("ask_question", question, { id: "chapter-bound-ask" }))
+  })
+  await seedCommittedChapter(h)
+  const { session } = await rpc(h.facade, h, "synopsis.conversation.list")
+  const { sessionId, chapterSequence } = session
+  const running = chat(h, "需要选择时问我。", { interactiveQuestions: true }).catch(error => error)
+  const pending = await vi.waitFor(async () => {
+    const snapshot = await peekQuestion(h, sessionId)
+    expect(snapshot.pendingQuestion).toMatchObject({ chapterSequence })
+    return snapshot.pendingQuestion!
+  }, { timeout: 5000 })
+  const focused = await rpc(h.facade, h, "synopsis.conversation.setFocus", { chapterSequence: chapterSequence + 1 })
+  await running
+  expect(focused.session).toMatchObject({ sessionId, chapterSequence: chapterSequence + 1 })
+  expect((await peekQuestion(h, sessionId)).pendingQuestion).toBeUndefined()
+  await expect(answerQuestion(h, { sessionId, questionId: pending.questionId, answer: { kind: "skip" } })).rejects.toThrow("已失效")
+  expect(nativeRows(h, sessionId).find(m => m.role === "toolResult" && m.toolCallId === "chapter-bound-ask")).toMatchObject({ isError: true })
+  expect(calls).toBe(1)
+})
+
+it("keeps plain text questions non-interactive and does not offer the tool to older clients", async () => {
+  const h = await book(context => {
+    expect(context.messages.some(message => message.role === "system" && message.toolsAdded?.some(tool => tool.name === "ask_question"))).toBe(false)
+    return fauxAssistantMessage("你想写修伞铺还是车站？")
+  })
+  const result = await chat(h, "给我两个方向。")
+  expect(result.messages.at(-1)?.content).toBe("你想写修伞铺还是车站？")
+  expect((await peekQuestion(h, result.session.sessionId)).pendingQuestion).toBeUndefined()
+})
+
 it("uses the host-private snapshot directory for real file operations, never falling back when it is unavailable", async () => {
   let round = 0
   const h = await book(async context => {
@@ -87,6 +212,78 @@ it("stops after one text reply, even when both author and assistant quote plausi
   expect(nativeRows(h, result.session.sessionId)).toMatchObject([{ role: "assistant", content: [{ type: "text", text: reply }] }])
   expect(await readFile(join(h.workspaceRootRef, before.session.synopsisPath))).toEqual(synopsis)
   await missing(h, path)
+})
+
+it("writes and patches a versioned first chapter in an unprepared book, without advancing setup or publishing", async () => {
+  const draftPath = "工作草稿/第1章.md"
+  const heading = "伞里的旧票"
+  const initial = "林棠抬起眼。\n\n「是你父亲的伞。」客人说。\n\n她认出了车票上的日期。"
+  const replacement = "门上的铜铃响了三下。林棠抬起眼。\n\n「这把伞在车站等了你七年。」客人说。"
+  const anchor = initial.slice(0, initial.indexOf("\n\n她认出"))
+  let rounds = 0
+  let synopsisPath: string, outlinePath: string
+  const h = await openChapterHarness("雨夜修伞铺", { workStyleGateReady: false, creativeSetupReady: false,
+    model: piAuthorFixture(context => {
+      const receipts = context.messages.filter(m => m.role === "toolResult")
+      switch (++rounds) {
+        case 1:
+          expect(context.systemPrompt ?? "").not.toContain("卷始门禁")
+          expect(context.systemPrompt ?? "").not.toContain("<tool-request>")
+          return batch(
+            fauxToolCall("write_file", { path: synopsisPath, content: `# ${heading}\n\n雨夜来客送来破伞，林棠发现伞里有张旧车票。` }, { id: "first-synopsis" }),
+            fauxToolCall("write_file", { path: outlinePath, content: `# ${heading}\n\n1. 林棠守店。\n2. 客人送伞。\n3. 林棠认出日期。` }, { id: "first-outline" }),
+            fauxToolCall("write_file", { path: draftPath, content: initial }, { id: "first-draft" }),
+          )
+        case 2:
+          expect(JSON.stringify(context.messages)).toContain("达到 1 次提醒阈值")
+          for (const receipt of receipts) expect(receipt.isError, JSON.stringify(receipt.content)).toBe(false)
+          expect(receipts.map(r => [r.toolCallId, r.isError])).toEqual([
+            ["first-synopsis", false], ["first-outline", false], ["first-draft", false],
+          ])
+          return fauxAssistantMessage("第一章草稿已保存。")
+        case 3:
+          return batch(fauxToolCall("read_file", { path: draftPath }, { id: "read-before-edit" }))
+        case 4: {
+          const read = receipts.at(-1)!
+          expect(read).toMatchObject({ toolCallId: "read-before-edit", isError: false })
+          const block = read.content[0]!
+          if (block.type !== "text") throw new Error("Missing read receipt")
+          const { result } = JSON.parse(block.text)
+          expect(result.content).toBe(initial)
+          return batch(fauxToolCall("edit_file", { path: draftPath, baseDigest: result.baseDigest,
+            ops: [{ oldText: anchor, newText: replacement }] }, { id: "edit-first-draft" }))
+        }
+        case 5:
+          expect(receipts.at(-1)).toMatchObject({ toolCallId: "edit-first-draft", isError: false })
+          return fauxAssistantMessage("已保存局改版本。")
+        default: throw new Error("Host continued an ended Pi turn")
+      }
+    }) })
+  roots.push(h.root); facades.add(h.facade)
+  const before = await rpc(h.facade, h, "synopsis.conversation.start")
+  synopsisPath = before.session.synopsisPath
+  outlinePath = synopsisPath.replace("[剧情梗概]", "[剧情细纲]")
+  expect(before.session.volumeLifecycle?.phase).toBe("volume_start")
+  const options = { maxModelCalls: 1, presentation: { minimumWordCount: 1, maximumWordCount: 300 } }
+  const first = await chat(h, "写第一章，梗概、细纲和草稿都保存。", options)
+  expect(rounds).toBe(2)
+  expect(first).toMatchObject({ session: { chapterSequence: 1, volumeLifecycle: { phase: "volume_start", chapterCount: 0 } } })
+  expect(first.awaitingSetupInput).toBeUndefined(); expect(first.autoContinue).toBeUndefined()
+  expect(first.appendedDraft?.draftVersionId).toBeTruthy()
+  expect(await readFile(join(h.workspaceRootRef, synopsisPath), "utf8")).toContain("雨夜来客送来破伞")
+  expect(await readFile(join(h.workspaceRootRef, outlinePath), "utf8")).toContain("林棠认出日期")
+  const revised = await chat(h, "加入三下铜铃，替换客人的第一句，其余保持。", options)
+  expect(rounds).toBe(5); expect(revised.autoContinue).toBeUndefined()
+  expect(revised.session.sessionId).toBe(first.session.sessionId)
+  expect(revised.appendedDraft?.draftVersionId).toBeTruthy()
+  expect(revised.appendedDraft?.draftVersionId).not.toBe(first.appendedDraft?.draftVersionId)
+  const readDraft = (versionId: string) => rpc<{ body: string }>(h.facade, h, "chapter.revision.draftVersion.read", { versionId })
+  expect((await readDraft(first.appendedDraft!.draftVersionId)).body).toBe(initial)
+  expect((await readDraft(revised.appendedDraft!.draftVersionId)).body).toBe(initial.replace(anchor, replacement))
+  expect(nativeRows(h, revised.session.sessionId).filter(m => m.role === "toolResult").map(m => [m.toolCallId, m.isError])).toEqual([
+    ["first-synopsis", false], ["first-outline", false], ["first-draft", false], ["read-before-edit", false], ["edit-first-draft", false],
+  ])
+  expect(await rpc(h.facade, h, "chapter.list")).toEqual([])
 })
 
 it("projects old tool-shaped replies as history and runs native DeepSeek Responses calls through the author entry", async () => {

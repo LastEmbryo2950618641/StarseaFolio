@@ -1,5 +1,7 @@
 import type {
   DiscussProceedProgress,
+  PendingSynopsisAuthorQuestion,
+  SynopsisAuthorAnswer,
   SynopsisConversationStreamEdit,
   SynopsisConversationStreamRun,
   SynopsisConversationStreamSearch,
@@ -155,8 +157,57 @@ function searchKey(item: Readonly<{ query: string; round?: number | undefined }>
 export class SynopsisConversationStreamHub {
   private readonly byProject = new Map<string, MutableSnapshot>()
   private readonly cumulativeUsageByProject = new Map<string, MutableUsage>()
+  private readonly questions = new Map<string, {
+    workspaceRootRef: string
+    sessionId: string
+    question: PendingSynopsisAuthorQuestion
+    answer: (value: SynopsisAuthorAnswer) => void
+    cancel: (reason: unknown) => void
+  }>()
+
+  public waitForQuestionAnswer(projectId: string, workspaceRootRef: string, sessionId: string, question: PendingSynopsisAuthorQuestion, signal: AbortSignal): Promise<SynopsisAuthorAnswer> {
+    signal.throwIfAborted()
+    const current = this.byProject.get(projectId)
+    if (current?.sessionId !== sessionId || current.status !== "running" || this.questions.has(projectId)) {
+      throw new Error("当前创作会话无法显示提问。")
+    }
+    return new Promise((resolve, reject) => {
+      const close = () => {
+        this.questions.delete(projectId)
+        current.updatedAtMs = Date.now()
+        signal.removeEventListener("abort", abort)
+      }
+      const cancel = (reason: unknown) => { close(); reject(reason) }
+      const abort = () => cancel(signal.reason)
+      this.questions.set(projectId, { workspaceRootRef, sessionId, question, answer: (answer) => { close(); resolve(answer) }, cancel })
+      current.updatedAtMs = Date.now()
+      signal.addEventListener("abort", abort, { once: true })
+    })
+  }
+
+  public answerQuestion(projectId: string, workspaceRootRef: string, sessionId: string, chapterSequence: number, questionId: string, answer: SynopsisAuthorAnswer): boolean {
+    const pending = this.questions.get(projectId)
+    const current = this.byProject.get(projectId)
+    if (!pending || current?.status !== "running" || current.sessionId !== sessionId
+      || pending.workspaceRootRef !== workspaceRootRef || pending.sessionId !== sessionId
+      || pending.question.questionId !== questionId || pending.question.chapterSequence !== chapterSequence
+      || (answer.kind === "option" && !pending.question.options[answer.optionIndex])) return false
+    pending.answer(answer)
+    return true
+  }
+
+  public hasPendingQuestion(projectId: string, workspaceRootRef: string, sessionId?: string): boolean {
+    const pending = this.questions.get(projectId)
+    return pending !== undefined && pending.workspaceRootRef === workspaceRootRef
+      && (sessionId === undefined || pending.sessionId === sessionId)
+  }
+
+  private cancelQuestion(projectId: string): void {
+    this.questions.get(projectId)?.cancel(new Error("当前创作提问已失效。"))
+  }
 
   public begin(projectId: string, sessionId: string, nowMs: number): void {
+    this.cancelQuestion(projectId)
     this.ensureCumulative(projectId)
     // Multi-turn work (Auto continuation, choice replies) must not lose the open plan between sends.
     const previous = this.byProject.get(projectId)
@@ -389,6 +440,7 @@ export class SynopsisConversationStreamHub {
   }
 
   public complete(projectId: string, nowMs: number, final?: Readonly<{ thinking?: string; content?: string }>): void {
+    this.cancelQuestion(projectId)
     const current = this.byProject.get(projectId)
     if (current === undefined) return
     if (final?.thinking !== undefined) {
@@ -404,6 +456,7 @@ export class SynopsisConversationStreamHub {
   }
 
   public fail(projectId: string, error: string, nowMs: number): void {
+    this.cancelQuestion(projectId)
     const current = this.byProject.get(projectId)
     if (current === undefined) {
       this.byProject.set(projectId, {
@@ -463,8 +516,11 @@ export class SynopsisConversationStreamHub {
         updatedAtMs: 0,
       }
     }
+    const pending = this.questions.get(projectId)
+    const pendingQuestion = current.status === "running" && pending?.sessionId === current.sessionId ? pending?.question : undefined
     return {
       ...(current.sessionId === undefined ? {} : { sessionId: current.sessionId }),
+      ...(pendingQuestion === undefined ? {} : { pendingQuestion }),
       status: current.status,
       thinking: current.thinking,
       thinkingRounds: mapThinkingRounds(current.thinkingRounds),
@@ -486,6 +542,7 @@ export class SynopsisConversationStreamHub {
   }
 
   public clear(projectId: string): void {
+    this.cancelQuestion(projectId)
     this.byProject.delete(projectId)
   }
 

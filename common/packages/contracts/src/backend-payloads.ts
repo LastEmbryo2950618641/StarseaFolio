@@ -15,6 +15,7 @@ import {
   discussFocusKindSchema,
   discussProceedModeSchema,
   setupInterviewActionSchema,
+  synopsisAuthorAnswerSchema,
 } from "./synopsis.js"
 
 import { idSchema } from "./ids.js"
@@ -379,13 +380,20 @@ export type SynopsisConversationSetFocusPayload = z.infer<typeof synopsisConvers
 export const synopsisConversationAutomationSchema = z.enum(["batch_chapter"])
 export type SynopsisConversationAutomation = z.infer<typeof synopsisConversationAutomationSchema>
 
+export const synopsisPreciseActionSchema = z.enum([
+  "start_compose", "discuss_only", "publish", "volume_start", "volume_end", "volume_revise", "prepare_volume",
+])
+export type SynopsisPreciseAction = z.infer<typeof synopsisPreciseActionSchema>
+
 export const synopsisConversationSendPayloadSchema = projectSettingsReadPayloadSchema.extend({
   message: z.string().min(1),
   setupAction: setupInterviewActionSchema.optional(),
   publishDraftVersionId: idSchema.optional(),
-  preciseAction: z.enum(["start_compose", "discuss_only", "publish"]).optional(),
+  preciseAction: synopsisPreciseActionSchema.optional(),
   chapterSequence: z.number().int().positive().optional(),
   setupAnswerTo: z.string().min(1).max(100).optional(),
+  /** This client can render and answer a live, native Pi question. */
+  interactiveQuestions: z.literal(true).optional(),
   /** Client is echoing a host continuation, not submitting new author text. Grants no capability. */
   autoContinued: z.literal(true).optional(),
   presentation: turnStartPayloadSchema.shape.presentation,
@@ -442,6 +450,13 @@ export const synopsisConversationSendPayloadSchema = projectSettingsReadPayloadS
     || value.discussWriteDecision !== undefined || value.lockedChapterSequence !== undefined || value.batchProceed === true)) {
     ctx.addIssue({ code: "custom", path: ["setupAction"], message: "访谈操作不能与答题、自动推进或发布合并" })
   }
+  const volumeControl = value.preciseAction === "prepare_volume" || value.preciseAction === "volume_start"
+    || value.preciseAction === "volume_end" || value.preciseAction === "volume_revise"
+  if (volumeControl && (value.chapterSequence === undefined || value.automation !== undefined
+    || value.automationStep !== undefined || value.setupAnswerTo !== undefined || value.publishDraftVersionId !== undefined
+    || value.discussWriteDecision !== undefined || value.lockedChapterSequence !== undefined)) {
+    ctx.addIssue({ code: "custom", path: ["preciseAction"], message: "卷阶段操作须绑定焦点章，不能与自动化、答题或发布合并" })
+  }
   return { ...value, message }
 })
 export const synopsisConversationRefreshChoicesPayloadSchema = projectSettingsReadPayloadSchema.extend({
@@ -474,6 +489,11 @@ export const synopsisConversationStreamPeekPayloadSchema = projectSettingsReadPa
   sessionId: idSchema.optional(),
 })
 export type SynopsisConversationStreamPeekPayload = z.infer<typeof synopsisConversationStreamPeekPayloadSchema>
+export const synopsisConversationAnswerQuestionPayloadSchema = projectSettingsReadPayloadSchema.extend({
+  sessionId: idSchema,
+  questionId: idSchema,
+  answer: synopsisAuthorAnswerSchema,
+}).strict()
 
 export const contextUsageCategoryIdSchema = z.enum([
   "system_rules",
@@ -875,6 +895,7 @@ export const backendPayloadSchemas = {
   "synopsis.conversation.restoreTurn": synopsisConversationRestoreTurnPayloadSchema,
   "synopsis.conversation.acknowledgeBudget": synopsisConversationAcknowledgeBudgetPayloadSchema,
   "synopsis.conversation.streamPeek": synopsisConversationStreamPeekPayloadSchema,
+  "synopsis.conversation.answerQuestion": synopsisConversationAnswerQuestionPayloadSchema,
   "synopsis.conversation.contextUsage": synopsisConversationContextUsagePayloadSchema,
   "synopsis.conversation.resolveTurnInput": synopsisResolveTurnInputPayloadSchema,
   "synopsis.conversation.beginTurn": synopsisBeginTurnPayloadSchema,

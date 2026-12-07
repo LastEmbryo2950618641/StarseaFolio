@@ -169,11 +169,12 @@ type Props = Readonly<{
     setupAnswerTo?: string
     setupAction?: import("@starseafolio/contracts").SetupInterviewAction
     publishDraftVersionId?: string
-    preciseAction?: "start_compose" | "discuss_only" | "publish"
+    preciseAction?: import("@starseafolio/contracts").SynopsisPreciseAction
     chapterSequence?: number
     discussWriteDecision?: { confirmationId: string; decision: "approve" | "reject" }
   }>): Promise<boolean | void>
   onSynopsisStop?(): Promise<void>
+  onSynopsisAnswerQuestion?: (sessionId: string, questionId: string, answer: import("@starseafolio/contracts").SynopsisAuthorAnswer) => Promise<void>
   onSynopsisRefreshChoices(messageId: string): Promise<void>
   onSynopsisDeleteTurn?(messageId: string): Promise<void>
   onPromoteStaging(): Promise<void>
@@ -285,6 +286,7 @@ export function EditorArea(props: Props): React.JSX.Element {
           ? {}
           : { pendingStagingPromotes: props.pendingStagingPromotes })}
         onSend={props.onSynopsisSend}
+        onAnswerQuestion={props.onSynopsisAnswerQuestion}
         {...(props.onSynopsisStop === undefined
           ? {}
           : { onStop: props.onSynopsisStop })}

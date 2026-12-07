@@ -1,7 +1,8 @@
 import type { SynopsisConversationChoice, SynopsisConversationMessage } from "@starseafolio/contracts"
 
 export type DirectSynopsisChoiceOptions = Readonly<
-  | { preciseAction: "start_compose" | "discuss_only"; chapterSequence: number }
+  | { preciseAction: "start_compose" | "discuss_only" | "volume_start" | "volume_end" | "volume_revise" | "prepare_volume"; chapterSequence: number }
+  | { setupAnswerTo: string }
   | { preciseAction: "publish"; publishDraftVersionId: string; chapterSequence: number }
   | { publishDraftVersionId: string }
   | { discussWriteDecision: { confirmationId: string; decision: "approve" | "reject" } }

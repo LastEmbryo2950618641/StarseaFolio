@@ -93,12 +93,12 @@ async function start(): Promise<{ h: ChapterHarness; inputs: Record<string, unkn
 }
 
 async function send(h: ChapterHarness, message: string, setupAnswerTo?: string): Promise<SynopsisConversationSendResult> {
-  const result = await invoke<SynopsisConversationSendResult>(h, "synopsis.conversation.send", { message, batchProceed: true,
-    ...(setupAnswerTo === undefined ? {} : { setupAnswerTo }) })
-  // Fresh sessions first verify the volume boundary marker on a standalone turn.
-  if (result.autoContinue?.message !== message) return result
+  const { session } = await invoke<SynopsisConversationSendResult>(h, "synopsis.conversation.list", {})
+  if (session.volumeLifecycle?.phase === "volume_start") {
+    await invoke(h, "synopsis.conversation.send", { message, preciseAction: "volume_start", chapterSequence: session.chapterSequence, batchProceed: true })
+  }
   return invoke(h, "synopsis.conversation.send", { message, batchProceed: true,
-    ...(setupAnswerTo === undefined ? {} : { setupAnswerTo }) })
+    ...(setupAnswerTo === undefined ? { preciseAction: "prepare_volume", chapterSequence: session.chapterSequence } : { setupAnswerTo }) })
 }
 
 function chapterWriteAttemptModel(inputs: Record<string, unknown>[], volumeFolderName?: string): AIModelPort {
@@ -163,7 +163,7 @@ describe("user-confirmed protagonist and volume state machines", () => {
       const source = await h.container.workspace.readMarkdown(h.workspaceRootRef, `大纲/第一卷 待命名${suffix}`)
       await h.container.workspace.saveUserMarkdown(h.workspaceRootRef, `大纲/${volume}${suffix}`, source.replaceAll("第一卷 待命名", volume))
     }
-    const ordinary = await send(h, message)
+    const ordinary = await invoke<SynopsisConversationSendResult>(h, "synopsis.conversation.send", { message, batchProceed: true })
     expect(ordinary.session.synopsisPath).toContain("第一卷 待命名")
     expect(ordinary.autoContinue).toBeUndefined()
     const batch = (message: string) => invoke<SynopsisConversationSendResult>(h, "synopsis.conversation.send", { message, automation: "batch_chapter" })
@@ -259,7 +259,9 @@ describe("user-confirmed protagonist and volume state machines", () => {
     await expect(act("save", second, { expectedVersionId: version, expectedBodyDigest: edit.bodyDigest })).rejects.toThrow(/草稿已变更/u)
     expect((await versions()).map(v => v.versionId)).toEqual([version, secondId])
     expect(appended.messages).toEqual(next.messages)
-    const waiting = await send(h, "继续：批量推进。")
+    const waiting = await invoke<SynopsisConversationSendResult>(h, "synopsis.conversation.send", {
+      message: "继续：批量推进。", automation: "batch_chapter",
+    })
     expect(waiting.autoContinue).toBeUndefined()
     expect(waiting.session.setupInterview?.mode).toBe("scene")
     expect(await invoke(h, "chapter.list", {})).toEqual([])
