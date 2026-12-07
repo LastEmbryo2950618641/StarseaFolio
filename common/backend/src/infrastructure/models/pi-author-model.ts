@@ -28,8 +28,8 @@ export function bindPiAuthorModel(config: DeepSeekRuntimeConfig, getKey: () => P
   const model: AuthorModelBinding["model"] = {
     id: config.model, name: config.model, api, baseUrl: config.baseUrl,
     provider: deepseek ? "deepseek" : api === "anthropic-messages" ? "anthropic" : "openai",
-    // DeepSeek supports the explicit on/off wire setting; Pi derives it from thinkingLevel.
-    reasoning: deepseek && api === "openai-completions" ? true : config.thinkingModeEnabled, contextWindow: config.contextWindowTokens,
+    // DeepSeek accepts an explicit off setting on both OpenAI protocols. Pi emits it for reasoning-capable models.
+    reasoning: (deepseek && api !== "anthropic-messages") || config.thinkingModeEnabled, contextWindow: config.contextWindowTokens,
     maxTokens: Math.min(16384, Math.max(1, Math.floor(config.contextWindowTokens / 2))),
     input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     ...(api === "openai-completions" ? { compat: { supportsStrictMode: false, supportsDeveloperRole: false,
@@ -45,7 +45,10 @@ export function bindPiAuthorModel(config: DeepSeekRuntimeConfig, getKey: () => P
         ...(proxyFetch ? { fetch: proxyFetch } : {}),
         onPayload: (payload) => {
           if (!payload || typeof payload !== "object" || api === "anthropic-messages") return payload
-          return { ...payload, ...(api === "openai-responses" && config.disableResponseStorage ? { store: false } : {}),
+          const explicitAuto = deepseek && api === "openai-responses" && "tools" in payload &&
+            Array.isArray(payload.tools) && payload.tools.length > 0 && !("tool_choice" in payload)
+          return { ...payload, ...(explicitAuto ? { tool_choice: "auto" } : {}),
+            ...(api === "openai-responses" && config.disableResponseStorage ? { store: false } : {}),
             ...(config.serviceTier === "auto" ? {} : { service_tier: config.serviceTier }) }
         },
       }

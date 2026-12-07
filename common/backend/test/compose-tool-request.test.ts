@@ -1,6 +1,28 @@
 import { describe, expect, it } from "vitest"
 
-import { parseComposeToolRequest } from "../src/application/chapters/compose-tool-request.js"
+import { omitHistoricalToolRequests, parseComposeToolRequest } from "../src/application/chapters/compose-tool-request.js"
+
+describe("historical tool request projection", () => {
+  it("omits complete protocol blocks while preserving Markdown examples and CRLF", () => {
+    const lines = ["<tool-request>", "name: read_file", "</tool-request>"]
+    const examples = ["  先听见灯声。", "```xml", ...lines, "```", "", ...lines.map(line => `> ${line}`), "", ...lines.map(line => `    ${line}`), ""]
+    const blocks = [
+      ...lines,
+      "<compose-tool-request>", "", '{"name":"edit_file"}', "</compose-tool-request>",
+      "<toolRequest>", "name=write_file", "</toolRequest>",
+      "<request_read>", "reads: []", "</request_read>",
+    ]
+    const tail = "再写人物反应。  "
+    expect(omitHistoricalToolRequests([...examples, ...blocks, tail].join("\r\n"))).toBe([...examples, tail].join("\r\n"))
+    expect(omitHistoricalToolRequests(lines.join("\n"))).toBe("")
+  })
+
+  it("does not remove prose between a truncated block and a complete one", () => {
+    const incomplete = "<tool-request>\nname: read_file\n\n这一句是旧对话正文。\n"
+    const complete = "<tool-request>\nname: write_file\n</tool-request>\n"
+    expect(omitHistoricalToolRequests(incomplete + complete + "结论")).toBe(incomplete + "结论")
+  })
+})
 
 describe("compose tool request protocol", () => {
   it("parses a key-value invoke request and removes the block", () => {

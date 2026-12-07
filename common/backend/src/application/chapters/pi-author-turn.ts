@@ -2,6 +2,7 @@ import { Agent, type AgentTool } from "@earendil-works/pi-agent-core"
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai"
 import { readRequestSchema, type ModelContextMessage, type ModelContextMessageDraft, type ReadRequest, type VisibleModelContextMessage } from "@starseafolio/contracts"
 import type { AuthorModelBinding, UserMessageBrackets } from "../turns/ports/ai-model-port.js"
+import { omitHistoricalToolRequests } from "./compose-tool-request.js"
 import { DISCUSS_PROVIDER_TOOLS, type DiscussProviderToolName } from "./discuss-provider-tools.js"
 import { synopsisConversationStreamHub as hub } from "./synopsis-conversation-stream-hub.js"
 import { synopsisSendSignal, SynopsisSendCancelledError } from "./synopsis-send-cancellation.js"
@@ -60,13 +61,24 @@ function restoreHistory(rows: readonly ModelContextMessage[], model: AuthorModel
       if (m.role === "toolResult" && !m.isError && (m.toolName === "load_skill" || m.toolName === "conversation_archive")) {
         // Preserve pairing, not earlier turns' full skill instructions or recalled archive pages.
         messages.push({ ...m, content: [{ type: "text", text: `历史工具 ${m.toolName} 的正文仅在调用轮有效，需要时请重新读取。` }] })
+      } else if (m.role === "assistant") {
+        // Earlier Pi versions also stored model-written legacy blocks verbatim. Leave the
+        // stored message and all native calls and Thinking intact; project only its text.
+        const content = m.content.flatMap((block): AssistantMessage["content"] => {
+          if (block.type !== "text") return [block]
+          const text = omitHistoricalToolRequests(block.text)
+          if (text === block.text) return [block]
+          return text ? [{ type: "text", text }] : []
+        })
+        if (content.length > 0) messages.push({ ...m, content })
       } else messages.push(m)
     } else if (row.kind === "phase_response" && row.role === "assistant") {
-      // Legacy phase envelopes are history, not executable tool calls.
+      // Keep the conversational part of legacy replies without teaching their former wire format.
       let text: unknown
       try { text = record(record(JSON.parse(row.content)).artifact).assistantMessage } catch { text = row.content }
-      if (typeof text === "string" && text.trim()) messages.push({ role: "assistant", api: model.api, provider: model.provider, model: model.id,
-        content: [{ type: "text", text }], timestamp: row.createdAtMs, stopReason: "stop",
+      const conversation = typeof text === "string" ? omitHistoricalToolRequests(text).trim() : ""
+      if (conversation) messages.push({ role: "assistant", api: model.api, provider: model.provider, model: model.id,
+        content: [{ type: "text", text: conversation }], timestamp: row.createdAtMs, stopReason: "stop",
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } })
     }
   }

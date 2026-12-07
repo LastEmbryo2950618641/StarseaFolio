@@ -9,6 +9,10 @@ import { afterEach, expect, it, vi } from "vitest"
 import { BackendContainer, BackendFacade } from "../src/index.js"
 import { openChapterHarness, prepareChapterPlanning, type ChapterHarness } from "./helpers/chapter-coordination-harness.js"
 import { piAuthorFixture, piCall } from "./helpers/pi-author-fixture.js"
+import { bindPiAuthorModel } from "../src/infrastructure/models/pi-author-model.js"
+import { defaultDeepSeekRuntimeConfig } from "@starseafolio/config"
+import { SqliteSynopsisConversationRepository } from "../src/infrastructure/sqlite/repositories/sqlite-synopsis-conversation-repository.js"
+import { openProjectDatabase } from "../src/infrastructure/sqlite/sqlite-database.js"
 
 type Scope = Pick<ChapterHarness, "workspaceRootRef" | "projectId">
 const promptPackageRoot = fileURLToPath(new URL("../../packages/prompt-contracts/", import.meta.url))
@@ -83,6 +87,83 @@ it("stops after one text reply, even when both author and assistant quote plausi
   expect(nativeRows(h, result.session.sessionId)).toMatchObject([{ role: "assistant", content: [{ type: "text", text: reply }] }])
   expect(await readFile(join(h.workspaceRootRef, before.session.synopsisPath))).toEqual(synopsis)
   await missing(h, path)
+})
+
+it("projects old tool-shaped replies as history and runs native DeepSeek Responses calls through the author entry", async () => {
+  const author = "根据站台样章提炼听觉笔法，另存为一条本作品描写。"
+  const source = "表现输出/本作品描写/样章.md"
+  const priorUser = "上一轮谈过先让读者听见电灯声。"
+  const legacyBlock = `<tool-request>\nname: write_file\naction: invoke\narguments: ${JSON.stringify({ path: second, mode: "create", content: body })}\n</tool-request>`
+  const textOnlyBlock = '<tool-request>\nname: request_read\naction: invoke\narguments: {"reads":[]}\n</tool-request>'
+  const legacyReply = `旧回复里保留的创作结论。\n\n${legacyBlock}`
+  const oldPiReply = `上轮的文字说明。\n\n${textOnlyBlock}\n\n${legacyBlock}\n\n\`\`\`xml\n<tool-request>\n这里只是引用。\n</tool-request>\n\`\`\``
+  const wires: Record<string, unknown>[] = []
+  const nativeCall = (name: string, args: object, id: string) => ({ type: "function_call", status: "completed", name,
+    id: `fc_${id}`, call_id: `call_${id}`, arguments: JSON.stringify(args) })
+  const event = (type: string, payload: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`
+  const finalText = "已读样章，并将笔法另存。"
+  const wireFetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
+    expect(String(url)).toBe("https://api.deepseek.com/responses")
+    wires.push(JSON.parse(String(init?.body)))
+    const round = wires.length
+    const item = round === 1 ? nativeCall("read_file", { path: source }, "read")
+      : round === 2 ? nativeCall("write_file", { path, mode: "create", content: body }, "write")
+      : { type: "message", id: "msg_final", role: "assistant", status: "completed", content: [{ type: "output_text", text: finalText }] }
+    return new Response(event("response.output_item.added", { output_index: 0, item })
+      + event("response.output_item.done", { output_index: 0, item })
+      + event("response.completed", { response: { id: `resp_${round}`, status: "completed", output: [item] } }),
+    { headers: { "Content-Type": "text/event-stream" } })
+  })
+  const authorModel = bindPiAuthorModel({ ...defaultDeepSeekRuntimeConfig, model: "deepseek-flash",
+    apiProtocol: "openai_responses", thinkingModeEnabled: false, maxAttempts: 1 }, async () => "fixture-key")
+  const h = await openChapterHarness("旧对话升级", { model: { ...piAuthorFixture(() => { throw new Error("unexpected fixture") }), authorModel } })
+  roots.push(h.root); facades.add(h.facade)
+  await prepareChapterPlanning(h)
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, source, body)
+  const { session } = await rpc(h.facade, h, "synopsis.conversation.list")
+  const db = await openProjectDatabase(join(h.applicationDataRoot, "projects", h.projectId, "project.sqlite"))
+  const repo = new SqliteSynopsisConversationRepository(db)
+  try {
+    await repo.appendDiscussContextMessages({ projectId: h.projectId, sessionId: session.sessionId, createdAtMs: Date.now(), messages: [
+      { role: "user", kind: "author_message", content: priorUser },
+      { role: "assistant", kind: "phase_response", content: legacyReply },
+      { role: "assistant", kind: "phase_response", content: JSON.stringify({ artifact: { assistantMessage: legacyBlock } }) },
+      { role: "assistant", kind: "pi_message", content: JSON.stringify({ ...fauxAssistantMessage(oldPiReply),
+        api: "openai-responses", provider: "deepseek", model: "deepseek-flash" }) },
+    ] })
+    const before = await repo.listDiscussContextMessages(session.sessionId)
+    vi.stubGlobal("fetch", wireFetch)
+    const result = await chat(h, author)
+    expect(result.messages.at(-1)).toMatchObject({ content: finalText, toolRuns: [
+      { name: "read_file", status: "completed" }, { name: "write_file", status: "completed" },
+    ] })
+    expect(wires).toHaveLength(3)
+    expect(wires[0]).toMatchObject({ model: "deepseek-flash", reasoning: { effort: "none" }, tool_choice: "auto",
+      tools: expect.arrayContaining(["request_read", "read_file", "write_file"].map(name => expect.objectContaining({ type: "function", name }))) })
+    const first = JSON.stringify(wires[0]?.input)
+    expect(first).toContain(author); expect(first).toContain(priorUser)
+    expect(first).not.toContain("chapterDraftProposal(s)"); expect(first).not.toContain("apply-action.mjs")
+    expect(first).toContain("旧回复里保留的创作结论。"); expect(first).toContain("上轮的文字说明。"); expect(first).toContain("这里只是引用。")
+    expect(first).not.toContain(JSON.stringify(legacyBlock).slice(1, -1)); expect(first).not.toContain(JSON.stringify(textOnlyBlock).slice(1, -1))
+    const nativeItems = (wire: Record<string, unknown>) => (wire.input as Record<string, unknown>[])
+      .filter(item => item.type === "function_call" || item.type === "function_call_output")
+    expect(nativeItems(wires[0]!)).toEqual([])
+    expect(nativeItems(wires[1]!)).toMatchObject([
+      { type: "function_call", call_id: "call_read", name: "read_file" },
+      { type: "function_call_output", call_id: "call_read", output: expect.stringContaining("电灯嗡了一声") },
+    ])
+    expect(nativeItems(wires[2]!).slice(2)).toMatchObject([
+      { type: "function_call", call_id: "call_write", name: "write_file" },
+      { type: "function_call_output", call_id: "call_write", output: expect.stringContaining("file_written") },
+    ])
+    const after = await repo.listDiscussContextMessages(session.sessionId)
+    for (const row of before.filter(m => m.kind === "phase_response" || m.kind === "pi_message")) expect(after).toContainEqual(row)
+    expect(nativeRows(h, session.sessionId).filter(m => m.role === "toolResult")).toMatchObject([
+      { toolName: "read_file", isError: false }, { toolName: "write_file", isError: false },
+    ])
+    expect(await readFile(join(h.workspaceRootRef, path), "utf8")).toBe(body)
+    await missing(h, second)
+  } finally { vi.unstubAllGlobals(); await db.destroy() }
 })
 
 it.each([{}, { confirmationMode: "user_key" }, { confirmationMode: "user_all" }])("permits a real read but not a write in Plan, independently of confirmation settings (%j)", async policy => {

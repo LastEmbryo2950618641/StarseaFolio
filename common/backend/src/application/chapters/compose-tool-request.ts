@@ -19,6 +19,35 @@ function protocolSurface(text: string): string {
   }).join("\n")
 }
 
+/** Omit obsolete protocol blocks from model-facing history without interpreting or validating their arguments. */
+export function omitHistoricalToolRequests(text: string): string {
+  if (!text.includes("<")) return text
+  const surface = protocolSurface(text)
+  const tags = surface.matchAll(/^ {0,3}<(\/?)(tool-request|compose-tool-request|toolRequest|request_read)>[ \t]*(?:\r?\n|$)/gmu)
+  let open: { name: string; start: number; bodyStart: number } | undefined
+  let kept = ""
+  let previous = 0
+  for (const tag of tags) {
+    const end = tag.index + tag[0].length
+    const name = tag[2]!
+    if (!tag[1]) {
+      // An incomplete block must not consume the prose before a later block.
+      open = { name, start: tag.index, bodyStart: end }
+      continue
+    }
+    if (open?.name === name) {
+      const body = surface.slice(open.bodyStart, tag.index).trimStart()
+      const header = name === "request_read" ? /^(?:reads[ \t]*:|\{)/u : /^(?:name[ \t]*[:=]|\{)/u
+      if (header.test(body)) {
+        kept += text.slice(previous, open.start)
+        previous = end
+      }
+    }
+    open = undefined
+  }
+  return kept + text.slice(previous)
+}
+
 function hasStructuredRead(body: string): boolean {
   const value = body.trim()
   try {
