@@ -193,7 +193,9 @@ describe("revision draft versions", () => {
       // 在隔离库中还原 58 版的两份数据：不可变文档已规范化，工作版本保留原始字节。
       const legacy = new Database(path)
       try {
-        legacy.exec("ALTER TABLE chapter_revision_tasks DROP COLUMN proposed_body_format; DELETE FROM schema_migrations WHERE version = 59")
+        legacy.exec(`ALTER TABLE synopsis_conversation_messages DROP COLUMN input_origin;
+          ALTER TABLE chapter_revision_tasks DROP COLUMN proposed_body_format;
+          DELETE FROM schema_migrations WHERE version IN (59, 60)`)
         legacy.prepare("UPDATE revision_draft_versions SET body = ?, body_digest = ? WHERE version_id = ?").run(raw, digest(raw), versionId)
       } finally {
         legacy.close()

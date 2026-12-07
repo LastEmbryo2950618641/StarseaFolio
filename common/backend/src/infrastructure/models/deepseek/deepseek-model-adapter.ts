@@ -115,7 +115,10 @@ export class DeepSeekModelError extends Error {
   }
 }
 
+import { bindPiAuthorModel } from "../pi-author-model.js"
+
 export class DeepSeekAiModelAdapter implements AIModelPort {
+  public readonly authorModel
   private readonly clientPromise: Promise<DeepSeekCompletionClient>
   private readonly previousPromptByChain = new Map<string, PromptSnapshot>()
   private readonly contextAppender = new ModelContextAppender()
@@ -133,6 +136,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       available: true,
       contextWindowTokens: config.contextWindowTokens,
     } as const
+    this.authorModel = bindPiAuthorModel(config, () => secrets.getSecret(config.apiKeyRef))
     this.clientPromise = client === undefined ? this.createClient() : Promise.resolve(client)
   }
 

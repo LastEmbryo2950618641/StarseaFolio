@@ -13,6 +13,8 @@ export const modelContextMessageKindValues = [
   "phase_protocol",
   "phase_request",
   "author_message",
+  "host_action",
+  "pi_message",
   "author_bracket",
   "phase_response",
   "canonical_chapter",

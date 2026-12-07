@@ -1,393 +1,175 @@
 import { randomUUID } from "node:crypto"
 import { readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { afterEach, describe, expect, it } from "vitest"
-
-import { PROTOCOL_VERSION, type PhaseRequestEnvelope } from "@starseafolio/contracts"
+import { fauxAssistantMessage, type FauxResponseFactory } from "@earendil-works/pi-ai"
+import { PROTOCOL_VERSION, type SynopsisConversationSendResult } from "@starseafolio/contracts"
 import { synopsisDiscussArtifactSchema } from "@starseafolio/prompt-contracts"
+import { describe, expect, it } from "vitest"
 
-import { openCodeChapterFileTools } from "../src/infrastructure/filesystem/opencode-chapter-file-tools.js"
-import type { AIModelPort } from "../src/application/turns/ports/ai-model-port.js"
-import { textFixtureModel } from "./helpers/discuss-fixture-text.js"
-import { FakeAiModelAdapter } from "../src/infrastructure/models/fake-ai-model-adapter.js"
-import {
-  openChapterHarness,
-  prepareChapterPlanning,
-  prepareVolumePlanning,
-  type ChapterHarness,
-} from "./helpers/chapter-coordination-harness.js"
+import { digest } from "../src/core/identity/digest.js"
+import { createOpenCodeChapterFileTools } from "../src/infrastructure/filesystem/opencode-chapter-file-tools.js"
+import { openChapterHarness, prepareChapterPlanning, prepareVolumePlanning, type ChapterHarness } from "./helpers/chapter-coordination-harness.js"
+import { piAuthorFixture, piCall, piReceipts } from "./helpers/pi-author-fixture.js"
 
-const temporaryRoots: string[] = []
-
-afterEach(() => {
-  for (const root of temporaryRoots.splice(0)) {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-async function withHarness(
-  run: (harness: ChapterHarness) => Promise<void>,
-  options?: Readonly<{ model?: AIModelPort }>,
-): Promise<void> {
-  const harness = await openChapterHarness("Outline Body Edits Test", {
-    workStyleGateReady: true,
-    ...(options?.model === undefined
-      ? { model: textFixtureModel(new FakeAiModelAdapter(randomUUID)) }
-      : { ...options, model: textFixtureModel(options.model) }),
+// Script only the model's native replies. Neither this queue nor the model writes any book files.
+async function withHarness(steps: readonly FauxResponseFactory[], run: (h: ChapterHarness) => Promise<void>) {
+  let next = 0
+  const model = piAuthorFixture((...args) => {
+    const step = steps[next++]
+    if (!step) throw new Error("Unexpected model request after final reply")
+    return step(...args)
   })
-  temporaryRoots.push(harness.root)
+  const h = await openChapterHarness("Outline Body Edits Test", { model })
   try {
-    await prepareVolumePlanning(harness)
-    await run(harness)
+    await run(h)
+    expect(next).toBe(steps.length)
   } finally {
-    await harness.container.close()
+    try { await h.container.close() } finally { rmSync(h.root, { recursive: true, force: true }) }
   }
 }
 
-async function invoke<T>(harness: ChapterHarness, method: string, payload: Record<string, unknown>): Promise<T> {
-  const response = await harness.facade.handle({
-    protocolVersion: PROTOCOL_VERSION,
-    requestId: randomUUID(),
-    method,
-    payload: {
-      ...(method === "synopsis.conversation.send" ? { maxModelCalls: 40 } : {}),
-      ...payload,
-    },
-  })
-  if (!response.ok) expect.fail(JSON.stringify(response.error))
-  return response.data as T
+async function rpc(h: ChapterHarness, method: string, payload: Record<string, unknown> = {}) {
+  const response = await h.facade.handle({ protocolVersion: PROTOCOL_VERSION, requestId: randomUUID(), method,
+    payload: { projectId: h.projectId, workspaceRootRef: h.workspaceRootRef, ...payload } })
+  if (!response.ok) throw new Error(response.error.message)
+  return response.data as SynopsisConversationSendResult
 }
 
-function outlinePathFromSynopsis(synopsisPath: string): string {
-  return synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")
+const send = (h: ChapterHarness, message: string, opts: Record<string, unknown> = {}) =>
+  rpc(h, "synopsis.conversation.send", { message, ...opts })
+const read = (h: ChapterHarness, path: string) => readFileSync(join(h.workspaceRootRef, path), "utf8")
+const outlinePathOf = (synopsis: string) => synopsis.replace("[剧情梗概].md", "[剧情细纲].md")
+const marker = "> 作者手改标记"
+async function handEdit(h: ChapterHarness) {
+  await prepareChapterPlanning(h)
+  const path = outlinePathOf((await rpc(h, "synopsis.conversation.list")).session.synopsisPath)
+  const content = `${read(h, path).trimEnd()}\n\n${marker}\n`
+  writeFileSync(join(h.workspaceRootRef, path), content, "utf8") // A manual change, before the author turn.
+  return { path, content }
+}
+function completed(data: SynopsisConversationSendResult) {
+  return data.messages.at(-1)?.toolRuns?.map(r => [r.name, r.status]) ?? []
+}
+function confirmation(data: SynopsisConversationSendResult) {
+  const id = data.messages.at(-1)?.choices?.find(c => c.action === "confirm_discuss_write")?.confirmationId
+  if (!id) throw new Error("Missing live confirmation for the pending write")
+  return { discussWriteDecision: { confirmationId: id, decision: "approve" } }
 }
 
 describe("synopsisDiscussArtifactSchema bodyEdits", () => {
   it("rejects outlineBody and bodyEdits in the same artifact", () => {
-    const parsed = synopsisDiscussArtifactSchema.safeParse({
-      assistantMessage: "同时交两通道",
-      outlineBody: "# 细纲\n\n内容",
-      bodyEdits: {
-        target: "outline",
-        ops: [{ oldText: "内容", newText: "改" }],
-      },
-      finalSelfReview: "mutex",
-    })
-    expect(parsed.success).toBe(false)
+    expect(synopsisDiscussArtifactSchema.safeParse({
+      assistantMessage: "同时交两通道", outlineBody: "# 细纲\n\n内容",
+      bodyEdits: { target: "outline", ops: [{ oldText: "内容", newText: "改" }] }, finalSelfReview: "mutex",
+    }).success).toBe(false)
   })
 
   it("accepts bodyEdits alone", () => {
-    const parsed = synopsisDiscussArtifactSchema.safeParse({
-      assistantMessage: "局部改",
-      planningWriteIntent: { outline: "patch" },
-      bodyEdits: {
-        target: "outline",
-        ops: [{ oldText: "旧", newText: "新" }],
-      },
-      finalSelfReview: "ok",
-    })
-    expect(parsed.success).toBe(true)
+    expect(synopsisDiscussArtifactSchema.safeParse({
+      assistantMessage: "局部改", planningWriteIntent: { outline: "patch" },
+      bodyEdits: { target: "outline", ops: [{ oldText: "旧", newText: "新" }] }, finalSelfReview: "ok",
+    }).success).toBe(true)
   })
 })
 
-describe("outline bodyEdits integration", () => {
-  it("writes full outline on confirm, then applies bodyEdits without wiping other sections", async () => {
-    await withHarness(async (harness) => {
-      // This fixture exercises the legacy natural-language synopsis and outline flow.
-      const base = {
-        projectId: harness.projectId,
-        workspaceRootRef: harness.workspaceRootRef,
-        proceedMode: "single",
-      }
-      await invoke(harness, "synopsis.conversation.start", base)
-      const drafted = await invoke<{
-        session: { synopsisPath: string }
-        messages: Array<{ role: string; content: string }>
-      }>(harness, "synopsis.conversation.send", {
-        ...base,
-        message: "雨夜站台，林序追查名单",
-      })
-      const synopsisOnDisk = await harness.workspace.readMarkdown(
-        harness.workspaceRootRef,
-        drafted.session.synopsisPath,
-      ).catch(() => "")
-      expect(synopsisOnDisk.length, `synopsis missing: ${drafted.messages.at(-1)?.content ?? ""}`).toBeGreaterThan(20)
-      const confirmed = await invoke<{
-        session: { synopsisPath: string }
-        messages: Array<{ role: string; content: string }>
-        content?: string
-      }>(harness, "synopsis.conversation.send", {
-        ...base,
-        message: "用这份梗概写细纲",
-      })
-      const outlineRel = outlinePathFromSynopsis(confirmed.session.synopsisPath)
-      const outlineAbs = join(harness.workspaceRootRef, outlineRel)
-      const outlineOnDisk = await harness.workspace.readMarkdown(harness.workspaceRootRef, outlineRel).catch(() => "")
-      if (!outlineOnDisk) {
-        const dump = confirmed.messages.map((message) => `${message.role}:${message.content.slice(0, 200)}`).join(" || ")
-        expect.fail(`outline missing at ${outlineRel}; synopsisOk=${String(synopsisOnDisk.length)}; messages=${dump}`)
-      }
-      const firstOutline = readFileSync(outlineAbs, "utf8")
-      expect(firstOutline).toContain("### 场 1 开场")
-      expect(firstOutline).toContain("### 场 2 推进")
-      expect(firstOutline).toContain("### 场 3 落点")
-
-      const patched = await invoke<{
-        messages: Array<{ role: string; content: string }>
-      }>(harness, "synopsis.conversation.send", {
-        ...base,
-        message: "再修改细纲：收紧场2张力",
-      })
-      const assistant = [...patched.messages].reverse().find((message) => message.role === "assistant")
-      expect(assistant?.content).toMatch(/已局部更新细纲/)
-      const nextOutline = readFileSync(outlineAbs, "utf8")
-      expect(nextOutline).toContain("### 场 1 开场")
-      expect(nextOutline).toContain("### 场 3 落点")
-      expect(nextOutline).toContain("按用户要求收紧")
-      expect(nextOutline).not.toBe(firstOutline)
+describe("native outline editing in ordinary author turns", () => {
+  it("writes a full outline on confirmation, then edits one scene without changing the others", async () => {
+    let synopsisPath = "", outlinePath = ""
+    const synopsis = "# 第一章 雨夜站台 剧情梗概\n\n林序发现名单上有人抹去了最后一个名字；雨停前，他必须决定要不要把原件交还。"
+    const outline = "# 第一章 雨夜站台 剧情细纲\n\n### 场 1 开场\n林序拿到名单。\n\n### 场 2 推进\n他慢慢翻到最后一页。\n\n### 场 3 落点\n他留下了原件。"
+    const op = { oldText: "他慢慢翻到最后一页。", newText: "铃一响，他翻到最后一页。" }, patched = outline.replace(op.oldText, op.newText)
+    await withHarness([
+      () => piCall("write_file", { path: synopsisPath, content: synopsis }),
+      ctx => { expect(piReceipts(ctx).at(-1)).toMatchObject({ status: "synopsis_written", result: { persisted: true, markdown: synopsis } }); return fauxAssistantMessage("梗概已写入。") },
+      () => piCall("write_file", { path: outlinePath, content: outline }),
+      ctx => { expect(piReceipts(ctx).at(-1)).toMatchObject({ status: "outline_written", result: { persisted: true, markdown: outline } }); return fauxAssistantMessage("细纲已写入。") },
+      () => piCall("read_file", { path: outlinePath }),
+      ctx => {
+        const last = piReceipts(ctx).at(-1)
+        expect(last).toMatchObject({ status: "file_read", result: { content: outline, baseDigest: digest(outline) } })
+        return piCall("edit_file", { path: outlinePath, baseDigest: last.result.baseDigest, ops: [op] })
+      },
+      ctx => { expect(piReceipts(ctx).at(-1)).toMatchObject({ status: "outline_written", result: { persisted: true, markdown: patched } }); return fauxAssistantMessage("只改了第二场。") },
+    ], async h => {
+      await prepareVolumePlanning(h)
+      synopsisPath = (await rpc(h, "synopsis.conversation.start", { title: "雨夜站台" })).session.synopsisPath
+      outlinePath = outlinePathOf(synopsisPath)
+      await send(h, "雨夜站台，林序追查名单")
+      expect(read(h, synopsisPath)).toBe(synopsis)
+      const before = await h.workspace.readMarkdown(h.workspaceRootRef, outlinePath).catch(() => undefined)
+      const waiting = await send(h, "用这份梗概写细纲", { confirmationMode: "user_all" })
+      expect(await h.workspace.readMarkdown(h.workspaceRootRef, outlinePath).catch(() => undefined)).toBe(before)
+      await send(h, "确认执行", confirmation(waiting))
+      expect(read(h, outlinePath)).toBe(outline)
+      const result = await send(h, "再修改细纲：收紧场2张力")
+      expect(completed(result)).toEqual([["read_file", "completed"], ["edit_file", "completed"]])
+      expect(read(h, outlinePath)).toBe(patched)
+      expect(read(h, synopsisPath)).toBe(synopsis)
     })
   })
 
   it("keeps a hand-edited outline unchanged when the user only wants to discuss it", async () => {
-    const delegate = new FakeAiModelAdapter(randomUUID)
-    const model: AIModelPort = {
-      info: delegate.info,
-      async execute(request, options) {
-        if ((request.input as { userInput?: string }).userInput === "先讨论怎么收紧场2张力，暂不修改细纲文件") {
-          const assistantMessage = "可以收紧第二场的信息推进。我先只讨论方案，暂不修改细纲。"
-          return {
-            result: {
-              schemaVersion: 1,
-              envelopeId: request.envelopeId,
-              contextId: request.contextId,
-              phase: request.phase,
-              outcome: "continue",
-              requestedReads: [],
-              citedReadIds: [...request.committedReadIds],
-              producedArtifactIds: [],
-              decisionRecordIds: [],
-              unresolvedDependencies: [],
-              reason: "The user asked to discuss a possible outline adjustment without editing the file.",
-              selfReview: "No planning document write was requested.",
-              artifact: {
-                assistantMessage,
-                choices: [
-                  { label: "先讨论第二场的冲突安排", action: "continue_discuss" as const },
-                  { label: "暂不修改细纲", action: "continue_discuss" as const },
-                ],
-                finalSelfReview: "The hand-edited outline remains untouched.",
-              },
-            },
-            usage: { inputTokens: 100, outputTokens: 50, latencyMs: 0, modelCalls: 1 },
-          }
-        }
-        return delegate.execute(request, options)
-      },
-      compressContext(input) {
-        return delegate.compressContext(input)
-      },
-    }
-    await withHarness(async (harness) => {
-      await prepareChapterPlanning(harness)
-      const base = {
-        projectId: harness.projectId,
-        workspaceRootRef: harness.workspaceRootRef,
-      }
-      const current = await invoke<{
-        session: { synopsisPath: string }
-      }>(harness, "synopsis.conversation.list", base)
-      const outlineRel = outlinePathFromSynopsis(current.session.synopsisPath)
-      const outlineAbs = join(harness.workspaceRootRef, outlineRel)
-      const handEdited = `${readFileSync(outlineAbs, "utf8").trim()}\n\n> 作者手改标记\n`
-      writeFileSync(outlineAbs, handEdited, "utf8")
-
-      const sent = await invoke<{
-        messages: Array<{ role: string; content: string }>
-      }>(harness, "synopsis.conversation.send", {
-        ...base,
-        message: "先讨论怎么收紧场2张力，暂不修改细纲文件",
-      })
-      const assistant = [...sent.messages].reverse().find((message) => message.role === "assistant")
-      expect(assistant?.content).toContain("先只讨论方案")
-      expect(assistant?.content).not.toContain("已局部更新细纲")
-      expect(readFileSync(outlineAbs, "utf8")).toBe(handEdited)
-    }, { model })
+    let path = "", content = ""
+    const request = "先讨论怎么收紧场2张力，暂不修改细纲文件"
+    await withHarness([
+      ctx => { expect(ctx.messages).toContainEqual(expect.objectContaining({ role: "user", content: request })); return piCall("read_file", { path }) },
+      ctx => { expect(piReceipts(ctx).at(-1)).toMatchObject({ status: "file_read", result: { content } }); return fauxAssistantMessage("先只讨论方案：把铃响提前到翻页前。") },
+    ], async h => {
+      const manual = await handEdit(h); path = manual.path; content = manual.content
+      const result = await send(h, request)
+      expect(completed(result)).toEqual([["read_file", "completed"]])
+      expect(result.messages.at(-1)?.content).toContain("先只讨论方案")
+      expect(read(h, path)).toBe(content)
+    })
   })
 
-  it("applies a model-interpreted local edit to the hand-edited outline", async () => {
-    const model: AIModelPort = {
-      info: { provider: "test", model: "outline-patch", available: true, contextWindowTokens: 64_000 },
-      classifyDiscussTurn() {
-        return Promise.resolve({
-          scope: { outline: "patch" as const },
-          usage: { inputTokens: 20, outputTokens: 10, latencyMs: 0 },
-        })
+  it("patches the manually saved revision with the native outline tool and preserves its other bytes", async () => {
+    let path = "", content = "", baseDigest = ""
+    const op = { oldText: marker, newText: `${marker}\n\n场2按用户要求收紧` }
+    await withHarness([
+      () => piCall("read_file", { path }),
+      ctx => {
+        const readback = piReceipts(ctx).at(-1)
+        expect(readback).toMatchObject({ status: "file_read", result: { content, baseDigest: digest(content) } })
+        baseDigest = readback.result.baseDigest
+        return piCall("write_outline", { action: "describe" })
       },
-      async execute(request, options) {
-        expect(options?.outputMode).toBe("text")
-        const context = options?.contextMessages ?? []
-        const outlineWritten = context.some((message) => {
-          try {
-            const payload = JSON.parse(message.content) as { name?: string; status?: string }
-            return payload.name === "write_outline" && payload.status === "outline_written"
-          } catch {
-            return false
-          }
-        })
-        if (outlineWritten) {
-          return {
-            result: {
-              schemaVersion: 1,
-              envelopeId: request.envelopeId,
-              contextId: request.contextId,
-              phase: request.phase,
-              outcome: "continue",
-              requestedReads: [],
-              citedReadIds: [...request.committedReadIds],
-              producedArtifactIds: [],
-              decisionRecordIds: [],
-              unresolvedDependencies: [],
-              reason: "Fixture outline patch done",
-              selfReview: "Fixture",
-              artifact: {
-                assistantMessage: "细纲局部修订已提交。",
-                finalSelfReview: "Fixture",
-              },
-            },
-            usage: { inputTokens: 40, outputTokens: 20, latencyMs: 0, modelCalls: 1 },
-          }
-        }
-        const described = context.some((message) => {
-          try {
-            const payload = JSON.parse(message.content) as { name?: string; action?: string; status?: string }
-            return payload.name === "write_outline" && payload.action === "describe" && payload.status === "described"
-          } catch {
-            return false
-          }
-        })
-        return {
-          result: {
-            schemaVersion: 1,
-            envelopeId: request.envelopeId,
-            contextId: request.contextId,
-            phase: request.phase,
-            outcome: "continue",
-            requestedReads: [],
-            citedReadIds: [...request.committedReadIds],
-            producedArtifactIds: [],
-            decisionRecordIds: [],
-            unresolvedDependencies: [],
-            reason: "Fixture outline patch",
-            selfReview: "Fixture",
-            artifact: {
-              assistantMessage: "正在局部修订细纲。",
-              finalSelfReview: "Fixture",
-              toolRequest: described
-                ? {
-                    name: "write_outline",
-                    action: "invoke",
-                    arguments: JSON.stringify({
-                      mode: "patch",
-                      ops: [{ oldText: "> 作者手改标记", newText: "> 作者手改标记\n\n场2按用户要求收紧" }],
-                    }),
-                  }
-                : { name: "write_outline", action: "describe" },
-            },
-          },
-          usage: { inputTokens: 100, outputTokens: 50, latencyMs: 0, modelCalls: 1 },
-        }
-      },
-    }
-    await withHarness(async (harness) => {
-      await prepareChapterPlanning(harness)
-      const listed = await invoke<{ session: { synopsisPath: string } }>(harness, "synopsis.conversation.list", {
-        projectId: harness.projectId,
-        workspaceRootRef: harness.workspaceRootRef,
-      })
-      const outlineRel = outlinePathFromSynopsis(listed.session.synopsisPath)
-      const outlineAbs = join(harness.workspaceRootRef, outlineRel)
-      const handEdited = `${readFileSync(outlineAbs, "utf8").trim()}\n\n> 作者手改标记\n`
-      writeFileSync(outlineAbs, handEdited, "utf8")
-
-      const sent = await invoke<{
-        messages: Array<{ role: string; toolRuns?: Array<{ name: string; action: string; status: string }> }>
-      }>(harness, "synopsis.conversation.send", {
-        projectId: harness.projectId,
-        workspaceRootRef: harness.workspaceRootRef,
-        message: "再修改细纲：收紧场2张力",
-      })
-      const updatedOutline = readFileSync(outlineAbs, "utf8")
-      const assistant = [...sent.messages].reverse().find((message) => message.role === "assistant")
-
-      expect(assistant?.toolRuns).toContainEqual(expect.objectContaining({
-        name: "write_outline", action: "invoke", status: "completed",
-      }))
-      expect(updatedOutline).toContain("作者手改标记")
-      expect(updatedOutline).toContain("按用户要求收紧")
-      expect(updatedOutline).not.toBe(handEdited)
-    }, { model })
+      ctx => { expect(piReceipts(ctx).at(-1)).toMatchObject({ name: "write_outline", status: "described" }); return piCall("write_outline", { action: "invoke", mode: "patch", baseDigest, ops: [op] }) },
+      ctx => { expect(piReceipts(ctx).at(-1)).toMatchObject({ status: "outline_written", result: { mode: "patch", persisted: true, markdown: content.replace(marker, op.newText) } }); return fauxAssistantMessage("已局部修订细纲。") },
+    ], async h => {
+      const manual = await handEdit(h); path = manual.path; content = manual.content
+      const result = await send(h, "再修改细纲：收紧场2张力")
+      expect(result.messages.at(-1)?.toolRuns).toContainEqual(expect.objectContaining({ name: "write_outline", action: "invoke", status: "completed" }))
+      expect(read(h, path)).toBe(content.replace(marker, op.newText))
+    })
   })
 
-  it("replaces a hand-edited outline only when the user explicitly requests a full rewrite", async () => {
-    const rewrittenOutline = "# 第一章 雨夜旧站台 剧情细纲\n\n## 章定位\n按用户最新要求重新组织本章。\n\n## 分场节拍\n- 旧站台：林烬按新的主线调查名单。\n\n## 信息边界\n保留用户指定的揭示节奏。\n\n## 风险与待决\n无待决。\n"
-    const model: AIModelPort = {
-      info: { provider: "test", model: "explicit-outline-rewrite", available: true, contextWindowTokens: 64_000 },
-      classifyDiscussTurn() {
-        return Promise.resolve({
-          scope: { outline: "rewrite" as const },
-          usage: { inputTokens: 20, outputTokens: 10, latencyMs: 0 },
-        })
+  it("replaces a hand-edited outline after a full rewrite request and the bound confirmation", async () => {
+    let path = "", content = ""
+    const rewritten = "# 第一章 雨夜旧站台 剧情细纲\n\n## 分场节拍\n- 林烬绕开关闭的入口，从行李房借来钥匙，再取回名单。\n\n## 信息边界\n直到交还钥匙才揭示名单上的空行。"
+    await withHarness([
+      () => piCall("write_outline", { action: "describe" }),
+      ctx => { expect(piReceipts(ctx).at(-1)).toMatchObject({ name: "write_outline", status: "described" }); return piCall("read_file", { path }) },
+      ctx => {
+        const readback = piReceipts(ctx).at(-1)
+        expect(readback).toMatchObject({ status: "file_read", result: { content, baseDigest: digest(content) } })
+        return piCall("write_outline", { action: "invoke", mode: "full", baseDigest: readback.result.baseDigest, markdown: rewritten })
       },
-      async execute(request: PhaseRequestEnvelope) {
-        const planning = (request.input as { synopsisDiscuss?: { userEditedOutlineSinceAgent?: boolean } }).synopsisDiscuss
-        expect(planning?.userEditedOutlineSinceAgent).toBe(true)
-        return {
-          result: {
-            schemaVersion: 1, envelopeId: request.envelopeId, contextId: request.contextId, phase: request.phase,
-            outcome: "continue", requestedReads: [], citedReadIds: [...request.committedReadIds],
-            producedArtifactIds: [], decisionRecordIds: [], unresolvedDependencies: [],
-            reason: "The user explicitly requested a complete outline rewrite.",
-            selfReview: "The full outline follows the current user request.",
-            artifact: {
-              assistantMessage: "我已根据你最新要求重写了整篇细纲。",
-              outlineBody: rewrittenOutline,
-              planningWriteIntent: { outline: "rewrite" as const },
-              choices: [{ label: "检查新细纲覆盖的场景", action: "continue_discuss" as const }],
-              finalSelfReview: "The complete outline replaced the hand-edited version as requested.",
-            },
-          },
-          usage: { inputTokens: 100, outputTokens: 50, latencyMs: 0, modelCalls: 1 },
-        }
-      },
-    }
-    await withHarness(async (harness) => {
-      await prepareChapterPlanning(harness)
-      const listed = await invoke<{ session: { synopsisPath: string } }>(harness, "synopsis.conversation.list", {
-        projectId: harness.projectId,
-        workspaceRootRef: harness.workspaceRootRef,
-      })
-      const outlineRel = outlinePathFromSynopsis(listed.session.synopsisPath)
-      const outlineAbs = join(harness.workspaceRootRef, outlineRel)
-      const handEdited = `${readFileSync(outlineAbs, "utf8").trim()}\n\n> 作者手改标记\n`
-      writeFileSync(outlineAbs, handEdited, "utf8")
-
-      const sent = await invoke<{
-        messages: Array<{ role: string; content: string }>
-      }>(harness, "synopsis.conversation.send", {
-        projectId: harness.projectId,
-        workspaceRootRef: harness.workspaceRootRef,
-        message: "使用这个重新写整篇细纲",
-      })
-      const assistant = [...sent.messages].reverse().find((message) => message.role === "assistant")
-
-      expect(readFileSync(outlineAbs, "utf8").trimEnd()).toBe(rewrittenOutline.trimEnd())
-      expect(assistant?.content).not.toContain("保留原文")
-    }, { model })
+      ctx => { expect(piReceipts(ctx).at(-1)).toMatchObject({ status: "outline_written", result: { mode: "full", persisted: true, markdown: rewritten, baseDigest: digest(rewritten) } }); return fauxAssistantMessage("整份细纲已替换。") },
+    ], async h => {
+      const manual = await handEdit(h); path = manual.path; content = manual.content
+      const waiting = await send(h, "使用这个重新写整篇细纲", { confirmationMode: "user_all" })
+      expect(read(h, path)).toBe(content)
+      const result = await send(h, "确认", confirmation(waiting))
+      expect(result.messages.at(-1)?.toolRuns).toContainEqual(expect.objectContaining({ name: "write_outline", action: "invoke", status: "completed" }))
+      expect(read(h, path)).toBe(rewritten)
+    })
   })
 
   it("reports a missing anchor from the chapter file adapter", async () => {
-    await expect(openCodeChapterFileTools.edit("## 分场节拍\n场1：旧冲突\n", [
+    await expect(createOpenCodeChapterFileTools(tmpdir()).edit("## 分场节拍\n场1：旧冲突\n", [
       { oldText: "不存在的锚点", newText: "新" },
     ])).rejects.toMatchObject({ details: { code: "old_text_not_found", failedOpIndex: 0, matchCount: 0 } })
   })

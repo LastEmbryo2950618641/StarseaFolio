@@ -81,6 +81,17 @@ describe("discuss proceed mode contracts", () => {
     expect(synopsisConversationSendPayloadSchema.safeParse({ ...payload, message: "  \n", setupAction: save }).success).toBe(false)
   })
 
+  it("does not let a host continuation carry an author decision", () => {
+    const payload = { projectId, workspaceRootRef, message: "继续", autoContinued: true }
+    expect(synopsisConversationSendPayloadSchema.parse(payload).autoContinued).toBe(true)
+    expect(synopsisConversationSendPayloadSchema.parse({ ...payload, automation: "batch_chapter" }).automation).toBe("batch_chapter")
+    for (const extra of [{ setupAnswerTo: "q" }, { preciseAction: "start_compose" }, { publishDraftVersionId: projectId },
+      { setupAction: { kind: "resume", sessionId: projectId, chapterSequence: 1, questionId: "q" } },
+      { discussWriteDecision: { confirmationId: projectId, decision: "approve" } }]) {
+      expect(synopsisConversationSendPayloadSchema.safeParse({ ...payload, ...extra }).success).toBe(false)
+    }
+  })
+
   it("接收讨论确认模式，拒绝旧模式作为确认模式", () => {
     const payload = { projectId, workspaceRootRef, message: "继续讨论第一章" }
     for (const confirmationMode of ["user_key", "user_all"]) {

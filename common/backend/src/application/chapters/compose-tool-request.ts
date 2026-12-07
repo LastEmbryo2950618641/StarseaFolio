@@ -4,7 +4,28 @@ import { ComposeProtocolError } from "./compose-artifact.js"
 
 export type ComposeToolRequest = NonNullable<SynopsisDiscussArtifact["toolRequest"]>
 
-const TAG_NAMES = ["tool-request", "compose-tool-request", "toolRequest"] as const
+// This grammar belongs only to the legacy structured compose flow, never to a Pi author turn.
+// Mask Markdown examples without shifting offsets into the original response (including CRLF).
+function protocolSurface(text: string): string {
+  let fence: string | undefined
+  return text.split("\n").map(line => {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line.trimEnd())
+    if (fence !== undefined) {
+      if (marker && marker[1]!.startsWith(fence) && !marker[2]!.trim()) fence = undefined
+    } else if (marker) {
+      fence = marker[1]!
+    } else if (!/^ {0,3}>|^(?: {4}|\t)/u.test(line)) return line
+    return " ".repeat(line.length)
+  }).join("\n")
+}
+
+function hasStructuredRead(body: string): boolean {
+  const value = body.trim()
+  try {
+    if (value.startsWith("reads:")) return Array.isArray(JSON.parse(value.slice("reads:".length)))
+    return value.startsWith("{") && Array.isArray(JSON.parse(value)?.reads)
+  } catch { return false }
+}
 const TOOL_NAMES = new Set([
   "chapter_workflow", "publish_draft", "restage_chapter", "bash", "todo_write", "memory_write",
   "load_skill", "conversation_archive", "original_work_search", "original_work_download",
@@ -18,17 +39,20 @@ export function parseComposeToolRequest(text: string): {
   text: string
   toolRequest?: ComposeToolRequest
 } {
-  const tag = TAG_NAMES.find((name) => text.includes(`<${name}>`))
-  if (tag === undefined) return { text }
-  const startTag = `<${tag}>`
-  const endTag = `</${tag}>`
-  const start = text.indexOf(startTag)
-  const end = text.indexOf(endTag, start + startTag.length)
-  if (start < 0 || end < 0 || text.indexOf(startTag, start + startTag.length) >= 0
-    || text.indexOf(endTag, end + endTag.length) >= 0) {
+  if (!text.includes("<")) return { text }
+  const surface = protocolSurface(text)
+  // A native-only read printed as a standalone structured block needs correction, never dispatch.
+  for (const read of surface.matchAll(/^ {0,3}<request_read>[ \t]*\r?\n([\s\S]*?)^ {0,3}<\/request_read>[ \t]*\r?$/gmu)) {
+    if (hasStructuredRead(read[1]!)) throw new ComposeProtocolError("request_read 只能使用原生函数调用，不能写作文本标签。")
+  }
+  const tags = [...surface.matchAll(/^ {0,3}<(\/?)(tool-request|compose-tool-request|toolRequest)>[ \t]*\r?$/gmu)]
+  const [open, close] = tags
+  if (!open) return { text }
+  if (!close || tags.length !== 2 || open[1] !== "" || close[1] !== "/" || open[2] !== close[2]) {
     throw new ComposeProtocolError("工具请求块不完整或重复。")
   }
-  const body = text.slice(start + startTag.length, end).trim()
+  const start = open.index, end = close.index + close[0].length
+  const body = text.slice(start + open[0].length, close.index).trim()
   let parsed: Record<string, unknown>
   if (body.startsWith("{")) {
     try {
@@ -81,7 +105,7 @@ export function parseComposeToolRequest(text: string): {
     throw new ComposeProtocolError("describe 工具请求不应带 arguments。")
   }
   return {
-    text: `${text.slice(0, start)}\n${text.slice(end + endTag.length)}`.trim(),
+    text: `${text.slice(0, start)}\n${text.slice(end)}`.trim(),
     toolRequest: {
       name: name as ComposeToolRequest["name"],
       action,

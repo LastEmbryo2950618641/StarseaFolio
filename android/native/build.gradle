@@ -2,6 +2,10 @@ plugins {
     id 'com.android.application' version '8.7.3'
 }
 
+if (providers.gradleProperty('starseaBuildRoot').isPresent()) {
+    layout.buildDirectory.set(file(providers.gradleProperty('starseaBuildRoot').get()))
+}
+
 android {
     namespace 'com.worldseed.mobile'
     compileSdk 35

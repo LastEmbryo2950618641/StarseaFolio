@@ -145,7 +145,15 @@ export type DraftStyleReviewResult = Readonly<{
   usage: PhaseModelUsage
 }>
 
+export type AuthorModelBinding = Readonly<{
+  model: import("@earendil-works/pi-ai").Model<import("@earendil-works/pi-ai").Api>
+  streamFn: import("@earendil-works/pi-agent-core").StreamFn
+  thinkingLevel: import("@earendil-works/pi-agent-core").ThinkingLevel
+}>
+
 export interface AIModelPort {
+  /** The selected creative model's native Pi transport, shared by chapter agents and the isolated reviewer. */
+  readonly authorModel?: AuthorModelBinding
   readonly info?: AIModelInfo
   execute(request: PhaseRequestEnvelope, options?: ModelExecutionOptions): Promise<PhaseModelExecution>
   /** Fold old context texts into a shorter continuity summary. Not a phase envelope call. */

@@ -369,6 +369,7 @@ export type SynopsisConversationMessageRow = {
   project_id: string
   session_id: string
   role: "user" | "assistant" | "system"
+  input_origin: "author" | "host_action" | "automation" | null
   content_text: string
   reasoning_content: string | null
   searching_json: string | null

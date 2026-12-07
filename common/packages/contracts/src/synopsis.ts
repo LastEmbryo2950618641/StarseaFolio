@@ -391,6 +391,8 @@ export const synopsisConversationMessageSchema = z.object({
   sessionId: idSchema,
   projectId: idSchema,
   role: z.enum(["user", "assistant", "system"]),
+  /** Assigned by the host at ingress, never inferred from the displayed text. Absent on legacy history. */
+  inputOrigin: z.enum(["author", "host_action", "automation"]).optional(),
   content: z.string(),
   reasoningContent: z.string().optional(),
   thinkingRounds: z.array(synopsisConversationThinkingRoundSchema).optional(),

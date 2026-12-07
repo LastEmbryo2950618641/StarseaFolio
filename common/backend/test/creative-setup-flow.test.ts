@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto"
+import { fauxAssistantMessage } from "@earendil-works/pi-ai"
+import { piAuthorFixture } from "./helpers/pi-author-fixture.js"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { PROTOCOL_VERSION, type FolioUiState, type RevisionDraftVersion, type RevisionDraftVersionListResult, type SynopsisConversationSendResult } from "@starseafolio/contracts"
 import { taggedVolumeFixture } from "./helpers/tagged-volume-fixture.js"
@@ -146,17 +148,35 @@ describe("user-confirmed protagonist and volume state machines", () => {
 
   it("requires a new volume interview even when copied planning files claim all first writes are complete", async () => {
     const volume = "第二卷 新的征程"
-    const h = await openChapterHarness("Unconfirmed destination volume", { model: chapterWriteAttemptModel([], volume) })
+    const message = "切换第二卷后继续批量创作。"
+    let authorCalls = 0
+    const business = chapterWriteAttemptModel([], volume)
+    const model = { ...business, authorModel: piAuthorFixture(context => {
+      authorCalls++
+      expect(context.messages.some(m => m.role === "user" && m.content === message)).toBe(true)
+      return fauxAssistantMessage(`仅讨论示例：\n<volume-folder>${volume}</volume-folder>`)
+    }).authorModel! }
+    const h = await openChapterHarness("Unconfirmed destination volume", { model })
     harnesses.push(h)
     await prepareChapterPlanning(h)
     for (const suffix of [".批量计划.md", ".梗概.md", ".md"]) {
       const source = await h.container.workspace.readMarkdown(h.workspaceRootRef, `大纲/第一卷 待命名${suffix}`)
       await h.container.workspace.saveUserMarkdown(h.workspaceRootRef, `大纲/${volume}${suffix}`, source.replaceAll("第一卷 待命名", volume))
     }
-    const result = await send(h, "切换第二卷后继续批量创作。")
+    const ordinary = await send(h, message)
+    expect(ordinary.session.synopsisPath).toContain("第一卷 待命名")
+    expect(ordinary.autoContinue).toBeUndefined()
+    const batch = (message: string) => invoke<SynopsisConversationSendResult>(h, "synopsis.conversation.send", { message, automation: "batch_chapter" })
+    const result = await batch(message)
+    expect(result.session.synopsisPath).toContain(volume)
+    expect(result.messages.filter(m => m.role === "user" && m.content === message).map(m => m.inputOrigin)).toEqual(["author", "automation"])
     const saved = await invoke<{ content: string }>(h, "workspace.read", { relativePath: result.session.synopsisPath })
     expect(saved.content).not.toContain("缺卷规划时不应写入这段内容")
-    const next = await send(h, result.autoContinue?.message ?? "继续批量推进")
+    const continuation = result.autoContinue?.message ?? "继续批量推进"
+    const boundary = await batch(continuation)
+    expect(boundary.autoContinue?.message).toBe(continuation)
+    const next = await batch(continuation)
+    expect(authorCalls).toBe(1)
     expect(next.awaitingSetupInput).toMatchObject({ scope: `volume:${volume}`, field: "opening" })
     expect(next.autoContinue).toBeUndefined()
   })

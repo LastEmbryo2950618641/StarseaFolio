@@ -1,16 +1,26 @@
 /** In-flight synopsis.conversation.send cancellation flags (per project). */
-const cancelledProjects = new Set<string>()
+const controllers = new Map<string, AbortController>()
 
 export function clearSynopsisSendCancellation(projectId: string): void {
-  cancelledProjects.delete(projectId)
+  controllers.delete(projectId)
+}
+
+export function synopsisSendSignal(projectId: string): AbortSignal {
+  return controllerFor(projectId).signal
+}
+
+function controllerFor(projectId: string): AbortController {
+  let controller = controllers.get(projectId)
+  if (!controller) { controller = new AbortController(); controllers.set(projectId, controller) }
+  return controller
 }
 
 export function markSynopsisSendCancelled(projectId: string): void {
-  cancelledProjects.add(projectId)
+  controllerFor(projectId).abort(new SynopsisSendCancelledError())
 }
 
 export function isSynopsisSendCancelled(projectId: string): boolean {
-  return cancelledProjects.has(projectId)
+  return controllers.get(projectId)?.signal.aborted === true
 }
 
 export class SynopsisSendCancelledError extends Error {

@@ -1925,6 +1925,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
         ...(options?.chapterSequence === undefined ? {} : { chapterSequence: options.chapterSequence }),
         ...(options?.discussWriteDecision === undefined ? {} : { discussWriteDecision: options.discussWriteDecision }),
         ...(options?.automationStep === undefined ? {} : { automationStep: options.automationStep }),
+        ...(options?.autoContinued === true ? { autoContinued: true } : {}),
         ...(options?.setupAnswerTo === undefined || options?.autoContinued === true || options?.automation !== undefined
           ? {} : { setupAnswerTo: options.setupAnswerTo }),
       }, {

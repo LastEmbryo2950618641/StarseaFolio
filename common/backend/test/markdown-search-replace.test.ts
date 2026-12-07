@@ -1,15 +1,29 @@
-import { describe, expect, it } from "vitest"
+import { link } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { describe, expect, it, vi } from "vitest"
 
-import { openCodeChapterFileTools } from "../src/infrastructure/filesystem/opencode-chapter-file-tools.js"
+import { createOpenCodeChapterFileTools } from "../src/infrastructure/filesystem/opencode-chapter-file-tools.js"
 import { replace } from "../src/infrastructure/filesystem/vendor/opencode/edit-match.mjs"
 
-const { read, write, edit } = openCodeChapterFileTools
+// Model the mobile filesystem capability, not the host platform or the author's wording.
+vi.mock("node:fs/promises", async importOriginal => ({
+  ...await importOriginal<typeof import("node:fs/promises")>(),
+  link: vi.fn(async () => { throw Object.assign(new Error("hard links unavailable"), { code: "EACCES" }) }),
+}))
+
+const { read, write, edit } = createOpenCodeChapterFileTools(tmpdir())
 
 describe("embedded OpenCode chapter tools", () => {
   it("reads and writes an entire UTF-8 snapshot without display truncation", async () => {
     const chapter = `\uFEFF${"这是完整章节的一行。".repeat(8_000)}\r\n末尾\r\n`
     expect(await read(chapter)).toBe(chapter)
     expect(await write(chapter)).toBe(chapter)
+  })
+
+  it("writes concurrent independent snapshots on filesystems without hard links", async () => {
+    const texts = ["", "站台。\r\n", "\uFEFF书稿\n"]
+    expect(await Promise.all(texts.map(content => write(content)))).toEqual(texts)
+    expect(link).not.toHaveBeenCalled()
   })
 
   it("applies successive replacements while preserving BOM, CRLF and unrelated text", async () => {

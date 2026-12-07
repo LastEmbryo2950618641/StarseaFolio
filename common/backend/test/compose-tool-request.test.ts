@@ -68,6 +68,22 @@ describe("compose tool request protocol", () => {
     expect(parseComposeToolRequest(text)).toEqual({ text })
   })
 
+  it("requests protocol repair for a bare structured read, not for quoted examples", () => {
+    const block = '<request_read>\nreads: [{"reason":"核对来源","expectedEvidence":"正文","query":"正文/样本.md"}]\n</request_read>'
+    expect(() => parseComposeToolRequest(`我先核对来源。\n\n${block}`)).toThrow(/request_read.*原生函数调用/u)
+    for (const text of [`示例：\n\`\`\`xml\n${block}\n\`\`\``, block.split("\n").map(line => `> ${line}`).join("\n")]) {
+      expect(parseComposeToolRequest(text)).toEqual({ text })
+    }
+  })
+
+  it("leaves quoted writes untouched even next to a real legacy tool block", () => {
+    const write = '<tool-request>\nname: write_file\naction: invoke\narguments: {"path":"example.md","content":"示例"}\n</tool-request>'
+    const examples = ['````xml', '```', write, '```', '````', '', ...write.split("\n").map(line => `> ${line}`)].join("\n")
+    expect(parseComposeToolRequest(examples)).toEqual({ text: examples })
+    const real = '<tool-request>\nname: todo_write\naction: describe\n</tool-request>'
+    expect(parseComposeToolRequest(`${examples}\n\n${real}`)).toEqual({ text: examples, toolRequest: { name: "todo_write", action: "describe" } })
+  })
+
   it("accepts rename_chapter, write_* and edit_draft", () => {
     expect(parseComposeToolRequest([
       "<tool-request>",

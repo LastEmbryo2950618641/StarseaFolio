@@ -67,6 +67,7 @@ export function createAnthropicMessagesClient(
 
 export class AnthropicMessagesModelAdapter implements AIModelPort {
   private readonly inner: DeepSeekAiModelAdapter
+  public get authorModel() { return this.inner.authorModel }
   public readonly info
 
   public constructor(

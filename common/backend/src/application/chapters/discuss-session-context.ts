@@ -140,8 +140,8 @@ export function compactDiscussContextHistory(messages: readonly ModelContextMess
 }> | undefined {
   const ordered = [...messages].sort((left, right) => left.sequence - right.sequence)
   const turnIds = [...new Set(ordered.flatMap((message) => (
-    message.kind === "phase_request" && message.turnId !== undefined
-      && message.content?.startsWith(MODEL_CONTEXT_DELTA_HEADER) === true ? [message.turnId] : []
+    message.turnId !== undefined && (message.kind === "author_message" || message.kind === "host_action"
+      || (message.kind === "phase_request" && message.content?.startsWith(MODEL_CONTEXT_DELTA_HEADER) === true)) ? [message.turnId] : []
   )))]
   const retainedTurnIds = turnIds.length >= DISCUSS_HISTORY_COMPACT_AFTER_TURNS
     ? turnIds.slice(-DISCUSS_HISTORY_KEEP_RECENT_TURNS)
@@ -152,7 +152,7 @@ export function compactDiscussContextHistory(messages: readonly ModelContextMess
       && message.content?.startsWith(`{"protocol":"${DISCUSS_HISTORY_SUMMARY_PROTOCOL}"`) === true
     const isOldExchange = message.turnId !== undefined && oldTurnIds.has(message.turnId)
       && (message.kind === "phase_request" || message.kind === "phase_response"
-        || message.kind === "author_message" || message.kind === "author_bracket")
+        || message.kind === "author_message" || message.kind === "host_action" || message.kind === "author_bracket" || message.kind === "pi_message")
     return isLegacySummary || isOldExchange ? [message.messageId] : []
   })
   if (messagesToHide.length === 0) return undefined

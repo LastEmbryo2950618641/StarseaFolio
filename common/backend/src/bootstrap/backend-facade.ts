@@ -679,6 +679,7 @@ export class BackendFacade {
           ...(payload.chapterSequence === undefined ? {} : { chapterSequence: payload.chapterSequence }),
           ...(payload.publishDraftVersionId === undefined ? {} : { publishDraftVersionId: payload.publishDraftVersionId }),
           ...(payload.setupAnswerTo === undefined ? {} : { setupAnswerTo: payload.setupAnswerTo }),
+          ...(payload.autoContinued === true ? { autoContinued: true } : {}),
           ...(payload.setupAction === undefined ? {} : { setupAction: payload.setupAction }),
           model: this.resolveModel(payload.model),
           ...(payload.presentation === undefined ? {} : { presentation: payload.presentation }),

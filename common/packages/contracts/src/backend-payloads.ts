@@ -386,6 +386,8 @@ export const synopsisConversationSendPayloadSchema = projectSettingsReadPayloadS
   preciseAction: z.enum(["start_compose", "discuss_only", "publish"]).optional(),
   chapterSequence: z.number().int().positive().optional(),
   setupAnswerTo: z.string().min(1).max(100).optional(),
+  /** Client is echoing a host continuation, not submitting new author text. Grants no capability. */
+  autoContinued: z.literal(true).optional(),
   presentation: turnStartPayloadSchema.shape.presentation,
   chapterIntent: chapterNarrativeIntentSchema.optional(),
   model: modelSelectionSchema.optional(),
@@ -430,6 +432,10 @@ export const synopsisConversationSendPayloadSchema = projectSettingsReadPayloadS
   const message = scene ? value.message : value.message.trim()
   if (!message.trim() || message.length > (scene ? 80_000 : 8_000)) {
     ctx.addIssue({ code: "custom", path: ["message"], message: scene ? "试写不能为空或超过 80000 字符" : "消息不能为空或超过 8000 字符" })
+  }
+  if (value.autoContinued && (value.setupAnswerTo !== undefined || value.setupAction !== undefined || value.preciseAction !== undefined
+    || value.publishDraftVersionId !== undefined || value.discussWriteDecision !== undefined)) {
+    ctx.addIssue({ code: "custom", path: ["autoContinued"], message: "自动续步不能替代作者答题、按钮操作或写入确认" })
   }
   if (value.setupAction !== undefined && (value.setupAnswerTo !== undefined || value.automation !== undefined
     || value.automationStep !== undefined || value.preciseAction !== undefined || value.publishDraftVersionId !== undefined

@@ -43,7 +43,7 @@ describe("SQLite migrations", () => {
     await reopened.destroy()
   })
 
-  it("applies project migrations through 058 with required SQLite pragmas", async () => {
+  it("applies project migrations through 060 with required SQLite pragmas", async () => {
     const path = temporaryDatabasePath("project.sqlite")
     const database = await openProjectDatabase(path)
     const migrations = await database.selectFrom("schema_migrations").selectAll().orderBy("version").execute()
@@ -60,7 +60,7 @@ describe("SQLite migrations", () => {
     const workStyleGateColumns = await sql<{ name: string }>`PRAGMA table_info(work_style_gate_states)`.execute(database)
     const creativeSetupColumns = await sql<{ name: string; pk: number }>`PRAGMA table_info(creative_setup_states)`.execute(database)
 
-    expect(migrations.map((migration) => migration.version)).toEqual(Array.from({ length: 59 }, (_, index) => index + 1))
+    expect(migrations.map((migration) => migration.version)).toEqual(Array.from({ length: 60 }, (_, index) => index + 1))
     expect(tableNames).toEqual(expect.objectContaining(new Set([
       "projects",
       "project_manifests",
@@ -188,6 +188,25 @@ describe("SQLite migrations", () => {
     `.execute(database)
     expect(match.rows).toEqual([{ projection_id: "projection" }])
     await database.destroy()
+  })
+
+  it("upgrades a v59 conversation without inventing provenance for historical text", async () => {
+    const path = temporaryDatabasePath("legacy-conversation.sqlite")
+    const legacy = await openProjectDatabase(path, 59)
+    try {
+      await sql`INSERT INTO projects(id,name,manifest_version,committed_sequence,created_at,updated_at)
+        VALUES ('p','book',1,0,1,1)`.execute(legacy)
+      await sql`INSERT INTO synopsis_conversation_sessions(session_id,project_id,chapter_sequence,synopsis_path,title,status,created_at_ms,updated_at_ms)
+        VALUES ('s','p',1,'scene.md','chapter','active',1,1)`.execute(legacy)
+      await sql`INSERT INTO synopsis_conversation_messages(id,project_id,session_id,role,content_text,created_at_ms)
+        VALUES ('a','p','s','user','开始构思',2), ('b','p','s','user','我的原话',3)`.execute(legacy)
+    } finally { await legacy.destroy() }
+    const upgraded = await openProjectDatabase(path)
+    try {
+      expect(await upgraded.selectFrom("synopsis_conversation_messages").select(["id", "content_text", "input_origin"]).orderBy("id").execute())
+        .toEqual([{ id: "a", content_text: "开始构思", input_origin: null }, { id: "b", content_text: "我的原话", input_origin: null }])
+      await expect(sql`UPDATE synopsis_conversation_messages SET input_origin='author', role='assistant' WHERE id='a'`.execute(upgraded)).rejects.toThrow(/CHECK/i)
+    } finally { await upgraded.destroy() }
   })
 
   it("rejects databases newer than the running application", async () => {

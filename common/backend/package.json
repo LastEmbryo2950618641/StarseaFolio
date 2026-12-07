@@ -17,6 +17,8 @@
     "start:http": "node dist/bootstrap/http-entry.js"
   },
   "dependencies": {
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
     "@starseafolio/config": "workspace:*",
     "@starseafolio/contracts": "workspace:*",
     "@starseafolio/prompt-contracts": "workspace:*",

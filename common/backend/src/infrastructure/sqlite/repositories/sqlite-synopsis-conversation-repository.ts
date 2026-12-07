@@ -423,6 +423,7 @@ export class SqliteSynopsisConversationRepository {
     projectId: ProjectId
     sessionId: string
     role: SynopsisConversationMessage["role"]
+    inputOrigin?: NonNullable<SynopsisConversationMessage["inputOrigin"]>
     content: string
     reasoningContent?: string
     thinkingRounds?: SynopsisConversationMessage["thinkingRounds"]
@@ -440,6 +441,7 @@ export class SqliteSynopsisConversationRepository {
       project_id: input.projectId,
       session_id: input.sessionId,
       role: input.role,
+      input_origin: input.inputOrigin ?? null,
       content_text: input.content,
       reasoning_content: input.reasoningContent ?? null,
       thinking_rounds_json: input.thinkingRounds === undefined ? null : encodeJson(input.thinkingRounds),
@@ -457,6 +459,7 @@ export class SqliteSynopsisConversationRepository {
       projectId: input.projectId,
       sessionId: input.sessionId,
       role: input.role,
+      ...(input.inputOrigin === undefined ? {} : { inputOrigin: input.inputOrigin }),
       content: input.content,
       ...(input.reasoningContent === undefined ? {} : { reasoningContent: input.reasoningContent }),
       ...(input.thinkingRounds === undefined ? {} : { thinkingRounds: input.thinkingRounds }),
@@ -539,7 +542,7 @@ export class SqliteSynopsisConversationRepository {
   public async loadDiscussContextInputTokens(projectId: ProjectId, sessionId: string): Promise<number | undefined> {
     const latest = await this.database.selectFrom("synopsis_discuss_context_messages")
       .select("session_id")
-      .where("project_id", "=", projectId).where("kind", "=", "phase_response")
+      .where("project_id", "=", projectId).where("role", "=", "assistant").where("kind", "in", ["phase_response", "pi_message"])
       .orderBy("created_at_ms", "desc").orderBy("sequence_no", "desc").executeTakeFirst()
     if (latest?.session_id !== sessionId) return undefined
     return (await this.loadDiscussUsage(projectId))?.lastRequestInputTokens
@@ -620,7 +623,7 @@ export class SqliteSynopsisConversationRepository {
     const last = await this.database.selectFrom("synopsis_discuss_context_messages")
       .select("turn_id")
       .where("session_id", "=", sessionId)
-      .where("kind", "=", "phase_request")
+      .where("kind", "in", ["phase_request", "author_message", "host_action", "pi_message"])
       .where("turn_id", "is not", null)
       .orderBy("sequence_no", "desc")
       .executeTakeFirst()
@@ -815,6 +818,7 @@ function mapMessage(row: {
   id: string
   project_id: string
   session_id: string
+  input_origin: ProjectDatabase["synopsis_conversation_messages"]["input_origin"]
   role: "user" | "assistant" | "system"
   content_text: string
   reasoning_content: string | null
@@ -828,9 +832,11 @@ function mapMessage(row: {
   hidden: number
   created_at_ms: number
 }): SynopsisConversationMessage {
-  const choices = row.choices_json === null
-    ? undefined
-    : parseChoices(decodeJson(row.choices_json))
+  // A paused call and its callback belong to one live process. Older books may
+  // contain its UI controls; keep the historical text and any unrelated choices.
+  const storedChoices = row.choices_json === null ? undefined : parseChoices(decodeJson(row.choices_json))
+  const choices = storedChoices?.filter(c => c.action !== "confirm_discuss_write" && c.action !== "reject_discuss_write")
+  const expiredConfirmation = choices?.length !== storedChoices?.length
   const searching = row.searching_json === null
     ? undefined
     : parseSearching(decodeJson(row.searching_json))
@@ -851,7 +857,8 @@ function mapMessage(row: {
     projectId: row.project_id,
     sessionId: row.session_id,
     role: row.role,
-    content: row.content_text,
+    ...(row.input_origin === null ? {} : { inputOrigin: row.input_origin }),
+    content: expiredConfirmation ? `历史确认请求（原按钮已失效）\n${row.content_text}` : row.content_text,
     ...(row.reasoning_content === null || row.reasoning_content.length === 0
       ? {}
       : { reasoningContent: row.reasoning_content }),

@@ -1347,4 +1347,8 @@ export const projectMigrations = Object.freeze([
     `ALTER TABLE chapter_revision_tasks ADD COLUMN proposed_body_format TEXT NOT NULL DEFAULT 'legacy_normalized'
       CHECK (proposed_body_format IN ('legacy_normalized', 'exact'))`,
   ]),
+  defineSqlMigration<ProjectDatabase>(60, "060_synopsis_message_input_origin", [
+    `ALTER TABLE synopsis_conversation_messages ADD COLUMN input_origin TEXT
+      CHECK (input_origin IS NULL OR (role = 'user' AND input_origin IN ('author', 'host_action', 'automation')))`,
+  ]),
 ])

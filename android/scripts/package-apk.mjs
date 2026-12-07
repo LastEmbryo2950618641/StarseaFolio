@@ -10,8 +10,8 @@ import { repository, run, runCli } from "../../scripts/packaging/build-utils.mjs
 import { assertProductVersion } from "../../scripts/packaging/version.mjs"
 
 const options = process.argv.slice(2)
-if (options.some((arg) => !["--debug", "--prepare-only", "--check"].includes(arg))) {
-  throw new Error("Usage: pnpm package:apk [--debug] [--prepare-only] [--check]")
+if (options.some((arg) => !["--debug", "--prepare-only", "--check", "--isolated"].includes(arg))) {
+  throw new Error("Usage: pnpm package:apk [--debug] [--prepare-only] [--check] [--isolated]")
 }
 const version = await assertProductVersion()
 const native = join(repository, "android/native")
@@ -69,6 +69,9 @@ await build({
   external: ["better-sqlite3", "bufferutil", "utf-8-validate"],
 })
 await copyFile(join(native, "local-runtime.mjs"), join(payload, "local-runtime.mjs"))
+await mkdir(join(payload, "licenses"))
+await copyFile(join(repository, "common/backend/src/infrastructure/models/licenses/pi-MIT.txt"), join(payload, "licenses/pi-MIT.txt"))
+await copyFile(join(repository, "common/backend/src/infrastructure/filesystem/vendor/opencode/LICENSE"), join(payload, "licenses/opencode.txt"))
 await cp(join(repository, "common/packages/prompt-contracts/resources"), join(payload, "prompt-contracts/resources"), { recursive: true })
 await cp(join(repository, "common/tools/nikowenku-archive"), join(payload, "nikowenku-archive"), { recursive: true })
 await run(jdk("jar"), ["cMf", join(assets, "workbench.zip"), "-C", payload, "."], { env })
@@ -101,15 +104,17 @@ await run(jdk("jar"), ["xf", archive], { cwd: stage, env })
 const nodeRoot = join(stage, "libnode")
 const debug = options.includes("--debug")
 const variant = debug ? "debug" : "release"
+const gradleBuildRoot = options.includes("--isolated") ? join(stage, "gradle-build") : buildRoot
 await runGradle([
   debug ? ":assembleDebug" : ":assembleRelease", "--no-daemon", "--console=plain",
+  ...(options.includes("--isolated") ? [`-PstarseaBuildRoot=${gradleBuildRoot}`] : []),
   `-PstarseaVersion=${version}`, `-PstarseaAbis=${architectures}`, `-PnodeMobileRoot=${nodeRoot}`,
   `-PstarseaAssets=${assets}`, `-PstarseaResources=${resources}`,
 ])
-const output = join(repository, "android/mobile/release")
+const output = options.includes("--isolated") ? join(stage, "release") : join(repository, "android/mobile/release")
 await mkdir(output, { recursive: true })
 const artifact = join(output, `Starsea-Folio-${version}-Android-${debug ? "debug" : "preview"}.apk`)
-const gradleOutput = join(buildRoot, "outputs", "apk", variant)
+const gradleOutput = join(gradleBuildRoot, "outputs", "apk", variant)
 const metadata = JSON.parse(await readFile(join(gradleOutput, "output-metadata.json"), "utf8"))
 const apk = metadata.elements?.[0]?.outputFile
 if (metadata.elements?.length !== 1 || typeof apk !== "string") throw new Error("Gradle did not produce a single APK")

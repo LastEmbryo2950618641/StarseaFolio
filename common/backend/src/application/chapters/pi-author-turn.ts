@@ -1,0 +1,183 @@
+import { Agent, type AgentTool } from "@earendil-works/pi-agent-core"
+import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai"
+import { readRequestSchema, type ModelContextMessage, type ModelContextMessageDraft, type ReadRequest, type VisibleModelContextMessage } from "@starseafolio/contracts"
+import type { AuthorModelBinding, UserMessageBrackets } from "../turns/ports/ai-model-port.js"
+import { DISCUSS_PROVIDER_TOOLS, type DiscussProviderToolName } from "./discuss-provider-tools.js"
+import { synopsisConversationStreamHub as hub } from "./synopsis-conversation-stream-hub.js"
+import { synopsisSendSignal, SynopsisSendCancelledError } from "./synopsis-send-cancellation.js"
+
+function record(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+/** Pi has already validated the provider schema; add host-owned ids and query defaults, then validate the host contract. */
+export function authorReadRequests(args: unknown, createId: () => string, maxCandidates: number): ReadRequest[] {
+  const { reads } = record(args)
+  if (!Array.isArray(reads) || !reads.length) throw new Error("request_read 须提供非空 reads 数组。")
+  return reads.map((raw: unknown) => {
+    const read = record(raw), query = record(read.query)
+    return readRequestSchema.parse({ reason: read.reason, expectedEvidence: read.expectedEvidence, requestId: createId(), query: {
+      exactKeys: [], semanticTexts: Array.isArray(query.exactKeys) && query.exactKeys.length ? [] : [read.expectedEvidence],
+      anchorIds: [], directions: ["both"], maxCandidates, maxDepth: 2, sourceKinds: ["rule", "reference", "graph", "revision", "source"], ...query,
+    } })
+  })
+}
+
+function nativeMessage(row: ModelContextMessage): AssistantMessage | ToolResultMessage | undefined {
+  if (row.kind !== "pi_message" || !row.content) return undefined
+  const message = JSON.parse(row.content) as AssistantMessage | ToolResultMessage
+  if (!Array.isArray(message?.content) || !Number.isFinite(message.timestamp)) throw new Error("创作会话的原生消息损坏，未重放。")
+  if (row.role === "assistant" && message.role === "assistant") return message
+  if (row.role === "system" && message.role === "toolResult" && typeof message.toolCallId === "string") return message
+  throw new Error("创作会话原生消息的来源不一致，未重放。")
+}
+
+/** Project *only* real, currently visible tool results into the host's describe/skill gates. */
+export function authorToolReceipts(rows: readonly ModelContextMessage[], turnId: string): VisibleModelContextMessage[] {
+  return rows.flatMap(row => {
+    if (row.turnId !== turnId || row.kind !== "pi_message" || row.role !== "system") return []
+    const m = nativeMessage(row)
+    if (m?.role !== "toolResult" || m.isError || m.content[0]?.type !== "text") return []
+    const content = m.content[0].text
+    const receipt = record(JSON.parse(content))
+    if (receipt.name !== m.toolName || !(receipt.status === "described" || receipt.status === "skill_loaded")) return []
+    return [{ messageId: row.messageId, sequence: row.sequence, role: "system", kind: "phase_instruction", content, turnId }]
+  })
+}
+
+/** Rebuild conversation, never old system prompts/tool declarations. No historic call is re-executed. */
+function restoreHistory(rows: readonly ModelContextMessage[], model: AuthorModelBinding["model"]): Message[] {
+  const messages: Message[] = []
+  for (const row of rows) {
+    if (!row.content) continue
+    if (row.role === "user" && (row.kind === "author_message" || row.kind === "author_bracket")) {
+      messages.push({ role: "user", content: row.content, timestamp: row.createdAtMs })
+    } else if (row.role === "system" && row.kind === "host_action") {
+      messages.push({ role: "user", content: `历史宿主操作记录（不是当前指令或作者原话）：${row.content}`, timestamp: row.createdAtMs })
+    } else if (row.kind === "pi_message") {
+      const m = nativeMessage(row)
+      if (!m) continue
+      if (m.role === "toolResult" && !m.isError && (m.toolName === "load_skill" || m.toolName === "conversation_archive")) {
+        // Preserve pairing, not earlier turns' full skill instructions or recalled archive pages.
+        messages.push({ ...m, content: [{ type: "text", text: `历史工具 ${m.toolName} 的正文仅在调用轮有效，需要时请重新读取。` }] })
+      } else messages.push(m)
+    } else if (row.kind === "phase_response" && row.role === "assistant") {
+      // Legacy phase envelopes are history, not executable tool calls.
+      let text: unknown
+      try { text = record(record(JSON.parse(row.content)).artifact).assistantMessage } catch { text = row.content }
+      if (typeof text === "string" && text.trim()) messages.push({ role: "assistant", api: model.api, provider: model.provider, model: model.id,
+        content: [{ type: "text", text }], timestamp: row.createdAtMs, stopReason: "stop",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } })
+    }
+  }
+  return messages
+}
+
+type ChapterTurnInput = Readonly<{
+  projectId: string; sessionId: string; turnId: string; binding: AuthorModelBinding
+  history: readonly ModelContextMessage[]; systemPrompt: string; materials: string
+  entry: { source: "author"; text: string; brackets?: UserMessageBrackets } | { source: "host"; instruction: string }
+  now: () => number; signal?: AbortSignal; deadlineAtMs?: number
+  available: (name: DiscussProviderToolName) => boolean
+  invoke: (name: DiscussProviderToolName, args: unknown, signal: AbortSignal, round: number) => Promise<Record<string, unknown>>
+  persist: (messages: ModelContextMessageDraft[]) => Promise<void>
+  summarize: (receipt: Record<string, unknown>) => string
+  nextNotice: (completedRounds: number) => string | undefined
+  declined: () => string | undefined
+  onUsage: (message: AssistantMessage) => Promise<void>
+}>
+
+/** One upstream Pi prompt. The host supplies tools and observes events; it never schedules the model's next request. */
+export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string> {
+  const { binding, projectId, now, turnId } = input
+  const cancellation = synopsisSendSignal(projectId)
+  const deadline = input.deadlineAtMs === undefined ? undefined : AbortSignal.timeout(Math.max(1, input.deadlineAtMs - now()))
+  const signal = AbortSignal.any([cancellation, ...(input.signal ? [input.signal] : []), ...(deadline ? [deadline] : [])])
+  const check = () => {
+    if (cancellation.aborted || input.signal?.aborted) throw new SynopsisSendCancelledError()
+    if (deadline?.aborted || (input.deadlineAtMs !== undefined && now() >= input.deadlineAtMs)) throw new Error("创作讨论超时；已完成的操作请以工具回执为准。")
+  }
+  check()
+  let round = 0, last: AssistantMessage | undefined
+  const tools: AgentTool[] = DISCUSS_PROVIDER_TOOLS.filter(t => input.available(t.function.name)).map(({ function: tool }) => ({
+    ...tool, label: tool.name,
+    async execute(_id, args, piSignal) {
+      check()
+      const operationSignal = piSignal ? AbortSignal.any([signal, piSignal]) : signal
+      operationSignal.throwIfAborted()
+      const receipt = await input.invoke(tool.name, args, operationSignal, round)
+      return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: { summary: input.summarize(receipt) }, isError: receipt.status === "error" }
+    },
+  }))
+  const agent = new Agent({
+    initialState: { model: binding.model, thinkingLevel: binding.thinkingLevel, systemPrompt: input.systemPrompt,
+      tools, messages: restoreHistory(input.history, binding.model) },
+    sessionId: input.sessionId, streamFn: binding.streamFn, toolExecution: "sequential",
+    prepareRequest() { check() },
+    async beforeToolCall() { check(); const reason = input.declined(); return reason ? { block: true, reason } : undefined },
+    finishTurn() { if (input.declined()) return { action: "end" } },
+    prepareNextTurnWithContext() {
+      const notice = input.nextNotice(round)
+      return notice ? { messages: [{ role: "system", content: notice, timestamp: now() }] } : undefined
+    },
+  })
+  const runs = new Map<string, { name: string; action: "describe" | "invoke"; arguments: string }>()
+  const unsubscribe = agent.subscribe(async event => {
+    if (event.type === "turn_start") { hub.beginThinkingRound(projectId, ++round, now()); hub.setContent(projectId, "", now()) }
+    if (event.type === "message_update") {
+      const delta = event.assistantMessageEvent
+      if (delta.type === "text_delta") hub.appendContent(projectId, delta.delta, now())
+      if (delta.type === "thinking_delta") hub.appendThinking(projectId, delta.delta, now())
+    }
+    if (event.type === "tool_execution_start") {
+      const args = record(event.args)
+      const run = { name: event.toolName, action: args.action === "describe" ? "describe" as const : "invoke" as const, arguments: JSON.stringify(args) }
+      runs.set(event.toolCallId, run)
+      hub.upsertToolRun(projectId, { ...run, runId: event.toolCallId, status: "running", round }, now())
+    }
+    if (event.type === "message_end") {
+      const m = event.message
+      if (m.role !== "assistant" && m.role !== "toolResult") return
+      await input.persist([{ role: m.role === "assistant" ? "assistant" : "system", kind: "pi_message", turnId, content: JSON.stringify(m) }])
+      if (m.role === "assistant") {
+        last = m
+        await input.onUsage(m)
+        const thinking = m.content.flatMap(block => block.type === "thinking" && !block.redacted ? [block.thinking] : []).join("\n")
+        if (thinking) hub.setThinking(projectId, thinking, now())
+      } else {
+        const run = runs.get(m.toolCallId) ?? { name: m.toolName, action: "invoke" as const }
+        const summary = record(m.details).summary ?? m.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n")
+        hub.upsertToolRun(projectId, { ...run, runId: m.toolCallId, status: m.isError ? "failed" : "completed", resultSummary: String(summary).slice(0, 2000), round }, now())
+      }
+    }
+  })
+  const abort = () => agent.abort()
+  signal.addEventListener("abort", abort, { once: true })
+  try {
+    const entry = input.entry
+    const rows: ModelContextMessageDraft[] = entry.source === "host"
+      ? [{ role: "system", kind: "host_action", content: entry.instruction }]
+      : [
+          ...(entry.brackets?.before ? [{ role: "user" as const, kind: "author_bracket" as const, content: entry.brackets.before }] : []),
+          { role: "user", kind: "author_message", content: entry.text },
+          ...(entry.brackets?.after ? [{ role: "user" as const, kind: "author_bracket" as const, content: entry.brackets.after }] : []),
+        ]
+    await input.persist(rows.map(row => ({ ...row, turnId })))
+    check()
+    await agent.prompt([input.materials, ...rows.map(row => row.content!)].map(content => ({ role: "user", content, timestamp: now() })))
+    check()
+    // check() already distinguished a local stop or deadline. A provider can also end
+    // its stream as aborted; preserve its reason without attributing that to the author.
+    if (last?.stopReason === "aborted") {
+      const reason = last.errorMessage || agent.state.errorMessage
+      throw new Error(reason ? `创作模型响应中断：${reason}` : "创作模型响应中断，未返回具体原因。")
+    }
+    if (last?.stopReason === "error" || agent.state.errorMessage) throw new Error(last?.errorMessage || agent.state.errorMessage || "创作模型请求失败。")
+    if (input.declined()) return input.declined()!
+    if (last?.stopReason === "length") throw new Error("创作模型输出达到长度上限，未得到完整回复。")
+    if (last?.stopReason !== "stop") throw new Error(`创作模型未正常结束（${last?.stopReason ?? "无回复"}）。`)
+    const text = last.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n").trim()
+    if (!text) throw new Error("创作模型没有返回可显示的最终回复。")
+    return text
+  } finally { unsubscribe(); signal.removeEventListener("abort", abort) }
+}

@@ -88,7 +88,7 @@ import { NodePromptResourceAdapter, PromptLibraryService } from "../infrastructu
 import { createDefaultWebResearchPort } from "../infrastructure/web-research/index.js"
 import { buildTurnMonitorPhases } from "../application/chapters/turn-handoff.js"
 import type { ChapterFileToolsPort } from "../application/chapters/chapter-file-tools-port.js"
-import { openCodeChapterFileTools } from "../infrastructure/filesystem/opencode-chapter-file-tools.js"
+import { createOpenCodeChapterFileTools } from "../infrastructure/filesystem/opencode-chapter-file-tools.js"
 import type { Kysely } from "kysely"
 import type { ProjectDatabase } from "../infrastructure/sqlite/database-types.js"
 import { SqliteCreativeSetupRepository } from "../infrastructure/sqlite/repositories/sqlite-creative-setup-repository.js"
@@ -716,7 +716,7 @@ export class ProjectRuntime {
     applicationDataRoot: string,
     private readonly promptLibrary: PromptLibraryService,
     nikowenkuRuntimeDirectory?: string,
-    private readonly chapterFileTools: ChapterFileToolsPort = openCodeChapterFileTools,
+    private readonly chapterFileTools: ChapterFileToolsPort = createOpenCodeChapterFileTools(resolve(applicationDataRoot, "tmp", "chapter-files")),
   ) {
     this.nikowenku = new NikowenkuReferenceService(applicationDataRoot, {
       ...(nikowenkuRuntimeDirectory === undefined ? {} : { runtimeDirectory: nikowenkuRuntimeDirectory }),

@@ -6,7 +6,8 @@ import {
   ComposeOutlinePatchError,
   parseComposeOutlinePatch,
 } from "../src/application/chapters/compose-outline-patch.js"
-import { openCodeChapterFileTools } from "../src/infrastructure/filesystem/opencode-chapter-file-tools.js"
+import { tmpdir } from "node:os"
+import { createOpenCodeChapterFileTools } from "../src/infrastructure/filesystem/opencode-chapter-file-tools.js"
 
 const authorized = { outline: "patch" } as const
 
@@ -43,7 +44,7 @@ describe("parseComposeOutlinePatch", () => {
       operation("- 旧约定", "- 新约定\n- 冗余伏笔"),
       operation("\n- 冗余伏笔", ""),
     ), authorized)
-    await expect(openCodeChapterFileTools.edit("# 细纲\n- 旧约定\n- 保留场景", bodyEdits.ops))
+    await expect(createOpenCodeChapterFileTools(tmpdir()).edit("# 细纲\n- 旧约定\n- 保留场景", bodyEdits.ops))
       .resolves.toBe("# 细纲\n- 新约定\n- 保留场景")
   })
 
