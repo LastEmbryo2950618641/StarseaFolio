@@ -3,7 +3,7 @@ import { access, copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall, type Message } from "@earendil-works/pi-ai"
-import { PROTOCOL_VERSION, type SynopsisConversationDeleteTurnResult, type SynopsisConversationSendResult, type SynopsisConversationStreamSnapshot } from "@starseafolio/contracts"
+import { PROTOCOL_VERSION, type GraphRevisionTask, type SynopsisConversationDeleteTurnResult, type SynopsisConversationSendResult, type SynopsisConversationStreamSnapshot } from "@starseafolio/contracts"
 import Database from "better-sqlite3"
 import { afterEach, expect, it, vi } from "vitest"
 import { BackendContainer, BackendFacade } from "../src/index.js"
@@ -13,6 +13,8 @@ import { bindPiAuthorModel } from "../src/infrastructure/models/pi-author-model.
 import { defaultDeepSeekRuntimeConfig } from "@starseafolio/config"
 import { SqliteSynopsisConversationRepository } from "../src/infrastructure/sqlite/repositories/sqlite-synopsis-conversation-repository.js"
 import { openProjectDatabase } from "../src/infrastructure/sqlite/sqlite-database.js"
+import { siblingPlanningMarkdownPath } from "../src/core/chapters/synopsis-path.js"
+import { parseVolumePlanningState, serializeVolumePlanningState } from "../src/application/chapters/volume-planning-gate.js"
 
 type Scope = Pick<ChapterHarness, "workspaceRootRef" | "projectId">
 const promptPackageRoot = fileURLToPath(new URL("../../packages/prompt-contracts/", import.meta.url))
@@ -27,8 +29,14 @@ afterEach(async () => {
   facades.clear()
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true })
 })
-async function book(respond: Parameters<typeof piAuthorFixture>[0]) {
-  const harness = await openChapterHarness("独立 Pi 回合", { model: piAuthorFixture(respond) })
+async function book(respond: Parameters<typeof piAuthorFixture>[0], beforePhase?: (phase: string) => Promise<void>) {
+  const model = piAuthorFixture(respond)
+  const harness = await openChapterHarness("独立 Pi 回合", { model: beforePhase === undefined ? model : {
+    ...model, async execute(request, options) {
+      await beforePhase(request.phase)
+      return model.execute(request, options)
+    },
+  } })
   roots.push(harness.root); facades.add(harness.facade)
   await prepareChapterPlanning(harness)
   return harness
@@ -159,34 +167,74 @@ it.each(["skip", "option"] as const)("shows one follow-up after work and handles
   expect((await peekQuestion(h, sessionId)).pendingQuestion).toBeUndefined()
 })
 
-it.each(["publish", "discuss", "custom", "stop"] as const)("binds the live publication decision to the original Pi call (%s)", async outcome => {
+it.each(["publish", "volume-end", "discuss", "custom", "stop"] as const)("binds the live publication decision to the original Pi call (%s)", async outcome => {
+  const confirmed = outcome === "publish" || outcome === "volume-end"
+  const secondSynopsis = "# 第二章 接续\n\n灯熄灭后，售票员拿起那张无人认领的车票。"
+  const secondOutline = "# 第二章 接续 · 剧情细纲\n\n- 售票员捡起车票。\n- 车票引出下一站。"
+  const secondDraft = "车站的灯灭了。售票员借着窗外的光捡起那张车票。"
+  let nextSynopsisPath = ""
+  let nextOutlinePath = ""
+  let originalSynopsisPath = ""
   let calls = 0
   let draft: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
   const h = await book(context => {
     const receipts = context.messages.filter(message => message.role === "toolResult")
     if (++calls === 1) return batch(fauxToolCall("write_file", { path: "工作草稿/第1章.md", content: body }, { id: "draft" }))
     if (calls === 2) return fauxAssistantMessage("已保存第一章草稿。")
-    expect(context.messages.some(message => message.role === "system" && message.toolsAdded?.some(tool => tool.name === "publish_draft"))).toBe(true)
-    if (calls === 3) return batch(fauxToolCall("publish_draft", { action: "describe" }, { id: "versions" }))
+    if (calls === 3) {
+      expect(context.messages.some(message => message.role === "system" && message.toolsAdded?.some(tool => tool.name === "publish_draft"))).toBe(true)
+      return batch(fauxToolCall("publish_draft", { action: "describe" }, { id: "versions" }))
+    }
     if (calls === 4) {
       const description = receipts.at(-1)?.content[0]
       expect(description?.type === "text" && JSON.parse(description.text)).toMatchObject({ drafts: [expect.objectContaining({ draftVersionId: draft.draftVersionId })] })
       return batch(fauxToolCall("publish_draft", { action: "invoke", arguments: JSON.stringify({ revisionTaskId: draft.revisionTaskId, draftVersionId: draft.draftVersionId }) }, { id: "publication" }))
     }
-    expect(calls).toBe(5)
-    const receipt = receipts.at(-1)!
-    expect(receipt).toMatchObject({ toolName: "publish_draft", toolCallId: "publication", isError: false })
-    const json = receipt.content[0]
-    expect(json?.type === "text" && JSON.parse(json.text)).toMatchObject(outcome === "publish"
-      ? { status: "publication_submitted", result: { status: "completed", draftVersionId: draft.draftVersionId } }
-      : { status: "publication_discussion", confirmation: { answer: outcome === "custom"
-        ? { kind: "custom", text: "先检查章末。" } : { kind: "option", optionIndex: 1 } } })
-    return fauxAssistantMessage(outcome === "publish" ? "正文已入库。" : "保留现稿，我们继续讨论章末。")
+    if (calls === 5) {
+      const receipt = receipts.at(-1)!
+      expect(receipt).toMatchObject({ toolName: "publish_draft", toolCallId: "publication", isError: false })
+      const json = receipt.content[0]
+      expect(json?.type === "text" && JSON.parse(json.text)).toMatchObject(confirmed
+        ? { chapterSequence: 1, status: "publication_submitted", result: { status: "completed", draftVersionId: draft.draftVersionId,
+          ...(outcome === "publish" ? { nextFocusSequence: 2 } : { summary: expect.stringContaining("本卷已达章节上限") }) } }
+        : { status: "publication_discussion", confirmation: { answer: outcome === "custom"
+          ? { kind: "custom", text: "先检查章末。" } : { kind: "option", optionIndex: 1 } } })
+      if (confirmed) return batch(fauxToolCall("write_file", { path: originalSynopsisPath, content: secondSynopsis }, { id: "stale-write" }))
+      return fauxAssistantMessage("保留现稿，我们继续讨论章末。")
+    }
+    if (calls === 6) {
+      const receipt = receipts.at(-1)!
+      expect(receipt).toMatchObject({ toolCallId: "stale-write", isError: true })
+      const json = receipt.content[0]
+      expect(json?.type === "text" && JSON.parse(json.text)).toMatchObject({ code: "chapter_write_scope_ended", chapterSequence: 1 })
+      return batch(fauxToolCall("ask_question", { purpose: "follow_up", summary: "正文已入库。", question: "接下来处理什么？", options: [{ label: "讨论接下来的剧情" }] }, { id: "published-follow-up" }))
+    }
+    if (calls === 7) {
+      expect(outcome).toBe("publish")
+      expect(JSON.stringify(context.messages)).toContain("工作草稿/第2章.md")
+      return batch(
+        fauxToolCall("write_file", { path: nextSynopsisPath, content: secondSynopsis }, { id: "next-synopsis" }),
+        fauxToolCall("write_file", { path: nextOutlinePath, content: secondOutline }, { id: "next-outline" }),
+        fauxToolCall("write_file", { path: "工作草稿/第2章.md", content: secondDraft }, { id: "next-draft" }),
+      )
+    }
+    expect(calls).toBe(8)
+    expect(receipts.slice(-3)).toMatchObject(["next-synopsis", "next-outline", "next-draft"].map(toolCallId => ({ toolCallId, isError: false })))
+    return fauxAssistantMessage("已保存第二章三份材料。")
   })
   const saved = await chat(h, "请保存第一章草稿。", { presentation: { minimumWordCount: 1, maximumWordCount: 300 } })
   expect(saved.appendedDraft).toBeDefined()
   draft = saved.appendedDraft!
   const { sessionId } = saved.session
+  originalSynopsisPath = saved.session.synopsisPath
+  const originalOutlinePath = siblingPlanningMarkdownPath(originalSynopsisPath, "outline")!
+  const originalSynopsis = await h.workspace.readMarkdown(h.workspaceRootRef, originalSynopsisPath)
+  const originalOutline = await h.workspace.readMarkdown(h.workspaceRootRef, originalOutlinePath)
+  if (outcome === "volume-end") {
+    const planPath = `大纲/${originalSynopsisPath.split("/")[1]}.批量计划.md`
+    const plan = parseVolumePlanningState(await h.workspace.readMarkdown(h.workspaceRootRef, planPath))!
+    await h.workspace.saveUserMarkdown(h.workspaceRootRef, planPath, serializeVolumePlanningState({ ...plan, targetChapterCount: 1 }))
+  }
   const running = chat(h, "我想把这一版发为正式正文。", { interactiveQuestions: true, confirmationMode: "user_all", proceedMode: "precise" })
   void running.catch(() => undefined)
   const pending = await vi.waitFor(async () => {
@@ -203,15 +251,116 @@ it.each(["publish", "discuss", "custom", "stop"] as const)("binds the live publi
     expect(calls).toBe(4)
   } else {
     const answer = outcome === "custom" ? { kind: "custom", text: "先检查章末。" }
-      : { kind: "option", optionIndex: outcome === "publish" ? 0 : 1 }
+      : { kind: "option", optionIndex: confirmed ? 0 : 1 }
     await answerQuestion(h, { sessionId, questionId: pending.questionId, answer })
+    const expectedFocus = outcome === "publish" ? 2 : 1
+    if (confirmed) {
+      const followUp = await vi.waitFor(async () => {
+        const snapshot = await peekQuestion(h, sessionId)
+        expect(snapshot.pendingQuestion).toMatchObject({ purpose: "follow_up", chapterSequence: expectedFocus })
+        return snapshot.pendingQuestion!
+      }, { timeout: 5000 })
+      expect(calls).toBe(6)
+      await answerQuestion(h, { sessionId, questionId: followUp.questionId, answer: { kind: "skip" } })
+    }
     const result = await running
-    expect(result.messages.at(-1)?.content).toBe(outcome === "publish" ? "正文已入库。" : "保留现稿，我们继续讨论章末。")
+    expect(result.messages.at(-1)?.content).toBe(confirmed ? "正文已入库。" : "保留现稿，我们继续讨论章末。")
     expect(result.autoContinue).toBeUndefined()
+    expect(result.session).toMatchObject({ sessionId, chapterSequence: expectedFocus })
+    expect((await rpc(h.facade, h, "synopsis.conversation.list")).session.chapterSequence).toBe(expectedFocus)
+    if (outcome === "publish") {
+      nextSynopsisPath = result.session.synopsisPath
+      nextOutlinePath = siblingPlanningMarkdownPath(nextSynopsisPath, "outline")!
+      expect(result.session.draftVersionId).toBeUndefined()
+      const next = await chat(h, "开始第二章，保存梗概、细纲和草稿。", { presentation: { minimumWordCount: 1, maximumWordCount: 300 } })
+      expect(next.session.chapterSequence).toBe(2)
+      expect(next.appendedDraft).toBeDefined()
+      expect(await h.workspace.readMarkdown(h.workspaceRootRef, nextSynopsisPath)).toBe(secondSynopsis)
+      expect(await h.workspace.readMarkdown(h.workspaceRootRef, nextOutlinePath)).toBe(secondOutline)
+      expect(await rpc(h.facade, h, "chapter.draft.list")).toMatchObject([{ chapterSequence: 2, proposedBody: expect.stringContaining(secondDraft) }])
+    }
   }
-  expect(await rpc(h.facade, h, "chapter.list")).toHaveLength(outcome === "publish" ? 1 : 0)
+  expect(await h.workspace.readMarkdown(h.workspaceRootRef, originalSynopsisPath)).toBe(originalSynopsis)
+  expect(await h.workspace.readMarkdown(h.workspaceRootRef, originalOutlinePath)).toBe(originalOutline)
+  expect(await rpc(h.facade, h, "chapter.list")).toHaveLength(confirmed ? 1 : 0)
   expect((await peekQuestion(h, sessionId)).pendingQuestion).toBeUndefined()
   await expect(answerQuestion(h, { sessionId, questionId: pending.questionId, answer: { kind: "option", optionIndex: 0 } })).rejects.toThrow("已失效")
+}, 30_000)
+
+it.each(["continue", "rerun", "author-moved-focus"] as const)("hands off only after the confirmed publication recovers (%s)", async outcome => {
+  let calls = 0
+  let graphCalls = 0
+  let enteredRecovery = false
+  let releaseRecovery!: () => void
+  const holdRecovery = new Promise<void>(resolve => { releaseRecovery = resolve })
+  let draft: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
+  const h = await book(context => {
+    switch (++calls) {
+      case 1: return batch(fauxToolCall("write_file", { path: "工作草稿/第1章.md", content: body }, { id: "draft" }))
+      case 2: return fauxAssistantMessage("已保存草稿。")
+      case 3: return batch(fauxToolCall("publish_draft", { action: "describe" }, { id: "describe" }))
+      case 4: return piCall("publish_draft", { action: "invoke", arguments: JSON.stringify({ revisionTaskId: draft.revisionTaskId, draftVersionId: draft.draftVersionId }) })
+      default: {
+        expect(calls).toBe(5)
+        const receipt = context.messages.filter(message => message.role === "toolResult").at(-1)
+        expect(receipt).toMatchObject({ toolName: "publish_draft", isError: true })
+        const json = receipt?.content[0]
+        expect(json?.type === "text" && JSON.parse(json.text)).toMatchObject({ chapterSequence: 1, code: "publication_failed" })
+        return fauxAssistantMessage("入库失败，草稿仍保留。")
+      }
+    }
+  }, async phase => {
+    if (phase !== "graph_governance") return
+    if (++graphCalls === 1) throw new Error("fixture: graph governance temporarily unavailable")
+    if (graphCalls === 2) {
+      enteredRecovery = true
+      await holdRecovery
+    }
+  })
+  const saved = await chat(h, "请保存第一章草稿。", { presentation: { minimumWordCount: 1, maximumWordCount: 300 } })
+  draft = saved.appendedDraft!
+  const { sessionId } = saved.session
+  const running = chat(h, "我想把这一版发为正式正文。", { interactiveQuestions: true, confirmationMode: "user_all", proceedMode: "precise" })
+  void running.catch(() => undefined)
+  const pending = await vi.waitFor(async () => {
+    const snapshot = await peekQuestion(h, sessionId)
+    expect(snapshot.pendingQuestion?.purpose).toBe("publish_confirmation")
+    return snapshot.pendingQuestion!
+  }, { timeout: 5000 })
+  await answerQuestion(h, { sessionId, questionId: pending.questionId, answer: { kind: "option", optionIndex: 0 } })
+  expect((await running).session.chapterSequence).toBe(1)
+  const graphTask = async () => (await rpc<GraphRevisionTask[]>(h.facade, h, "chapter.graphRevision.list"))
+    .find(task => task.revisionTaskId === draft.revisionTaskId)
+  const failed = await graphTask()
+  expect(failed).toMatchObject({ status: "failed", canContinue: true })
+  expect(await rpc(h.facade, h, "chapter.list")).toEqual([])
+
+  await h.container.getCurrentRuntime()?.close()
+  const runtime = await h.container.getRuntime(h.projectId, h.workspaceRootRef)
+  let authorFocus: "plot_synopsis" | "chapter_body" | undefined
+  try {
+    await runtime.enqueueFolioAction({ name: outcome === "rerun" ? "graph.rerun" : "graph.continue",
+      model: h.container.model, input: { revisionTaskId: draft.revisionTaskId } })
+    await expect.poll(() => enteredRecovery).toBe(true)
+    const waiting = (await rpc(h.facade, h, "synopsis.conversation.list")).session
+    expect(waiting.chapterSequence).toBe(1)
+    if (outcome === "author-moved-focus") {
+      authorFocus = waiting.focusKind === "chapter_body" ? "plot_synopsis" : "chapter_body"
+      const moved = await rpc(h.facade, h, "synopsis.conversation.setFocus", { chapterSequence: 1, focusKind: authorFocus })
+      expect(moved.session.focusKind).toBe(authorFocus)
+    }
+  } finally {
+    releaseRecovery()
+  }
+  await expect.poll(async () => (await graphTask())?.status, { timeout: 10000 }).toBe("completed")
+  expect((await graphTask())?.graphSyncTaskId === failed?.graphSyncTaskId).toBe(outcome !== "rerun")
+  expect(await rpc(h.facade, h, "chapter.read", { chapterId: draft.chapterId })).toMatchObject({ body: expect.stringContaining("电灯嗡了一声") })
+  const result = await rpc(h.facade, h, "synopsis.conversation.list")
+  expect(result.session).toMatchObject(outcome === "author-moved-focus"
+    ? { sessionId, chapterSequence: 1, focusKind: authorFocus }
+    : { sessionId, chapterSequence: 2, focusKind: "plot_synopsis" })
+  expect(result.messages.at(-1)?.content).toContain(outcome === "author-moved-focus" ? "保留当前焦点" : "焦点已切到第2章")
+  expect(calls).toBe(5)
 }, 30_000)
 
 it("ends a waiting question on Stop without starting a second model request", async () => {

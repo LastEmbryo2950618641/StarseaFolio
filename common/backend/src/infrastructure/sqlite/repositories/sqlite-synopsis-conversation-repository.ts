@@ -268,8 +268,8 @@ export class SqliteSynopsisConversationRepository {
     focusKind?: SynopsisConversationSession["focusKind"]
     status?: SynopsisConversationSession["status"]
     updatedAtMs: number
-  }>): Promise<void> {
-    await this.database.updateTable("synopsis_conversation_sessions").set({
+  }>, expectedFocus?: Readonly<{ chapterSequence: number; focusKind?: SynopsisConversationSession["focusKind"] }>): Promise<boolean> {
+    let query = this.database.updateTable("synopsis_conversation_sessions").set({
       ...(input.chapterSequence === undefined ? {} : { chapter_sequence: input.chapterSequence }),
       ...(input.synopsisPath === undefined ? {} : { synopsis_path: input.synopsisPath }),
       ...(input.title === undefined ? {} : { title: input.title }),
@@ -289,7 +289,12 @@ export class SqliteSynopsisConversationRepository {
       ...(input.focusKind === undefined ? {} : { focus_kind: input.focusKind }),
       ...(input.status === undefined ? {} : { status: input.status }),
       updated_at_ms: input.updatedAtMs,
-    }).where("session_id", "=", input.sessionId).executeTakeFirstOrThrow()
+    }).where("session_id", "=", input.sessionId)
+    if (expectedFocus !== undefined) {
+      query = query.where("status", "=", "active").where("chapter_sequence", "=", expectedFocus.chapterSequence)
+      if (expectedFocus.focusKind !== undefined) query = query.where("focus_kind", "=", expectedFocus.focusKind)
+    }
+    return (await query.executeTakeFirstOrThrow()).numUpdatedRows > 0n
   }
 
   public async listMessages(sessionId: string): Promise<readonly SynopsisConversationMessage[]> {

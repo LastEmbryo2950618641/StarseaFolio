@@ -14,6 +14,7 @@ import type {
   FolioActionName,
   FolioHostKind,
   FolioUiState,
+  SynopsisConversationSession,
 } from "@starseafolio/contracts"
 import { PROTOCOL_VERSION } from "@starseafolio/contracts"
 import { appendCreationDeskExchange } from "../application/folio/folio-action-host.js"
@@ -120,6 +121,7 @@ export class ProjectRuntime {
     controller: AbortController
     ready: Promise<ChapterRevision>
     done: Promise<void>
+    handoffAfterRetry: boolean
     activity?: GraphRevisionTask["activity"]
   }>()
   private readonly nikowenku: NikowenkuReferenceService
@@ -253,10 +255,11 @@ export class ProjectRuntime {
     return rows.map((revision): GraphRevisionTask => {
       const task = byId.get(revision.graph_sync_task_id ?? "")
       const row = { ...revision, task_status: task?.status, error_json: task?.error_json ?? null, revision_error: byId.get(revision.id)?.error_json ?? null }
-      const complete = row.revision_status === "completed"
-      const publishing = row.task_status === "completed" || ["committing_content", "content_committed", "chapter_published", "chapter_registered"].includes(row.revision_status)
+      const job = this.revisionJobs.get(row.id)
+      const complete = row.revision_status === "completed" && job?.handoffAfterRetry !== true
+      const publishing = row.task_status === "completed" || ["committing_content", "content_committed", "chapter_published", "chapter_registered", "completed"].includes(row.revision_status)
       const retired = row.revision_status === "retired"
-      const live = this.revisionJobs.has(row.id)
+      const live = job !== undefined
       const status = complete ? "completed" : retired ? "retired"
         : row.task_status === "cancelled" ? "cancelled"
           : live ? "running" : row.graph_sync_status === "running" || publishing ? "interrupted"
@@ -481,7 +484,10 @@ export class ProjectRuntime {
     }
   }
 
-  public async submitChapterRevision(input: Parameters<ChapterRevisionService["submit"]>[0]): Promise<ChapterRevision> {
+  public async submitChapterRevision(
+    input: Parameters<ChapterRevisionService["submit"]>[0],
+    retryFocus?: Readonly<Pick<SynopsisConversationSession, "sessionId" | "chapterSequence" | "focusKind">>,
+  ): Promise<ChapterRevision> {
     const revision = await new SqliteChapterRevisionRepository(this.database).find(input.revisionTaskId)
     if (revision === undefined || revision.projectId !== this.projectId) throw new Error("图修订任务不存在")
     const sequence = revision.chapterSequence
@@ -512,7 +518,7 @@ export class ProjectRuntime {
           mode: "reviewed",
           forced: false,
           reviewId,
-        })
+        }, retryFocus)
       })()
     }
     const active = this.revisionJobs.get(input.revisionTaskId)
@@ -524,7 +530,7 @@ export class ProjectRuntime {
           if ((await repository.find(taskId))?.status !== "completed") throw new Error("另一个图修订任务正在运行，请等待完成或先取消")
           await job.done
         }
-        return this.submitChapterRevision(input)
+        return this.submitChapterRevision(input, retryFocus)
       })()
     }
     const controller = new AbortController()
@@ -560,6 +566,12 @@ export class ProjectRuntime {
       const result = prepared.status === "graph_sync_pending" && model !== undefined
         ? await service.submit({ ...input, signal: controller.signal }) : prepared
       if (result.status === "completed") {
+        if (retryFocus !== undefined && previous.status !== "completed" && result.chapterSequence === retryFocus.chapterSequence) {
+          const handoff = await this.createSynopsisConversationService().handoffPublishedFocus({
+            projectId: this.projectId, workspaceRootRef: this.workspaceRootRef, ...retryFocus,
+          })
+          await this.appendDiscussIngestNotice(`「${result.heading}」已入库。${handoff.notice}`)
+        }
         if (result.chapterSequence !== undefined) {
           await this.createDeductionGoalsService().lockForTurn({ projectId: this.projectId, chapterSequence: result.chapterSequence })
         }
@@ -610,7 +622,7 @@ export class ProjectRuntime {
       input.signal?.removeEventListener("abort", abort)
       this.revisionJobs.delete(input.revisionTaskId)
     })
-    this.revisionJobs.set(input.revisionTaskId, { controller, ready, done })
+    this.revisionJobs.set(input.revisionTaskId, { controller, ready, done, handoffAfterRetry: retryFocus !== undefined })
     return ready
   }
 
@@ -645,37 +657,35 @@ export class ProjectRuntime {
         && (await this.listPhaseRuns(oldTask.taskId)).some((run) => run.status !== "superseded")
       if (!resumable) throw new Error("没有可继续的失败阶段，请重跑全部阶段")
     }
+    const focus = revision.isInitialPublication === true && revision.status !== "completed"
+      ? await new SqliteSynopsisConversationRepository(this.database).findActiveSession(this.projectId)
+      : undefined
+    const retryFocus = focus !== undefined && focus.chapterSequence === revision.chapterSequence ? focus : undefined
     const submitted = await this.submitChapterRevision({
       revisionTaskId, workspaceRootRef: this.workspaceRootRef, model,
       mode: "reviewed", forced: false, reviewId: review.reviewId,
       ...(mode === "continue" ? { resumeInterruptedGraphSync: true } : {}),
-    })
-    await this.appendDiscussChapterIngestResumeNotice({
-      heading: revision.heading,
-      mode,
-    })
+    }, retryFocus)
+    const action = mode === "continue" ? "继续" : "重跑"
+    if (submitted.status !== "completed") {
+      await this.appendDiscussIngestNotice(`已从右侧「章节入库」${action}：正在重新入库「${revision.heading}」。`
+        + "上方若仍有失败气泡，那是历史记录；请以右侧章节入库进度与本条为准。")
+    }
     return submitted
   }
 
-  /** Keep creation-desk chat in sync when the right-rail 章节入库 panel retries. */
-  private async appendDiscussChapterIngestResumeNotice(input: Readonly<{
-    heading: string
-    mode: "rerun" | "continue"
-  }>): Promise<void> {
+  /** Keep creation-desk chat in sync with a right-rail retry. */
+  private async appendDiscussIngestNotice(content: string): Promise<void> {
     try {
       const conversation = new SqliteSynopsisConversationRepository(this.database)
       const session = await conversation.findActiveSession(this.projectId)
       if (session === undefined) return
-      const action = input.mode === "continue" ? "继续" : "重跑"
       await conversation.appendMessage({
         messageId: randomUUID(),
         projectId: this.projectId,
         sessionId: session.sessionId,
         role: "assistant",
-        content: [
-          `已从右侧「章节入库」${action}：正在重新入库「${input.heading}」。`,
-          "上方若仍有失败气泡，那是历史记录；请以右侧章节入库进度与本条为准。",
-        ].join(""),
+        content,
         createdAtMs: Date.now(),
       })
     } catch {
