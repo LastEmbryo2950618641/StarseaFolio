@@ -35,8 +35,7 @@ export function bindPiAuthorModel(config: DeepSeekRuntimeConfig, getKey: () => P
     ...(api === "openai-completions" ? { compat: { supportsStrictMode: false, supportsDeveloperRole: false,
       ...(deepseek ? { thinkingFormat: "deepseek" as const, maxTokensField: "max_tokens" as const } : {}) } } : {}),
   }
-  return { model, thinkingLevel,
-    streamFn: (selected, context, options) => lazyStream(selected, async () => {
+  const stream = (requireTool: boolean): AuthorModelBinding["streamFn"] => (selected, context, options) => lazyStream(selected, async () => {
       const apiKey = (await getKey()).trim()
       if (!apiKey) throw new Error("创作模型未配置 API Key。")
       if (selected.api !== api) throw new Error("创作模型与配置的接口协议不一致。")
@@ -44,10 +43,13 @@ export function bindPiAuthorModel(config: DeepSeekRuntimeConfig, getKey: () => P
         timeoutMs: config.timeoutMs, maxRetries: config.maxAttempts - 1,
         ...(proxyFetch ? { fetch: proxyFetch } : {}),
         onPayload: (payload) => {
-          if (!payload || typeof payload !== "object" || api === "anthropic-messages") return payload
-          const explicitAuto = deepseek && api === "openai-responses" && "tools" in payload &&
-            Array.isArray(payload.tools) && payload.tools.length > 0 && !("tool_choice" in payload)
-          return { ...payload, ...(explicitAuto ? { tool_choice: "auto" } : {}),
+          if (!payload || typeof payload !== "object") return payload
+          const hasTools = "tools" in payload && Array.isArray(payload.tools) && payload.tools.length > 0
+          if (api === "anthropic-messages") {
+            return requireTool && hasTools ? { ...payload, tool_choice: { type: "any" } } : payload
+          }
+          const explicitAuto = deepseek && api === "openai-responses" && hasTools && !("tool_choice" in payload)
+          return { ...payload, ...(requireTool && hasTools ? { tool_choice: "required" } : explicitAuto ? { tool_choice: "auto" } : {}),
             ...(api === "openai-responses" && config.disableResponseStorage ? { store: false } : {}),
             ...(config.serviceTier === "auto" ? {} : { service_tier: config.serviceTier }) }
         },
@@ -58,6 +60,10 @@ export function bindPiAuthorModel(config: DeepSeekRuntimeConfig, getKey: () => P
         case "openai-responses": return (await import("@earendil-works/pi-ai/api/openai-responses")).streamSimple(selected as Model<typeof api>, context, transport)
         case "anthropic-messages": return (await import("@earendil-works/pi-ai/api/anthropic-messages")).streamSimple(selected as Model<typeof api>, context, transport)
       }
-    }, undefined, options?.signal),
+    }, undefined, options?.signal)
+  // Anthropic and DeepSeek Chat Completions restrict required tool choice in thinking mode.
+  const supportsRequiredTool = thinkingLevel === "off" || api === "openai-responses" || (api === "openai-completions" && !deepseek)
+  return { model, thinkingLevel, streamFn: stream(false),
+    ...(supportsRequiredTool ? { streamWithRequiredTool: stream(true) } : {}),
   }
 }

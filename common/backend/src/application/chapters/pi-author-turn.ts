@@ -100,6 +100,16 @@ type ChapterTurnInput = Readonly<{
   onUsage: (message: AssistantMessage) => Promise<void>
 }>
 
+const authorQuestionRules = [
+  "需要作者补充关键事实或决定创作方向才能继续时，调用 ask_question（purpose=clarification），依据回执继续。可以合理推进时先做当前任务。",
+  "本轮用过创作工具（ask_question 本身除外）时，等当前任务的工具工作结束，再用一条原生 ask_question（purpose=follow_up）收尾。在此次调用的 summary 参数中简要交代真实结果或未完成原因。单独调用这个工具，给出 1–3 个基于本轮实际结果、可以点选后交给你继续处理的具体建议。不要在正文重复选项或仅用普通问句代替提问卡。",
+  "下一步建议只提供一次。作者点选或自填后，按其实际要求继续，权限和确认规则照常；完成后用正文结束，不再提供下一步建议卡。作者跳过即结束。纯文字回答且未用创作工具时无需收尾建议。",
+].join("\n")
+
+function assistantText(message: AssistantMessage | undefined): string {
+  return message?.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n").trim() ?? ""
+}
+
 /** One upstream Pi prompt. The host supplies tools and observes events; it never schedules the model's next request. */
 export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string> {
   const { binding, projectId, now, turnId } = input
@@ -112,6 +122,9 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string>
   }
   check()
   let round = 0, last: AssistantMessage | undefined
+  let ranWorkTool = false
+  let followUp: { summary: string; skipped: boolean } | undefined
+  const needsFollowUp = () => Boolean(input.askAuthor && ranWorkTool && !followUp)
   const tools: AgentTool[] = DISCUSS_PROVIDER_TOOLS.filter(t => input.available(t.function.name)).map(({ function: tool }) => ({
     ...tool, label: tool.name,
     async execute(_id, args, piSignal) {
@@ -119,6 +132,9 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string>
       const operationSignal = piSignal ? AbortSignal.any([signal, piSignal]) : signal
       operationSignal.throwIfAborted()
       const receipt = await input.invoke(tool.name, args, operationSignal, round)
+      if (tool.name !== "publish_draft" || (receipt.status !== "described" && receipt.status !== "publication_discussion")) {
+        ranWorkTool = true
+      }
       return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: { summary: input.summarize(receipt) }, isError: receipt.status === "error" }
     },
   }))
@@ -127,12 +143,14 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string>
     tools.push({
       name: "ask_question",
       label: "询问作者",
-      description: "在需要作者在创作方向之间作决定、或缺少关键信息而不能可靠推断时，直接展示一道可回答的问题。提供少量有区别的选项，开放问题用空数组。等待作者点选、自填或跳过，再按实际回执推进。回答只提供创作意见，不代替写入确认。",
+      description: "在创作台展示一道可点选、自填或跳过的问题。clarification 用于中途澄清，开放题可用空选项；follow_up 用于工具工作完成后提出具体的下一步建议。回答不代替写入确认。",
       parameters: {
         type: "object",
         additionalProperties: false,
         required: ["question", "options"],
         properties: {
+          purpose: { type: "string", enum: ["clarification", "follow_up"], description: "省略时按 clarification 处理。" },
+          summary: { type: "string", minLength: 1, maxLength: 1200, description: "仅用于 follow_up：根据工具回执简要总结本次结果，不重复选项。" },
           question: { type: "string", minLength: 1, maxLength: 800 },
           options: {
             type: "array", maxItems: 6,
@@ -149,28 +167,65 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string>
       async execute(_id, args, piSignal) {
         check()
         const operationSignal = piSignal ? AbortSignal.any([signal, piSignal]) : signal
-        const question = synopsisAuthorQuestionSchema.parse(args)
+        const { summary: rawSummary, ...questionArgs } = record(args)
+        const question = synopsisAuthorQuestionSchema.parse(questionArgs)
+        const isFollowUp = question.purpose === "follow_up"
+        const summary = isFollowUp ? (typeof rawSummary === "string" ? rawSummary.trim() : "") || assistantText(last) : ""
+        if (summary) hub.setContent(projectId, summary, now())
         const answer = await askAuthor(question, operationSignal)
         operationSignal.throwIfAborted()
         const option = answer.kind === "option" ? question.options[answer.optionIndex] : undefined
-        const summary = answer.kind === "skip" ? "作者跳过了提问" : `作者回答：${answer.kind === "custom" ? answer.text : option!.label}`
+        if (isFollowUp) followUp = { summary, skipped: answer.kind === "skip" }
+        const answerSummary = answer.kind === "skip" ? (isFollowUp ? "作者跳过了下一步建议" : "作者跳过了提问")
+          : `作者回答：${answer.kind === "custom" ? answer.text : option!.label}`
         return {
-          content: [{ type: "text", text: JSON.stringify({ name: "ask_question", question: question.question, answer, ...(option === undefined ? {} : { option }) }) }],
-          details: { summary },
+          content: [{ type: "text", text: JSON.stringify({ name: "ask_question", question: question.question, answer,
+            ...(question.purpose === undefined ? {} : { purpose: question.purpose }), ...(option === undefined ? {} : { option }) }) }],
+          details: { summary: answerSummary },
+          ...(isFollowUp && answer.kind === "skip" ? { terminate: true } : {}),
         }
       },
     })
   }
   const agent = new Agent({
-    initialState: { model: binding.model, thinkingLevel: binding.thinkingLevel, systemPrompt: input.systemPrompt,
+    initialState: { model: binding.model, thinkingLevel: binding.thinkingLevel,
+      systemPrompt: askAuthor ? `${input.systemPrompt}\n\n${authorQuestionRules}` : input.systemPrompt,
       tools, messages: restoreHistory(input.history, binding.model) },
-    sessionId: input.sessionId, streamFn: binding.streamFn, toolExecution: "sequential",
+    sessionId: input.sessionId, toolExecution: "sequential",
+    streamFn(selected, context, options) {
+      // This only configures requests that Pi is already making. The model still
+      // chooses whether to do more work, clarify, or present its closing suggestions.
+      const stream = needsFollowUp() ? binding.streamWithRequiredTool ?? binding.streamFn : binding.streamFn
+      return stream(selected, context, options)
+    },
+    async transformContext(messages) {
+      if (!needsFollowUp()) return messages
+      return [...messages, { role: "system", timestamp: now(),
+        content: "本轮已有创作工具回执。需要继续处理时，照常调用合适的工具。当前任务已完成或无法继续时，下一条响应必须单独调用 ask_question（purpose=follow_up），在 summary 中总结真实结果，在 options 中提供具体的下一步建议。作者限制的改稿和发布范围仍然有效。" }]
+    },
     prepareRequest() { check() },
-    async beforeToolCall() { check(); const reason = input.declined(); return reason ? { block: true, reason } : undefined },
+    async beforeToolCall({ toolCall, args, assistantMessage }) {
+      check()
+      const reason = input.declined()
+      if (reason) return { block: true, reason }
+      const isPublication = toolCall.name === "publish_draft" && record(args).action === "invoke"
+      const isFollowUp = toolCall.name === "ask_question" && record(args).purpose === "follow_up"
+      if (!isPublication && !isFollowUp) return
+      if (assistantMessage.content.filter(block => block.type === "toolCall").length !== 1) {
+        return { block: true, reason: "请先处理本批工具回执，再单独发起确认或下一步建议。" }
+      }
+      if (isPublication) return
+      if (!ranWorkTool) return { block: true, reason: "没有本轮创作工具回执，无需收尾建议。" }
+      if (followUp) return { block: true, reason: "本轮已展示过下一步建议，请根据作者回执继续或用正文结束。" }
+      const { summary: _summary, ...question } = record(args)
+      if (synopsisAuthorQuestionSchema.parse(question).options.length === 0) {
+        return { block: true, reason: "请根据本轮工具结果至少提供一个可点选的建议。" }
+      }
+    },
     finishTurn() { if (input.declined()) return { action: "end" } },
     prepareNextTurnWithContext() {
-      const notice = input.nextNotice(round)
-      return notice ? { messages: [{ role: "system", content: notice, timestamp: now() }] } : undefined
+      const content = input.nextNotice(round)
+      return content ? { messages: [{ role: "system", content, timestamp: now() }] } : undefined
     },
   })
   const runs = new Map<string, { name: string; action: "describe" | "invoke"; arguments: string }>()
@@ -227,9 +282,10 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string>
     if (last?.stopReason === "error" || agent.state.errorMessage) throw new Error(last?.errorMessage || agent.state.errorMessage || "创作模型请求失败。")
     if (input.declined()) return input.declined()!
     if (last?.stopReason === "length") throw new Error("创作模型输出达到长度上限，未得到完整回复。")
+    if (followUp?.skipped) return followUp.summary || "已跳过下一步建议。本轮处理结果见工具回执。"
     if (last?.stopReason !== "stop") throw new Error(`创作模型未正常结束（${last?.stopReason ?? "无回复"}）。`)
-    const text = last.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n").trim()
+    const text = assistantText(last)
     if (!text) throw new Error("创作模型没有返回可显示的最终回复。")
-    return text
+    return [...new Set([followUp?.summary, text].filter(Boolean))].join("\n\n")
   } finally { unsubscribe(); signal.removeEventListener("abort", abort) }
 }

@@ -118,6 +118,102 @@ it.each([
   }
 })
 
+it.each(["skip", "option"] as const)("shows one follow-up after work and handles %s in the original Pi run", async kind => {
+  const summary = "已读取站台样章。"
+  const suggestion = { purpose: "follow_up", question: "接下来怎么处理站台这段？", options: [{ label: "检查灯声是否重复" }] }
+  let calls = 0
+  const h = await book(context => {
+    const receipts = context.messages.filter(message => message.role === "toolResult")
+    if (++calls === 1) return batch(fauxToolCall("read_file", { path }, { id: "source-read" }))
+    if (calls === 2) {
+      expect(receipts).toMatchObject([{ toolCallId: "source-read", isError: false }])
+      expect(JSON.stringify(context.messages)).toContain("本轮已有创作工具回执")
+      return fauxAssistantMessage([fauxText(summary), fauxToolCall("ask_question", suggestion, { id: "follow-up" })], { stopReason: "toolUse" })
+    }
+    expect(kind).toBe("option")
+    if (calls === 3) {
+      expect(receipts.at(-1)).toMatchObject({ toolCallId: "follow-up", isError: false })
+      return batch(fauxToolCall("read_file", { path }, { id: "requested-read" }))
+    }
+    expect(calls).toBe(4)
+    expect(receipts.at(-1)).toMatchObject({ toolCallId: "requested-read", isError: false })
+    return fauxAssistantMessage("只出现了一次灯声。")
+  })
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, path, body)
+  const { session: { sessionId } } = await rpc(h.facade, h, "synopsis.conversation.list")
+  const running = chat(h, "读一下站台样章。", { interactiveQuestions: true })
+  void running.catch(() => undefined)
+  const pending = await vi.waitFor(async () => {
+    const snapshot = await peekQuestion(h, sessionId)
+    expect(snapshot.pendingQuestion).toMatchObject(suggestion)
+    return snapshot.pendingQuestion!
+  })
+  expect(calls).toBe(2)
+  await answerQuestion(h, { sessionId, questionId: pending.questionId, answer: kind === "skip" ? { kind } : { kind, optionIndex: 0 } })
+  const done = await running
+  expect(calls).toBe(kind === "skip" ? 2 : 4)
+  expect(done.messages.at(-1)?.content).toBe(kind === "skip" ? summary : `${summary}\n\n只出现了一次灯声。`)
+  expect(nativeRows(h, sessionId).filter(m => m.role === "toolResult" && m.toolName === "ask_question")).toMatchObject([
+    { toolCallId: "follow-up", isError: false },
+  ])
+  expect((await peekQuestion(h, sessionId)).pendingQuestion).toBeUndefined()
+})
+
+it.each(["publish", "discuss", "custom", "stop"] as const)("binds the live publication decision to the original Pi call (%s)", async outcome => {
+  let calls = 0
+  let draft: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
+  const h = await book(context => {
+    const receipts = context.messages.filter(message => message.role === "toolResult")
+    if (++calls === 1) return batch(fauxToolCall("write_file", { path: "工作草稿/第1章.md", content: body }, { id: "draft" }))
+    if (calls === 2) return fauxAssistantMessage("已保存第一章草稿。")
+    expect(context.messages.some(message => message.role === "system" && message.toolsAdded?.some(tool => tool.name === "publish_draft"))).toBe(true)
+    if (calls === 3) return batch(fauxToolCall("publish_draft", { action: "describe" }, { id: "versions" }))
+    if (calls === 4) {
+      const description = receipts.at(-1)?.content[0]
+      expect(description?.type === "text" && JSON.parse(description.text)).toMatchObject({ drafts: [expect.objectContaining({ draftVersionId: draft.draftVersionId })] })
+      return batch(fauxToolCall("publish_draft", { action: "invoke", arguments: JSON.stringify({ revisionTaskId: draft.revisionTaskId, draftVersionId: draft.draftVersionId }) }, { id: "publication" }))
+    }
+    expect(calls).toBe(5)
+    const receipt = receipts.at(-1)!
+    expect(receipt).toMatchObject({ toolName: "publish_draft", toolCallId: "publication", isError: false })
+    const json = receipt.content[0]
+    expect(json?.type === "text" && JSON.parse(json.text)).toMatchObject(outcome === "publish"
+      ? { status: "publication_submitted", result: { status: "completed", draftVersionId: draft.draftVersionId } }
+      : { status: "publication_discussion", confirmation: { answer: outcome === "custom"
+        ? { kind: "custom", text: "先检查章末。" } : { kind: "option", optionIndex: 1 } } })
+    return fauxAssistantMessage(outcome === "publish" ? "正文已入库。" : "保留现稿，我们继续讨论章末。")
+  })
+  const saved = await chat(h, "请保存第一章草稿。", { presentation: { minimumWordCount: 1, maximumWordCount: 300 } })
+  expect(saved.appendedDraft).toBeDefined()
+  draft = saved.appendedDraft!
+  const { sessionId } = saved.session
+  const running = chat(h, "我想把这一版发为正式正文。", { interactiveQuestions: true, confirmationMode: "user_all", proceedMode: "precise" })
+  void running.catch(() => undefined)
+  const pending = await vi.waitFor(async () => {
+    const snapshot = await peekQuestion(h, sessionId)
+    expect(snapshot.pendingQuestion).toMatchObject({ purpose: "publish_confirmation", question: expect.stringContaining(draft.draftLabel),
+      options: [{ label: "发布正文" }, { label: "仅讨论" }] })
+    return snapshot.pendingQuestion!
+  }, { timeout: 5000 })
+  expect(calls).toBe(4)
+  expect(await rpc(h.facade, h, "chapter.list")).toEqual([])
+  if (outcome === "stop") {
+    await rpc(h.facade, h, "synopsis.conversation.discardLastUserTurn", { sessionId })
+    await running.catch(() => undefined)
+    expect(calls).toBe(4)
+  } else {
+    const answer = outcome === "custom" ? { kind: "custom", text: "先检查章末。" }
+      : { kind: "option", optionIndex: outcome === "publish" ? 0 : 1 }
+    await answerQuestion(h, { sessionId, questionId: pending.questionId, answer })
+    const result = await running
+    expect(result.messages.at(-1)?.content).toBe(outcome === "publish" ? "正文已入库。" : "保留现稿，我们继续讨论章末。")
+    expect(result.autoContinue).toBeUndefined()
+  }
+  expect(await rpc(h.facade, h, "chapter.list")).toHaveLength(outcome === "publish" ? 1 : 0)
+  expect((await peekQuestion(h, sessionId)).pendingQuestion).toBeUndefined()
+  await expect(answerQuestion(h, { sessionId, questionId: pending.questionId, answer: { kind: "option", optionIndex: 0 } })).rejects.toThrow("已失效")
+}, 30_000)
+
 it("ends a waiting question on Stop without starting a second model request", async () => {
   let calls = 0
   const h = await book(() => { expect(++calls).toBe(1); return batch(fauxToolCall("ask_question", question, { id: "stopped-ask" })) })
@@ -255,7 +351,12 @@ it("writes and patches a versioned first chapter in an unprepared book, without 
         }
         case 5:
           expect(receipts.at(-1)).toMatchObject({ toolCallId: "edit-first-draft", isError: false })
-          return fauxAssistantMessage("已保存局改版本。")
+          expect(JSON.stringify(context.messages)).toContain("本轮已有创作工具回执")
+          return fauxAssistantMessage([
+            fauxText("已保存局改版本。"),
+            fauxToolCall("ask_question", { purpose: "follow_up", question: "保存后要核对哪一处？",
+              options: [{ label: "检查三下铜铃与客人开口之间的停顿" }] }, { id: "edit-follow-up" }),
+          ], { stopReason: "toolUse" })
         default: throw new Error("Host continued an ended Pi turn")
       }
     }) })
@@ -272,8 +373,18 @@ it("writes and patches a versioned first chapter in an unprepared book, without 
   expect(first.appendedDraft?.draftVersionId).toBeTruthy()
   expect(await readFile(join(h.workspaceRootRef, synopsisPath), "utf8")).toContain("雨夜来客送来破伞")
   expect(await readFile(join(h.workspaceRootRef, outlinePath), "utf8")).toContain("林棠认出日期")
-  const revised = await chat(h, "加入三下铜铃，替换客人的第一句，其余保持。", options)
+  const running = chat(h, "加入三下铜铃，替换客人的第一句，其余保持。", { ...options, interactiveQuestions: true })
+  void running.catch(() => undefined)
+  const { sessionId } = first.session
+  const pending = await vi.waitFor(async () => {
+    const { pendingQuestion } = await peekQuestion(h, sessionId)
+    expect(pendingQuestion).toMatchObject({ purpose: "follow_up", options: [{ label: "检查三下铜铃与客人开口之间的停顿" }] })
+    return pendingQuestion!
+  })
+  await answerQuestion(h, { sessionId, questionId: pending.questionId, answer: { kind: "skip" } })
+  const revised = await running
   expect(rounds).toBe(5); expect(revised.autoContinue).toBeUndefined()
+  expect(revised.messages.at(-1)?.content).toBe("已保存局改版本。")
   expect(revised.session.sessionId).toBe(first.session.sessionId)
   expect(revised.appendedDraft?.draftVersionId).toBeTruthy()
   expect(revised.appendedDraft?.draftVersionId).not.toBe(first.appendedDraft?.draftVersionId)
@@ -281,7 +392,7 @@ it("writes and patches a versioned first chapter in an unprepared book, without 
   expect((await readDraft(first.appendedDraft!.draftVersionId)).body).toBe(initial)
   expect((await readDraft(revised.appendedDraft!.draftVersionId)).body).toBe(initial.replace(anchor, replacement))
   expect(nativeRows(h, revised.session.sessionId).filter(m => m.role === "toolResult").map(m => [m.toolCallId, m.isError])).toEqual([
-    ["first-synopsis", false], ["first-outline", false], ["first-draft", false], ["read-before-edit", false], ["edit-first-draft", false],
+    ["first-synopsis", false], ["first-outline", false], ["first-draft", false], ["read-before-edit", false], ["edit-first-draft", false], ["edit-follow-up", false],
   ])
   expect(await rpc(h.facade, h, "chapter.list")).toEqual([])
 })
@@ -305,7 +416,8 @@ it("projects old tool-shaped replies as history and runs native DeepSeek Respons
     const round = wires.length
     const item = round === 1 ? nativeCall("read_file", { path: source }, "read")
       : round === 2 ? nativeCall("write_file", { path, mode: "create", content: body }, "write")
-      : { type: "message", id: "msg_final", role: "assistant", status: "completed", content: [{ type: "output_text", text: finalText }] }
+      : nativeCall("ask_question", { purpose: "follow_up", summary: finalText, question: "下一步要核对什么？",
+          options: [{ label: "核对笔法和样章是否一致" }] }, "suggest")
     return new Response(event("response.output_item.added", { output_index: 0, item })
       + event("response.output_item.done", { output_index: 0, item })
       + event("response.completed", { response: { id: `resp_${round}`, status: "completed", output: [item] } }),
@@ -330,11 +442,22 @@ it("projects old tool-shaped replies as history and runs native DeepSeek Respons
     ] })
     const before = await repo.listDiscussContextMessages(session.sessionId)
     vi.stubGlobal("fetch", wireFetch)
-    const result = await chat(h, author)
+    const running = chat(h, author, { interactiveQuestions: true })
+    void running.catch(() => undefined)
+    const pending = await Promise.race([
+      vi.waitFor(async () => {
+        const snapshot = await peekQuestion(h, session.sessionId)
+        expect(snapshot.pendingQuestion).toMatchObject({ purpose: "follow_up" })
+        return snapshot.pendingQuestion!
+      }, { timeout: 10000 }),
+      running.then(result => { throw new Error(JSON.stringify({ last: result.messages.at(-1), choices: wires.map(wire => wire.tool_choice) })) }),
+    ])
+    await answerQuestion(h, { sessionId: session.sessionId, questionId: pending.questionId, answer: { kind: "skip" } })
+    const result = await running
     expect(result.messages.at(-1)).toMatchObject({ content: finalText, toolRuns: [
-      { name: "read_file", status: "completed" }, { name: "write_file", status: "completed" },
+      { name: "read_file", status: "completed" }, { name: "write_file", status: "completed" }, { name: "ask_question", status: "completed" },
     ] })
-    expect(wires).toHaveLength(3)
+    expect(wires.map(wire => wire.tool_choice)).toEqual(["auto", "required", "required"])
     expect(wires[0]).toMatchObject({ model: "deepseek-flash", reasoning: { effort: "none" }, tool_choice: "auto",
       tools: expect.arrayContaining(["request_read", "read_file", "write_file"].map(name => expect.objectContaining({ type: "function", name }))) })
     const first = JSON.stringify(wires[0]?.input)
@@ -357,6 +480,7 @@ it("projects old tool-shaped replies as history and runs native DeepSeek Respons
     for (const row of before.filter(m => m.kind === "phase_response" || m.kind === "pi_message")) expect(after).toContainEqual(row)
     expect(nativeRows(h, session.sessionId).filter(m => m.role === "toolResult")).toMatchObject([
       { toolName: "read_file", isError: false }, { toolName: "write_file", isError: false },
+      { toolName: "ask_question", toolCallId: "call_suggest|fc_suggest", isError: false },
     ])
     expect(await readFile(join(h.workspaceRootRef, path), "utf8")).toBe(body)
     await missing(h, second)

@@ -1496,8 +1496,12 @@ export class TurnOrchestrator {
     for (const run of restorableCompletedRunByPhase.values()) {
       if (run.result === undefined) continue
       const result = phaseResultEnvelopeSchema.parse(run.result)
+      if (workflow === "revision" && input.adaptiveGraphGovernance === false && run.phase === "graph_governance") continue
       artifacts[run.phase] = parsePhaseArtifact(run.phase, result.artifact)
     }
+    // Compact revisions project downstream stages from the original model candidate.
+    // Reassembly can replace this candidate with a settled graph that omits local refs.
+    const compactCandidate = input.adaptiveGraphGovernance === "compact" ? artifacts.graph_governance : undefined
     const structureRun = effectiveRuns.find((run) => run.phase === "graph_structure_plan" && run.status === "completed" && run.result !== undefined)
     if (structureRun?.result !== undefined) {
       const structureResult = phaseResultEnvelopeSchema.parse(structureRun.result)
@@ -1595,7 +1599,9 @@ export class TurnOrchestrator {
           Reflect.deleteProperty(artifacts, invalidatedPhase)
           phaseRuns.delete(invalidatedPhase)
         }
-        delete artifacts.graph_governance
+        // Discard the assembled settlement, but keep the upstream compact candidate for replay.
+        if (compactCandidate === undefined) delete artifacts.graph_governance
+        else artifacts.graph_governance = compactCandidate
         delete artifacts.semantic_review
         delete artifacts.settlement_review
         latestInput = structureEntry.input
@@ -1625,15 +1631,16 @@ export class TurnOrchestrator {
         })
       }
     }
+    const completedEntry = (phase: AIPhase) => storedRunInputs.find(({ run }) => (
+      run === restorableCompletedRunByPhase.get(phase) && effectiveRuns.includes(run)
+    ))
     const graphSpacetimeIndex = executionPhases.indexOf("graph_spacetime_settlement")
     if (graphSpacetimeIndex >= 0
       && startPhaseIndex > graphSpacetimeIndex
       && artifacts.dependency_audit !== undefined
       && artifacts.graph_structure_plan !== undefined
       && artifacts.graph_spacetime_settlement !== undefined) {
-      const spacetimeEntry = storedRunInputs.find(({ run }) => (
-        run.phase === "graph_spacetime_settlement" && effectiveRuns.includes(run)
-      ))
+      const spacetimeEntry = completedEntry("graph_spacetime_settlement")
       if (spacetimeEntry === undefined) throw new Error("The stored spacetime settlement has no recoverable entry input")
       let invalidSpacetimeError: unknown
       try {
@@ -1643,27 +1650,7 @@ export class TurnOrchestrator {
           artifacts.graph_spacetime_settlement,
           spacetimeEntry.input.sourceUnitIds.length,
         )
-        const structure = graphStructurePlanArtifactSchema.parse(artifacts.graph_structure_plan)
-        const governance = artifacts.graph_governance === undefined
-          ? undefined
-          : graphGovernanceArtifactSchema.parse(artifacts.graph_governance)
-        assertPhaseReferenceContract(
-          "graph_spacetime_settlement",
-          artifacts.graph_spacetime_settlement,
-          {
-            readableGraphIds: graphOwnerIdsFromEvidence(spacetimeEntry.input.readEvidence),
-            readableEvidenceIds: new Set(spacetimeEntry.input.readEvidence.map((evidence) => evidence.readId)),
-            readableWorkspacePaths: new Set(),
-            declaredLocalGraphRefs: new Set([
-              ...(governance?.mutations ?? []),
-              ...structure.proposals.map((proposal) => proposal.mutation),
-            ].flatMap((mutation) => (
-              mutation.operation === "create_node" || mutation.operation === "create_link"
-                ? [mutation.ref]
-                : []
-            ))),
-          },
-        )
+        assertRestoredGraphReferences("graph_spacetime_settlement", artifacts.graph_spacetime_settlement, spacetimeEntry.input)
       } catch (error) {
         invalidSpacetimeError = error
       }
@@ -1682,7 +1669,9 @@ export class TurnOrchestrator {
           Reflect.deleteProperty(artifacts, invalidatedPhase)
           phaseRuns.delete(invalidatedPhase)
         }
-        delete artifacts.graph_governance
+        // Discard the assembled settlement, but keep the upstream compact candidate for replay.
+        if (compactCandidate === undefined) delete artifacts.graph_governance
+        else artifacts.graph_governance = compactCandidate
         delete artifacts.semantic_review
         delete artifacts.settlement_review
         latestInput = spacetimeEntry.input
@@ -1711,33 +1700,11 @@ export class TurnOrchestrator {
       && startPhaseIndex > graphRetrievalIndex
       && artifacts.graph_structure_plan !== undefined
       && artifacts.graph_retrieval_design !== undefined) {
-      const retrievalEntry = storedRunInputs.find(({ run }) => (
-        run.phase === "graph_retrieval_design" && effectiveRuns.includes(run)
-      ))
+      const retrievalEntry = completedEntry("graph_retrieval_design")
       if (retrievalEntry === undefined) throw new Error("The stored graph retrieval design has no recoverable entry input")
       let invalidRetrievalError: unknown
       try {
-        const structure = graphStructurePlanArtifactSchema.parse(artifacts.graph_structure_plan)
-        const governance = artifacts.graph_governance === undefined
-          ? undefined
-          : graphGovernanceArtifactSchema.parse(artifacts.graph_governance)
-        assertPhaseReferenceContract(
-          "graph_retrieval_design",
-          artifacts.graph_retrieval_design,
-          {
-            readableGraphIds: graphOwnerIdsFromEvidence(retrievalEntry.input.readEvidence),
-            readableEvidenceIds: new Set(retrievalEntry.input.readEvidence.map((evidence) => evidence.readId)),
-            readableWorkspacePaths: new Set(),
-            declaredLocalGraphRefs: new Set([
-              ...(governance?.mutations ?? []),
-              ...structure.proposals.map((proposal) => proposal.mutation),
-            ].flatMap((mutation) => (
-              mutation.operation === "create_node" || mutation.operation === "create_link"
-                ? [mutation.ref]
-                : []
-            ))),
-          },
-        )
+        assertRestoredGraphReferences("graph_retrieval_design", artifacts.graph_retrieval_design, retrievalEntry.input)
       } catch (error) {
         invalidRetrievalError = error
       }
@@ -1756,7 +1723,9 @@ export class TurnOrchestrator {
           Reflect.deleteProperty(artifacts, invalidatedPhase)
           phaseRuns.delete(invalidatedPhase)
         }
-        delete artifacts.graph_governance
+        // Discard the assembled settlement, but keep the upstream compact candidate for replay.
+        if (compactCandidate === undefined) delete artifacts.graph_governance
+        else artifacts.graph_governance = compactCandidate
         delete artifacts.semantic_review
         delete artifacts.settlement_review
         latestInput = retrievalEntry.input
@@ -1790,6 +1759,32 @@ export class TurnOrchestrator {
       restoredSourceUnitIds = persistedSourceUnits.length > 0
         ? persistedSourceUnits.map((unit) => unit.id)
         : await this.persistDraftUnits(input, task.scopeId, sourceId, artifacts)
+    }
+    // Older retries could enter staged governance directly after the adaptive probe,
+    // skipping the full route's interpretation and emergence prerequisites.
+    const interpretIndex = executionPhases.indexOf("interpret")
+    if (workflow === "revision" && input.adaptiveGraphGovernance === false && interpretIndex >= 0
+      && startPhaseIndex > interpretIndex && artifacts.interpret === undefined) {
+      const invalidatedRuns = effectiveRuns.filter((run) => executionPhases.indexOf(run.phase) >= interpretIndex)
+      const ids = invalidatedRuns.map((run) => run.phaseRunId)
+      ids.forEach(id => invalidatedPhaseRunIds.add(id))
+      await this.dependencies.persistence.supersedePhaseRuns(input.taskId, ids, resumeRequestedAtMs)
+      effectiveRuns = effectiveRuns.filter(run => !invalidatedPhaseRunIds.has(run.phaseRunId))
+      for (const phase of executionPhases.slice(interpretIndex)) {
+        Reflect.deleteProperty(artifacts, phase)
+        phaseRuns.delete(phase)
+      }
+      delete artifacts.graph_governance
+      delete artifacts.semantic_review
+      restoredPhaseEntryContext = restoreContextToPhaseEntry(
+        context, [...invalidatedPhaseRunIds],
+        uniqueTurnReadEvidence(storedRunInputs.filter(({ run }) => effectiveRuns.includes(run))
+          .flatMap(({ input: storedInput }) => storedInput.readEvidence)),
+        "interpret",
+      )
+      latestInput = storedRunInputs.find(({ run }) => run.phase === "graph_governance" && effectiveRuns.includes(run))?.input ?? latestInput
+      startPhaseIndex = interpretIndex
+      this.log("warn", "revision.full_route.resume_rewound", { taskId: input.taskId, invalidatedPhaseRunIds: ids })
     }
     const graphReviewIndex = executionPhases.indexOf("graph_governance_review")
     if (input.adaptiveGraphGovernance !== "compact"
@@ -1897,7 +1892,7 @@ export class TurnOrchestrator {
       mode,
     })
     await this.dependencies.persistence.updateTask(task.taskId, "running", executionPhases[startPhaseIndex], nowMs)
-    return this.continueExecution(resumedInput, {
+    const resumedState: TurnExecutionState = {
       taskId: task.taskId,
       turnId: scope.turnId,
       scopeId: task.scopeId,
@@ -1934,7 +1929,13 @@ export class TurnOrchestrator {
       ...(queryRevisionFeedback === undefined ? {} : { queryRevisionFeedback }),
       ...(graphCapacityFeedback === undefined ? {} : { graphCapacityFeedback }),
       ...(hooks?.signal === undefined ? {} : { signal: hooks.signal }),
-    })
+    }
+    // Retrying the routing phase must take the same decision path as a fresh revision.
+    if (workflow === "revision" && input.adaptiveGraphGovernance === true
+      && startPhaseIndex <= executionPhases.indexOf("graph_governance")) {
+      return this.executeAdaptiveRevisionGraphGovernance(resumedInput, resumedState)
+    }
+    return this.continueExecution(resumedInput, resumedState)
   }
 
   private async continueExecution(input: TurnOrchestratorInput, state: TurnExecutionState): Promise<WorkflowExecutionResult> {
@@ -6759,6 +6760,32 @@ function queryReviewDecision(
       selfReview: result.selfReview,
     },
   }
+}
+
+function assertRestoredGraphReferences(
+  phase: "graph_spacetime_settlement" | "graph_retrieval_design",
+  artifact: unknown,
+  requestInput: TurnPhaseInput,
+): void {
+  // Check the artifact against the same upstream declarations and evidence that were
+  // available when it was produced, rather than the graph assembled from its output.
+  const visible = requestInput.validationArtifacts ?? requestInput.artifacts
+  const governance = visible.graph_governance === undefined
+    ? undefined : graphGovernanceArtifactSchema.parse(visible.graph_governance)
+  const structure = visible.graph_structure_plan === undefined
+    ? undefined : graphStructurePlanArtifactSchema.parse(visible.graph_structure_plan)
+  const localRefs = new Set([
+    ...(governance?.mutations ?? []),
+    ...(structure?.proposals.map((proposal) => proposal.mutation) ?? []),
+  ].flatMap((mutation) => (
+    mutation.operation === "create_node" || mutation.operation === "create_link" ? [mutation.ref] : []
+  )))
+  assertPhaseReferenceContract(phase, artifact, {
+    readableGraphIds: graphOwnerIdsFromEvidence(requestInput.readEvidence),
+    readableEvidenceIds: new Set(requestInput.readEvidence.map((evidence) => evidence.readId)),
+    readableWorkspacePaths: new Set(),
+    declaredLocalGraphRefs: localRefs,
+  })
 }
 
 function graphOwnerIdsFromEvidence(evidence: readonly TurnReadEvidence[]): Set<string> {

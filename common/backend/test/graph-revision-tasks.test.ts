@@ -168,6 +168,55 @@ describe("graph revision task operations", () => {
     }
   }, 40000)
 
+  it("reuses the adaptive routing logic when continuing an interrupted initial graph request", async () => {
+    const fake = new FakeAiModelAdapter()
+    const phases: string[] = []
+    let failRouting = false
+    const harness = await openChapterHarness("Graph routing resume", { model: {
+      info: fake.info,
+      execute: async (request, options) => {
+        phases.push(request.phase)
+        if (request.phase === "graph_governance" && failRouting) {
+          failRouting = false
+          throw new Error("DeepSeek request failed: 402 Insufficient Balance")
+        }
+        return fake.execute(request, options)
+      },
+    } })
+    const call = async <T>(method: BackendMethod, payload = {}): Promise<T> => {
+      const response = await harness.facade.handle({ protocolVersion: PROTOCOL_VERSION, requestId: randomUUID(), method,
+        payload: { projectId: harness.projectId, workspaceRootRef: harness.workspaceRootRef, ...payload } })
+      if (!response.ok) throw new Error(response.error.message)
+      return response.data as T
+    }
+    try {
+      const chapter = await seedCommittedChapter(harness)
+      phases.length = 0
+      const body = `${chapter.body}\n\nA full governance detail. [full-governance]`
+      const revision = await call<{ revisionTaskId: string }>("chapter.startRevision", {
+        chapterId: chapter.chapterId, baseSourceId: chapter.sourceId, heading: chapter.heading, body,
+      })
+      failRouting = true
+      await call("chapter.submitRevision", { ...revision, mode: "direct", forced: true })
+      const task = async () => (await call<GraphRevisionTask[]>("chapter.graphRevision.list"))
+        .find(item => item.revisionTaskId === revision.revisionTaskId)
+      await expect.poll(async () => (await task())?.status, { timeout: 20000 }).toBe("failed")
+      const syncTaskId = (await task())?.graphSyncTaskId
+      expect(phases.at(-1)).toBe("graph_governance")
+      phases.length = 0
+
+      await call("chapter.graphRevision.retry", { ...revision, mode: "continue" })
+      await expect.poll(async () => (await task())?.status, { timeout: 20000 }).toBe("completed")
+      expect(await task()).toMatchObject({ graphSyncTaskId: syncTaskId })
+      expect(phases.slice(0, 3)).toEqual(["graph_governance", "interpret", "rule_assembly"])
+      expect(phases).toContain("emergence_planning")
+      expect(await call("chapter.read", { chapterId: chapter.chapterId })).toMatchObject({ body })
+    } finally {
+      await harness.container.close()
+      await rm(harness.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  }, 40000)
+
   it("reruns every graph stage when retry mode is rerun", async () => {
     const fake = new FakeAiModelAdapter()
     let governanceCalls = 0

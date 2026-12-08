@@ -1334,13 +1334,14 @@ function buildCrossPhaseChecklist(request: PhaseRequestEnvelope): string {
     })
   }
   if (request.phase === "rule_assembly") {
-    const readableWorkspacePathCount = Array.isArray(input.readEvidence)
-      ? input.readEvidence.filter((evidence) => {
-          const record = asRecord(evidence)
-          return typeof record.ownerKind === "string" && record.ownerKind.startsWith("workspace:")
-        }).length
-      : 0
-    return renderRuntimePrompt(promptFile, "rule-assembly", { readableWorkspacePathCount })
+    const readableWorkspacePaths = [...new Set((Array.isArray(input.readEvidence) ? input.readEvidence : [])
+      .map(asRecord)
+      .filter((evidence) => typeof evidence.ownerKind === "string" && evidence.ownerKind.startsWith("workspace:"))
+      .flatMap((evidence) => typeof evidence.ownerId === "string" ? [evidence.ownerId] : []))]
+    return renderRuntimePrompt(promptFile, "rule-assembly", {
+      readableWorkspacePathCount: readableWorkspacePaths.length,
+      readableWorkspacePaths: JSON.stringify(readableWorkspacePaths),
+    })
   }
   if (request.phase === "semantic_review") {
     const governance = asRecord(artifacts.graph_governance)

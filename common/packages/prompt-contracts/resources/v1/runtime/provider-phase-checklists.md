@@ -37,7 +37,8 @@
 
 ## rule-assembly
 
-- rule_assembly currently has {{readableWorkspacePathCount}} readable workspace path(s). Select only from those read-evidence paths and never enumerate workspaceCatalog as output.
+- rule_assembly currently has {{readableWorkspacePathCount}} readable workspace path(s). The exact allowlist for selectedWorkspacePaths and selectionReasons is {{readableWorkspacePaths}}.
+- Catalog names and base-rule mirror paths outside this list are not read evidence. If a relevant catalog file still needs to be read, return request_read; otherwise omit it from the selection.
 - selectedWorkspacePaths must contain unique paths. selectionReasons must have exactly the same path keys, with one short sentence per selected path.
 - This phase has no long-text field. Never place file contents, rules, catalog entries, or repeated explanations inside any string field.
 - Do not copy file contents, catalog entries, evidence payloads, prior artifacts, schemas, or the request into artifact fields. Return the smallest complete JSON result.

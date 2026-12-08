@@ -24,6 +24,7 @@ import {
   type SynopsisConversationListResult,
   type SynopsisConversationMessage,
   type SynopsisAuthorAnswer,
+  type PendingSynopsisAuthorQuestion,
   type SynopsisConversationSendResult,
   type SetupInterviewAction,
   type SynopsisConversationSession,
@@ -1494,7 +1495,8 @@ export class SynopsisConversationService {
           && volumePlanningGateWasReady && boundaryAction === undefined && volume.interview?.scenePause === undefined
           && previousChapterPublished && await this.hasCompleteFocusedPlanning(input.workspaceRootRef, fresh)
         const stream = synopsisConversationStreamHub.peek(input.projectId, session.sessionId)
-        const choices = mayPublish ? withDraftConfirmationChoice(discussResult.choices, candidate) : discussResult.choices
+        const choices = mayPublish && input.interactiveQuestions !== true
+          ? withDraftConfirmationChoice(discussResult.choices, candidate) : discussResult.choices
         const content = discussResult.content
         const last = (await this.projectMessages(input)).at(-1)
         await this.dependencies.conversation.appendMessage({
@@ -4691,12 +4693,34 @@ export class SynopsisConversationService {
     if (piTurn) {
       const binding = input.model.authorModel
       if (!binding) throw new SynopsisInvalidStateError(`${fullCompose ? "章节构思" : "普通创作对话"}未配置可用模型，请在模型设置中选择服务、协议及模型后重试。`)
-      // The Start action grants writes to this chapter's three materials, not to the rest of the book.
-      // Use the same callbacks for the wire declarations, catalog and dispatch. Neither entry can publish or nest another workflow.
-      const { publishDraft: _publish, executeWorkflowTool: _workflow, ...authorCallbacks } = toolCallbacks
+      const { publishDraft, executeWorkflowTool: _workflow, ...authorCallbacks } = toolCallbacks
       const { renameChapter: _rename, updateCharacter: _character, restageChapter: _restage, runBash: _bash,
         writeMemory: _memory, downloadOriginalWork: _download, ...composeCallbacks } = authorCallbacks
-      const callbacks = () => withChapterFiles(fullCompose ? composeCallbacks : authorCallbacks)
+      const interactive = piTurn.source === "author" && piTurn.interactiveQuestions === true && input.focusLocked !== true
+      const canRequestPublication = interactive && input.agentMode !== "plan" && publishDraft !== undefined
+      const activeFocus = async () => {
+        const session = await this.dependencies.conversation.findActiveSession(input.projectId)
+        return session?.sessionId === input.sessionId && session.chapterSequence === input.chapterSequence ? session : undefined
+      }
+      const askAuthor = (question: Omit<PendingSynopsisAuthorQuestion, "questionId" | "chapterSequence">, signal: AbortSignal) =>
+        synopsisConversationStreamHub.waitForQuestionAnswer(input.projectId, input.workspaceRootRef, input.sessionId, {
+          ...question, questionId: this.dependencies.createId(), chapterSequence: input.chapterSequence,
+        }, signal)
+      const listPublishableDrafts = async () => {
+        const session = await activeFocus()
+        if (!session) return []
+        const volume = await this.readFocusedVolume(input.workspaceRootRef, session)
+        if ((volume.lifecycle.phase !== "writing" && volume.lifecycle.phase !== "revision")
+          || (volume.sceneChapter && volume.interview?.pendingQuestion !== undefined)
+          || await this.dependencies.chapters.nextChapterSequence(input.projectId) < input.chapterSequence
+          || !await this.hasCompleteFocusedPlanning(input.workspaceRootRef, session)) return []
+        const draft = await this.findPublishableFocusDraft(input.projectId, input.chapterSequence)
+        return draft ? [{ ...draft, heading: session.title }] : []
+      }
+      let publishDecision: SynopsisAuthorAnswer | undefined
+      const callbacks = () => withChapterFiles(fullCompose ? composeCallbacks : {
+        ...authorCallbacks, ...(canRequestPublication ? { publishDraft } : {}),
+      })
       const catalogText = () => synopsisToolCatalog(callbacks(), DISCUSS_ARCHIVE_NOTICE, true)
       // The shared writing guide also describes the legacy artifact and external script hosts.
       // Pi receives the current stage, book materials and its own native tool catalog instead.
@@ -4722,17 +4746,12 @@ export class SynopsisConversationService {
           : { source: "host", instruction: "宿主操作：按构思阶段说明处理当前章。作者此前提出的要求见材料快照。" },
         ...(input.signal ? { signal: input.signal } : {}),
         ...(wallLimitMs === undefined ? {} : { deadlineAtMs }),
-        ...(piTurn.interactiveQuestions === true ? { askAuthor: async (question, signal) => {
-          const session = await this.dependencies.conversation.findActiveSession(input.projectId)
-          if (session?.sessionId !== input.sessionId || session.chapterSequence !== input.chapterSequence) {
-            throw new SynopsisInvalidStateError("焦点章已变化，无法向作者提问。")
-          }
-          return synopsisConversationStreamHub.waitForQuestionAnswer(input.projectId, input.workspaceRootRef, input.sessionId, {
-            ...question, questionId: this.dependencies.createId(), chapterSequence: input.chapterSequence,
-          }, signal)
+        ...(interactive ? { askAuthor: async (question, signal) => {
+          if (!await activeFocus()) throw new SynopsisInvalidStateError("焦点章已变化，无法向作者提问。")
+          return askAuthor(question, signal)
         } } : {}),
         systemPrompt: [systemRules.text, phasePrompt.text, catalogText(),
-          ...(piTurn.interactiveQuestions === true ? ["需要作者选择剧情方向或补充关键事实时，使用 ask_question 把问题和选项直接呈现在创作台，等待真实回答。避免在正文重复同一组选项；可以先说明取舍。有足够依据时直接推进。"] : []),
+          ...(canRequestPublication ? ["作者本轮表达发布正文意向时，调用原生 publish_draft：先 describe 查到当前可发布版本，再带该版本标识 invoke。invoke 内会在创作台询问作者，以真实回执为准。仅讨论、自填或跳过时直接按作者意见回复，不再发起发布。没有发布意向时，只按当前要求创作或讨论，不主动请求发布。"] : []),
           ...(input.agentMode === "plan" ? ["当前是 Plan 只读模式；可以查阅和讨论，不能写入或发布。"] : [])].join("\n\n"),
         materials: `以下是本书当前材料快照，不是作者的新指令。\n${JSON.stringify(material)}`,
         available: name => name === "request_read" || isSynopsisToolAvailable(name, callbacks()),
@@ -4767,8 +4786,25 @@ export class SynopsisConversationService {
           }
           const request = { name, ...parseDiscussNativeToolCall(name, JSON.stringify(args)) }
           const visible = await this.dependencies.conversation.listDiscussContextMessages(input.sessionId)
-          const result = await executeSynopsisTool({ request, callbacks: callbacks(), allowPublish: false,
-            visibleMessages: authorToolReceipts(visible, sendTurnId), contextSequenceBeforeTurn, listDrafts: listToolDrafts,
+          if (name === "publish_draft" && request.action === "invoke" && publishDecision !== undefined) {
+            return { name, status: "error", code: "publication_already_decided", message: "作者已回答本轮发布确认。请依据回执回复，不要重复发起发布。" }
+          }
+          const result = await executeSynopsisTool({ request, callbacks: callbacks(), allowPublish: canRequestPublication,
+            visibleMessages: authorToolReceipts(visible, sendTurnId), contextSequenceBeforeTurn,
+            listDrafts: name === "publish_draft" && canRequestPublication ? listPublishableDrafts : listToolDrafts,
+            ...(canRequestPublication ? { confirmPublish: async (draft) => {
+              if (!await activeFocus()) throw new SynopsisInvalidStateError("焦点章已变化，发布确认已失效。")
+              const answer = await askAuthor({
+                purpose: "publish_confirmation",
+                question: `将第${input.chapterSequence}章《${draft.heading}》的草稿 ${draft.draftLabel} 发布为正式正文？`,
+                options: [
+                  { label: "发布正文", description: "审核此版本，审核通过后进入设定抽取、图治理和正文入库。" },
+                  { label: "仅讨论", description: "保留草稿，继续讨论这一版。" },
+                ],
+              }, signal)
+              publishDecision = answer
+              return answer
+            } } : {}),
             context: { projectId: input.projectId, sessionId: input.sessionId, workspaceRootRef: input.workspaceRootRef,
               chapterSequence: input.chapterSequence, model: input.model, signal,
               ...(wallLimitMs === undefined ? {} : { deadlineMs: Math.max(1, deadlineAtMs - this.dependencies.now()) }),
@@ -8849,6 +8885,14 @@ function summarizeSynopsisToolRunResult(result: Record<string, unknown>): string
     return message.length === 0 ? "tool_failed" : truncateToolRunSummary(message)
   }
   if (status === "described") return "described"
+  if (status === "publication_discussion" || status === "publication_submitted") {
+    const confirmation = result.confirmation as { answer: SynopsisAuthorAnswer; draft: { draftLabel: string } } | undefined
+    const publication = result.result as { summary?: string } | undefined
+    const summary = status === "publication_discussion"
+      ? confirmation?.answer.kind === "custom" ? `作者回复：${confirmation.answer.text}` : "作者选择仅讨论，未发布。"
+      : publication?.summary ?? "已提交正文入库。"
+    return truncateToolRunSummary(confirmation ? `${confirmation.draft.draftLabel} · ${summary}` : summary)
+  }
   if (status === "synopsis_written" || status === "outline_written" || status === "draft_written"
     || status === "draft_chunk_accepted") {
     const payload = result.result

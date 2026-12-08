@@ -641,6 +641,22 @@ describe("synopsis workflow progressive disclosure", () => {
     expect(callbacks.publishDraft).toHaveBeenCalledWith({ ...context, revisionTaskId: draft.revisionTaskId, draftVersionId: draft.draftVersionId })
   })
 
+  it("requires a fresh publish decision when the draft changes while the card is open", async () => {
+    const { callbacks, visibleMessages, listDrafts, describeTool } = setup()
+    await describeTool("publish_draft")
+    const confirmPublish = vi.fn(async () => {
+      listDrafts.mockResolvedValue([{ ...draft, draftVersionId: "draft-b", draftLabel: "v2" }])
+      return { kind: "option", optionIndex: 0 } as const
+    })
+    const result = await executeSynopsisTool({
+      request: { name: "publish_draft", action: "invoke", arguments: JSON.stringify({ revisionTaskId: draft.revisionTaskId, draftVersionId: draft.draftVersionId }) },
+      context, callbacks, visibleMessages, listDrafts, confirmPublish,
+    })
+    expect(confirmPublish).toHaveBeenCalledExactlyOnceWith(draft)
+    expect(result).toMatchObject({ status: "error", code: "draft_not_in_focus", confirmation: { draft, answer: { kind: "option", optionIndex: 0 } } })
+    expect(callbacks.publishDraft).not.toHaveBeenCalled()
+  })
+
   it("returns callback failures for agent correction without creating success evidence", async () => {
     const { execute, callbacks, describeTool } = setup()
     await describeTool("chapter_workflow")

@@ -163,6 +163,50 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
     expect(await draft().inputValue()).toBe("保留未发送的草稿")
   })
 
+  it.each(["publish", "discuss", "custom", "follow_up"] as const)("answers the live %s card without sending a new turn", async (kind) => {
+    await page.goto(`${url}?desk&confirmation=publish`)
+    await draft().fill("保留未发送的文字")
+    const suggestion = kind === "follow_up"
+    const question = suggestion ? "下一步要检查章末吗？" : "将第一章《雨夜》的草稿 v3 发布为正式正文？"
+    await page.evaluate(({ suggestion, question }) => window.choiceFixture.configure({ busy: true, stream: {
+      sessionId: "session-1", status: "running", thinking: "", thinkingRounds: [], content: "", searching: [], editing: [],
+      toolRuns: [], todos: [], compacting: false, updatedAtMs: 1,
+      pendingQuestion: { questionId: "live-decision", chapterSequence: 1, question,
+        purpose: suggestion ? "follow_up" : "publish_confirmation",
+        options: suggestion ? [{ label: "检查章末" }] : [{ label: "发布正文" }, { label: "仅讨论" }] },
+    } }), { suggestion, question })
+    const card = page.getByRole("region", { name: question })
+    await card.waitFor()
+    expect(await card.getByRole("button", { name: "跳过这题", exact: true }).count()).toBe(0)
+    expect(await card.getByRole("button", { name: "暂不继续", exact: true }).count()).toBe(suggestion ? 1 : 0)
+    if (kind === "custom") {
+      await card.getByRole("button", { name: "自己填写" }).click()
+      await card.getByLabel("自定义回答").fill("发布正文这四个字先保留在讨论里")
+      await card.getByRole("button", { name: "提交回答" }).click()
+    } else {
+      await card.getByRole("button", { name: kind === "publish" ? "发布正文" : kind === "discuss" ? "仅讨论" : "暂不继续", exact: true }).click()
+    }
+    const answer = kind === "custom" ? { kind: "custom", text: "发布正文这四个字先保留在讨论里" }
+      : suggestion ? { kind: "skip" } : { kind: "option", optionIndex: kind === "publish" ? 0 : 1 }
+    expect(await page.evaluate(() => window.choiceFixture.answers)).toEqual([{ sessionId: "session-1", questionId: "live-decision", answer }])
+    expect(await sent()).toEqual([])
+    await page.evaluate(() => window.choiceFixture.configure({ busy: false }))
+    await card.waitFor({ state: "detached" })
+    expect(await draft().inputValue()).toBe("保留未发送的文字")
+  })
+
+  it("submits a saved unbound publish choice as ordinary author text", async () => {
+    await page.goto(`${url}?desk&confirmation=publish`)
+    await selected("草稿可以，发布正文（v3）").click()
+    expect(await sent()).toEqual([])
+    expect(await draft().inputValue()).toBe("草稿可以，发布正文")
+    await draft().press("Enter")
+    const [ordinary] = await sent()
+    expect(ordinary?.message).toBe("草稿可以，发布正文")
+    expect(ordinary?.options).not.toHaveProperty("preciseAction")
+    expect(ordinary?.options).not.toHaveProperty("publishDraftVersionId")
+  })
+
   it("keeps the long-draft caret visible when typing and when the composer width changes", async () => {
     await page.addInitScript(() => localStorage.setItem("worldseed.creationDeskFooterCollapse", "minimal"))
     await page.goto(`${url}?desk`)

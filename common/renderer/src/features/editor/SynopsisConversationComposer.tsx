@@ -86,7 +86,7 @@ import { type DiscussFocusChapterOption } from "./synopsis-path.js"
 import { useDeductionGoals } from "./use-deduction-goals.js"
 import { SynopsisChoiceComposerProvider, useChoiceDraft } from "./SynopsisChoiceComposerContext.js"
 import { SynopsisChoiceGroup } from "./SynopsisChoiceGroup.js"
-import { choiceContribution, choiceIdentity, directSynopsisChoiceOptions, type DirectSynopsisChoiceOptions } from "./synopsis-choice-state.js"
+import { directSynopsisChoiceOptions, type DirectSynopsisChoiceOptions } from "./synopsis-choice-state.js"
 import {
   formatChapterIngestDetail,
   useChapterIngestActivity,
@@ -423,15 +423,6 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
     .find((message) => message.role === "assistant" && (message.choices?.length ?? 0) > 0)
   const latestChoiceMessageId = latestChoiceMessage?.messageId
   const latestAssistantId = visibleMessages.findLast((message) => message.role === "assistant")?.messageId
-  const publishSelections = visibleMessages.flatMap((message) => (message.choices ?? []).flatMap((choice) => (
-    choice.action === "promote_draft_to_body" && choice.chapterSequence === undefined && choice.publishDraftVersionId !== undefined
-      ? [{
-          identity: choiceIdentity(props.workspaceRootRef, message, choice, 0),
-          text: choiceContribution(choice),
-          versionId: choice.publishDraftVersionId,
-        }]
-      : []
-  )))
 
   useEffect(() => {
     if (isRail) return
@@ -811,8 +802,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
             setNoProgressGuard(clamped)
             persistNoProgressGuardPrefs(clamped)
           }}
-          onSend={(message, versionId) => sendMessage(message, versionId === undefined ? undefined : { publishDraftVersionId: versionId })}
-          publishSelections={publishSelections}
+          onSend={sendMessage}
           onStartTurn={props.onStartTurn}
           chapterWorkflowEnabled={props.chapterWorkflowEnabled === true}
           {...(props.tokenMetrics === undefined ? {} : { tokenMetrics: props.tokenMetrics })}
@@ -855,8 +845,7 @@ type ComposerInputProps = Readonly<{
   onCloseAdvancedMenu(): void
   noProgressGuard: NoProgressGuardPrefs
   onNoProgressGuardChange(next: NoProgressGuardPrefs): void
-  publishSelections: readonly Readonly<{ identity: string; text: string; versionId: string }>[]
-  onSend(message: string, publishDraftVersionId?: string): Promise<void>
+  onSend(message: string): Promise<void>
   explicitSubmit?: Readonly<{ label: string; allowEmpty?: boolean; run(message: string): Promise<void> }>
   onStop?(): Promise<void>
   onStartTurn(): void
@@ -1008,12 +997,8 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
   const submit = async (): Promise<void> => {
     const message = (draft ?? "").trim()
     if (message.length === 0 || props.busy || props.running) return
-    const selected = composer.getSelected()
-    const versionId = selected.size === 1
-      ? props.publishSelections.find((choice) => selected.has(choice.identity) && message === choice.text)?.versionId
-      : undefined
     composer.reset()
-    await props.onSend(message, versionId)
+    await props.onSend(message)
   }
 
   const modelOptions = (() => {
@@ -1325,7 +1310,9 @@ function AuthorQuestionCard({ cardRef, question, onAnswer }: Readonly<{
         {showCustom && <button type="submit" disabled={submitting || !displayText}>{submitting ? "提交中…" : "提交回答"}</button>}
         {hasOptions && <button type="button" disabled={submitting} aria-expanded={showCustom} aria-controls={`${customId}-field`}
           onClick={() => setCustomOpen(open => !open)}>{showCustom ? "收起自填" : "自己填写"}</button>}
-        <button type="button" disabled={submitting} onClick={() => { void submit({ kind: "skip" }) }}>跳过这题</button>
+        {question.purpose !== "publish_confirmation" && <button type="button" disabled={submitting} onClick={() => { void submit({ kind: "skip" }) }}>
+          {question.purpose === "follow_up" ? "暂不继续" : "跳过这题"}
+        </button>}
       </div>
       {error && <p role="alert">{error}</p>}
     </form>

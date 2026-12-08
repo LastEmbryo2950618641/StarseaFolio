@@ -42,7 +42,7 @@ const TOOL_SUMMARIES: Readonly<Record<DiscussProviderToolName, string>> = {
   write_file: "写入授权的章节材料；create 在公布的单书目录新建，不覆盖；chunk 仅限草稿",
   edit_file: "用精确替换编辑目录中的文件，单书文件必须提交读取时的 baseDigest",
   chapter_workflow: "正文推演工具：读取、梗概/细纲/草稿与图治理",
-  publish_draft: "发布已确认草稿并触发图治理",
+  publish_draft: "作者本轮表达发布意向时，先 describe 查当前可发布版本，再 invoke 请求作者确认这份草稿；确认后进入正文审核及入库。",
   restage_chapter: "回退章节到指定阶段",
   bash: "工作区只读/受限 Bash",
   todo_write: "维护本轮 Todo 清单",

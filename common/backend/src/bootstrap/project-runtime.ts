@@ -1391,11 +1391,17 @@ export class ProjectRuntime {
           await orchestrator.execute(orchestratorInput, { ...(input.signal === undefined ? {} : { signal: input.signal }) })
         } else {
           const runs = await this.listPhaseRuns(input.graphSyncTaskId)
-          const phases = new Set(runs.filter((run) => run.status !== "superseded").map((run) => run.phase))
+          const activeRuns = runs.filter((run) => run.status !== "superseded")
+          const phases = new Set(activeRuns.map((run) => run.phase))
+          // A dependency audit is shared by both paths. Only compact revisions project
+          // structure mechanically. Older retries can have an adaptive phase list but a model-authored structure.
+          const tookCompactRoute = activeRuns.some((run) => {
+            if (run.phase !== "graph_structure_plan" || run.status !== "completed") return false
+            const request = run.request as { input?: { mechanicalRevisionPhase?: unknown } }
+            return request.input?.mechanicalRevisionPhase === "graph_structure_plan"
+          })
           const tookFullRoute = phases.has("interpret") || phases.has("rule_assembly") || phases.has("emergence_planning")
-          const tookCompactRoute = !tookFullRoute && (
-            phases.has("dependency_audit") || phases.has("graph_structure_plan") || phases.has("graph_governance_review") || phases.has("frontier_settlement")
-          )
+            || (!tookCompactRoute && activeRuns.some(run => run.phase === "graph_structure_plan" && run.status === "completed"))
           await orchestrator.resume({
             ...orchestratorInput,
             adaptiveGraphGovernance: tookFullRoute ? false : tookCompactRoute ? "compact" : true,

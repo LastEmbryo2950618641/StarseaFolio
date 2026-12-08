@@ -2,6 +2,7 @@ import type {
   ChapterNarrativeIntent,
   ConversationArchiveQuery,
   ProjectId,
+  SynopsisAuthorAnswer,
   SynopsisConversationTodo,
   VisibleModelContextMessage,
 } from "@starseafolio/contracts"
@@ -830,8 +831,9 @@ export async function executeSynopsisTool(input: Readonly<{
   visibleMessages: readonly VisibleModelContextMessage[]
   contextSequenceBeforeTurn?: number
   listDrafts: () => Promise<readonly SynopsisDraftReference[]>
-  /** False until the user confirms the draft. Host publication does not use this tool. */
+  /** False when this entry cannot publish. Interactive entries also require a live decision. */
   allowPublish?: boolean
+  confirmPublish?: (draft: SynopsisDraftReference) => Promise<SynopsisAuthorAnswer>
   authorizeInvoke?: (request: SynopsisToolRequest) => Promise<boolean>
 }>): Promise<Record<string, unknown>> {
   const { request, context, callbacks } = input
@@ -1107,17 +1109,31 @@ export async function executeSynopsisTool(input: Readonly<{
     const args = parseArguments(request.arguments, ["revisionTaskId", "draftVersionId"])
     const revisionTaskId = requiredText(args, "revisionTaskId")
     const draftVersionId = requiredText(args, "draftVersionId")
-    const drafts = await input.listDrafts()
-    if (!drafts.some((draft) => draft.revisionTaskId === revisionTaskId && draft.draftVersionId === draftVersionId)) {
-      return { ...envelope, status: "error", code: "draft_not_in_focus", message: renderRuntimePrompt("discuss-tools", "draft-not-in-focus") }
+    const findRequestedDraft = async () => (await input.listDrafts()).find(draft =>
+      draft.revisionTaskId === revisionTaskId && draft.draftVersionId === draftVersionId)
+    const draft = await findRequestedDraft()
+    const stale = { ...envelope, status: "error", code: "draft_not_in_focus", message: renderRuntimePrompt("discuss-tools", "draft-not-in-focus") }
+    if (!draft) return stale
+    context.signal?.throwIfAborted()
+    let confirmation: { answer: SynopsisAuthorAnswer; draft: SynopsisDraftReference } | undefined
+    if (input.confirmPublish) {
+      const answer = await input.confirmPublish(draft)
+      confirmation = { answer, draft }
+      context.signal?.throwIfAborted()
+      if (answer.kind !== "option" || answer.optionIndex !== 0) {
+        return { ...envelope, status: "publication_discussion", confirmation,
+          message: answer.kind === "custom" ? "作者提供了其他想法，本轮未提交发布，请按原话回复。" : "作者选择仅讨论，本轮未提交发布。" }
+      }
+      if (!await findRequestedDraft()) return { ...stale, confirmation }
     }
     context.signal?.throwIfAborted()
     const result = await callbacks.publishDraft!({ ...context, revisionTaskId, draftVersionId })
     context.signal?.throwIfAborted()
+    const decision = confirmation === undefined ? {} : { confirmation }
     if (result.error !== undefined) {
-      return { ...envelope, status: "error", code: "publication_failed", message: result.error, result }
+      return { ...envelope, ...decision, status: "error", code: "publication_failed", message: result.error, result }
     }
-    return { ...envelope, status: "publication_submitted", result }
+    return { ...envelope, ...decision, status: "publication_submitted", result }
   } catch (error) {
     context.signal?.throwIfAborted()
     const errorMessage = error instanceof Error ? error.message : String(error)

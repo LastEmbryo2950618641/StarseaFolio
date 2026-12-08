@@ -425,6 +425,7 @@ export const synopsisConversationBudgetAdvisorySchema = z.object({
 export type SynopsisConversationBudgetAdvisory = z.infer<typeof synopsisConversationBudgetAdvisorySchema>
 
 export const synopsisAuthorQuestionSchema = z.object({
+  purpose: z.enum(["clarification", "follow_up", "publish_confirmation"]).optional(),
   question: z.string().trim().min(1).max(800),
   options: z.array(z.object({
     label: z.string().trim().min(1).max(120),

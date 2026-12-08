@@ -4271,6 +4271,8 @@ describe("DeepSeekAiModelAdapter", () => {
 
     expect(calls).toBe(2)
     expect(firstMessage).toContain("currently has 1 readable workspace path(s)")
+    expect(firstMessage).toContain(`exact allowlist for selectedWorkspacePaths and selectionReasons is ${JSON.stringify([readPath])}`)
+    expect(firstMessage).toContain("return request_read")
     expect(firstMessage).toContain("Return the smallest complete JSON result")
     expect(firstMessage).toContain("Treat the model-facing request as read-only input")
     expect(firstMessage).toContain("Completeness means one valid result for this phase")

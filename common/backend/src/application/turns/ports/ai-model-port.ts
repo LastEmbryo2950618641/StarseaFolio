@@ -148,6 +148,8 @@ export type DraftStyleReviewResult = Readonly<{
 export type AuthorModelBinding = Readonly<{
   model: import("@earendil-works/pi-ai").Model<import("@earendil-works/pi-ai").Api>
   streamFn: import("@earendil-works/pi-agent-core").StreamFn
+  /** Optional native tool-required transport for providers that support it at this thinking level. */
+  streamWithRequiredTool?: import("@earendil-works/pi-agent-core").StreamFn
   thinkingLevel: import("@earendil-works/pi-agent-core").ThinkingLevel
 }>
 
