@@ -95,6 +95,7 @@ type ChapterTurnInput = Readonly<{
   persist: (messages: ModelContextMessageDraft[]) => Promise<void>
   summarize: (receipt: Record<string, unknown>) => string
   askAuthor?: (question: ReturnType<typeof synopsisAuthorQuestionSchema.parse>, signal: AbortSignal) => Promise<SynopsisAuthorAnswer>
+  switchFocus?: (chapterSequence: number, signal: AbortSignal) => Promise<Record<string, unknown>>
   nextNotice: (completedRounds: number) => string | undefined
   declined: () => string | undefined
   onUsage: (message: AssistantMessage) => Promise<void>
@@ -123,8 +124,9 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string>
   check()
   let round = 0, last: AssistantMessage | undefined
   let ranWorkTool = false
+  let discussionOnly = false
   let followUp: { summary: string; skipped: boolean } | undefined
-  const needsFollowUp = () => Boolean(input.askAuthor && ranWorkTool && !followUp)
+  const needsFollowUp = () => Boolean(input.askAuthor && ranWorkTool && !discussionOnly && !followUp)
   const tools: AgentTool[] = DISCUSS_PROVIDER_TOOLS.filter(t => input.available(t.function.name)).map(({ function: tool }) => ({
     ...tool, label: tool.name,
     async execute(_id, args, piSignal) {
@@ -138,6 +140,30 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string>
       return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: { summary: input.summarize(receipt) }, isError: receipt.status === "error" }
     },
   }))
+  const switchFocus = input.switchFocus
+  if (switchFocus) {
+    tools.push({
+      name: "switch_focus",
+      label: "切换章节焦点",
+      description: "作者需要切到其他章节或明确要操作另一章时，单独调用以展示切章确认卡。仅在作者点选切换后更新焦点；以回执中的焦点和材料为准。跨章查资料无需切换。",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["chapterSequence"],
+        properties: { chapterSequence: { type: "integer", minimum: 1, description: "目标章节的全书绝对章号" } },
+      },
+      async execute(_id, args, piSignal) {
+        check()
+        const operationSignal = piSignal ? AbortSignal.any([signal, piSignal]) : signal
+        const { chapterSequence } = record(args)
+        if (typeof chapterSequence !== "number" || !Number.isSafeInteger(chapterSequence) || chapterSequence < 1) {
+          throw new Error("目标章号须为正整数。")
+        }
+        const receipt = await switchFocus(chapterSequence, operationSignal)
+        if (receipt.status === "focus_switched") ranWorkTool = true
+        if (receipt.status === "focus_discussion") discussionOnly = true
+        return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: { summary: input.summarize(receipt) }, isError: receipt.status === "error" }
+      },
+    })
+  }
   const askAuthor = input.askAuthor
   if (askAuthor) {
     tools.push({
@@ -210,11 +236,16 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string>
       if (reason) return { block: true, reason }
       const isPublication = toolCall.name === "publish_draft" && record(args).action === "invoke"
       const isFollowUp = toolCall.name === "ask_question" && record(args).purpose === "follow_up"
+      if (assistantMessage.content.some(block => block.type === "toolCall" && block.name === "switch_focus")
+        && assistantMessage.content.filter(block => block.type === "toolCall").length !== 1) {
+        return { block: true, reason: "切换焦点必须单独调用；请先取得作者决定和新焦点回执，再提交其他调用。" }
+      }
       if (!isPublication && !isFollowUp) return
       if (assistantMessage.content.filter(block => block.type === "toolCall").length !== 1) {
         return { block: true, reason: "请先处理本批工具回执，再单独发起确认或下一步建议。" }
       }
       if (isPublication) return
+      if (discussionOnly) return { block: true, reason: "作者已选择仅讨论，请直接回复。" }
       if (!ranWorkTool) return { block: true, reason: "没有本轮创作工具回执，无需收尾建议。" }
       if (followUp) return { block: true, reason: "本轮已展示过下一步建议，请根据作者回执继续或用正文结束。" }
       const { summary: _summary, ...question } = record(args)

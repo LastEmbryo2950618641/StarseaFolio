@@ -195,6 +195,24 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
     expect(await draft().inputValue()).toBe("保留未发送的文字")
   })
 
+  it.each(["切换焦点到第2章", "仅讨论"] as const)("sends the focus decision %s to the active card", async label => {
+    const question = "把创作焦点从第1章切换到第2章？"
+    await page.evaluate(question => window.choiceFixture.configure({ busy: true, stream: {
+      sessionId: "session-1", status: "running", thinking: "", thinkingRounds: [], content: "", searching: [], editing: [],
+      toolRuns: [], todos: [], compacting: false, updatedAtMs: 1,
+      pendingQuestion: { questionId: "focus-decision", chapterSequence: 1, purpose: "focus_confirmation", question,
+        options: [{ label: "切换焦点到第2章" }, { label: "仅讨论" }] },
+    } }), question)
+    const card = page.getByRole("region", { name: question })
+    await card.waitFor()
+    expect(await card.getByRole("button", { name: "跳过这题" }).count()).toBe(0)
+    await card.getByRole("button", { name: label, exact: true }).click()
+    expect(await page.evaluate(() => window.choiceFixture.answers)).toEqual([
+      { sessionId: "session-1", questionId: "focus-decision", answer: { kind: "option", optionIndex: label === "仅讨论" ? 1 : 0 } },
+    ])
+    expect(await sent()).toEqual([])
+  })
+
   it("submits a saved unbound publish choice as ordinary author text", async () => {
     await page.goto(`${url}?desk&confirmation=publish`)
     await selected("草稿可以，发布正文（v3）").click()

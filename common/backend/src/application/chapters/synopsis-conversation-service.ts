@@ -603,7 +603,9 @@ export class SynopsisConversationService {
     relativePath?: string
     focusKind?: DiscussFocusKind
     enterVolumeRevision?: boolean
+    signal?: AbortSignal
   }>, expectedFocus?: Readonly<{ sessionId: string; chapterSequence: number; focusKind?: DiscussFocusKind }>): Promise<SynopsisConversationStartResult> {
+    input.signal?.throwIfAborted()
     const chapterSequence = this.resolveFocusChapterSequence(input)
     if (chapterSequence > await this.dependencies.chapters.nextChapterSequence(input.projectId)) {
       throw new SynopsisInvalidStateError("当前章尚未经过图修订发布为正文，不能进入下一章")
@@ -689,6 +691,7 @@ export class SynopsisConversationService {
       if (outline !== undefined && (await this.readSynopsisFile(input.workspaceRootRef, outline)).trim()) {
         throw new VolumeRolloverConflictError(`第 ${String(chapterSequence)} 章已有细纲，请先处理卷归属，再切至「${nextVolume}」。`)
       }
+      input.signal?.throwIfAborted()
       await this.dependencies.workspace.removeSynopsisMarkdown(input.workspaceRootRef, claimed.path)
       claimed = undefined
     }
@@ -702,11 +705,13 @@ export class SynopsisConversationService {
         title,
         preferredVolume,
       )
+    input.signal?.throwIfAborted()
     if (claimed === undefined) {
       const placeholder = assembleSynopsisPlaceholderDocument(chapterSequence, title)
       await this.dependencies.workspace.saveSynopsisMarkdown(input.workspaceRootRef, synopsisPath, placeholder)
     }
     if (expectedFocus === undefined) await this.cancelPendingQuestion(input.projectId, input.workspaceRootRef, session.sessionId)
+    input.signal?.throwIfAborted()
     const nowMs = this.dependencies.now()
     const changed = await this.dependencies.conversation.updateSession({
       sessionId: session.sessionId,
@@ -1523,12 +1528,11 @@ export class SynopsisConversationService {
       // artifacts, advance the pipeline, or publish just by ending a model turn.
       if (authorTurn) {
         const current = await this.dependencies.conversation.findSession(session.sessionId) ?? session
-        // A publication or manual focus change can leave this turn's draft on the original chapter.
-        const draft = current.chapterSequence === session.chapterSequence ? discussResult.appendedDraft : undefined
+        const draft = current.chapterSequence === discussResult.appendedDraftChapterSequence ? discussResult.appendedDraft : undefined
         if (draft !== undefined) await this.dependencies.conversation.updateSession({
           sessionId: current.sessionId, draftContentState: "ai_written", draftVersionId: draft.draftVersionId,
           updatedAtMs: this.dependencies.now(),
-        })
+        }, current)
         const fresh = await this.dependencies.conversation.findSession(session.sessionId) ?? current
         const candidate = draft === undefined ? undefined : await this.findPublishableFocusDraft(input.projectId, fresh.chapterSequence)
         const mayPublish = candidate !== undefined && candidate.draftVersionId === draft?.draftVersionId && canPublish
@@ -3857,6 +3861,7 @@ export class SynopsisConversationService {
     volumePlanMeta?: Readonly<{ targetChapterCount?: number | undefined; targetWordCount?: number | undefined; notes?: string | undefined }>
     creationDeskSettings?: CreationDeskSettingsUpdate
     appendedDraft?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
+    appendedDraftChapterSequence?: number
     reusedDraft?: Readonly<{ versionId: string; label: string }>
     focusChange?: Readonly<NonNullable<SynopsisDiscussArtifact["focusChange"]>>
     continueTurn?: boolean
@@ -4360,6 +4365,8 @@ export class SynopsisConversationService {
         ],
       })
     }
+    let chapterSequence = input.chapterSequence
+    let committedBody = input.chapterBodyMarkdown
     let focusedDraftMarkdown = input.latestDraftMarkdown
     const observedPlanning = { synopsis: input.synopsisMarkdown, outline: input.outlineMarkdown }
     const observedExists = { synopsis: piTurn?.synopsisExists, outline: piTurn?.outlineExists }
@@ -4389,7 +4396,7 @@ export class SynopsisConversationService {
       if (saved !== markdown) throw new SynopsisInvalidStateError(`${label}写后核对时已变化，请重新读取：${path}`)
       try {
         await this.dependencies.chapterSynopsis.recordPlanningArtifactState({
-          projectId: input.projectId, chapterSequence: input.chapterSequence, kind, state: "ai_written", markdown: saved,
+          projectId: input.projectId, chapterSequence, kind, state: "ai_written", markdown: saved,
         })
       } catch (error) {
         throw new SynopsisInvalidStateError(`${label}文件已写入，但记录章节状态失败，请先读回核对：${error instanceof Error ? error.message : String(error)}`)
@@ -4537,14 +4544,17 @@ export class SynopsisConversationService {
                   const planningTitle = planningPaths === undefined ? undefined : parseSynopsisMarkdownPath(planningPaths.synopsis)?.title
                   let heading = request.heading
                   if (heading === undefined && (request.chunkIndex === undefined || request.chunkIndex === 0)) {
-                    const current = await this.readLatestEditableDraft(input.projectId, input.chapterSequence)
-                    const official = current === undefined && input.chapterBodyMarkdown !== undefined
-                      ? await this.dependencies.chapterIndex.findBySequence(input.projectId, input.chapterSequence) : undefined
+                    const current = await this.readLatestEditableDraft(input.projectId, request.chapterSequence)
+                    const official = current === undefined && committedBody !== undefined
+                      ? await this.dependencies.chapterIndex.findBySequence(input.projectId, request.chapterSequence) : undefined
                     heading = current?.heading ?? (official === undefined ? undefined
                       : (await this.dependencies.revisions!.read(input.projectId, official.chapterId)).heading) ?? planningTitle
                   }
+                  const draftVolume = piTurn && planningPaths
+                    ? extractVolumeFolderNameFromPath(planningPaths.synopsis) : undefined
                   const draftRequest = {
                     ...request,
+                    ...(draftVolume === undefined ? {} : { volumeFolderName: draftVolume }),
                     ...(heading === undefined ? {} : { heading }),
                     ...(independentMaterials ? { workingDraftOnly: true as const } : {}),
                   }
@@ -4636,7 +4646,7 @@ export class SynopsisConversationService {
       const outline = siblingPlanningMarkdownPath(boundSession.synopsisPath, "outline")
       if (outline !== undefined) planningPaths = { synopsis: boundSession.synopsisPath, outline }
     }
-    const draftPath = `工作草稿/第${String(input.chapterSequence)}章.md`
+    let draftPath = `工作草稿/第${chapterSequence}章.md`
     const withChapterFiles = (callbacks: SynopsisWorkflowToolCallbacks): SynopsisWorkflowToolCallbacks => {
       if (authorTurn) {
         const root = input.workspaceRootRef
@@ -4685,7 +4695,7 @@ export class SynopsisConversationService {
         readChapterFile: async ({ kind, signal }) => {
           const tools = this.dependencies.chapterFileTools
           if (kind === "draft") {
-            const draft = await this.readLatestEditableDraft(input.projectId, input.chapterSequence)
+            const draft = await this.readLatestEditableDraft(input.projectId, chapterSequence)
             if (draft === undefined) return { content: "", exists: false }
             const content = await tools.read(draft.body, signal)
             return { content, exists: true, baseDigest: digest(draft.body), draftVersionId: draft.versionId, draftLabel: draft.label }
@@ -4724,7 +4734,7 @@ export class SynopsisConversationService {
     }
     const listToolDrafts = async () => {
       const revisions = this.dependencies.revisions
-      const draft = await revisions?.getDraftWorkspace({ projectId: input.projectId, chapterSequence: input.chapterSequence })
+      const draft = await revisions?.getDraftWorkspace({ projectId: input.projectId, chapterSequence })
       if (!revisions || !draft) return []
       return (await revisions.listDraftVersions(draft.revisionTaskId)).versions.map(version => ({
         revisionTaskId: version.revisionTaskId, draftVersionId: version.versionId, draftLabel: version.label, heading: version.heading,
@@ -4737,23 +4747,33 @@ export class SynopsisConversationService {
       const { renameChapter: _rename, updateCharacter: _character, restageChapter: _restage, runBash: _bash,
         writeMemory: _memory, downloadOriginalWork: _download, ...composeCallbacks } = authorCallbacks
       const interactive = piTurn.source === "author" && piTurn.interactiveQuestions === true && input.focusLocked !== true
+      const canSwitchFocus = interactive && input.agentMode !== "plan" && !fullCompose
       const canRequestPublication = interactive && input.agentMode !== "plan" && publishDraft !== undefined
       const activeFocus = async () => {
         const session = await this.dependencies.conversation.findActiveSession(input.projectId)
-        return session?.sessionId === input.sessionId && session.chapterSequence === input.chapterSequence ? session : undefined
+        return session?.sessionId === input.sessionId && session.chapterSequence === chapterSequence ? session : undefined
       }
       let nextFocusSequence: number | undefined
       let publicationCompleted = false
+      let focusDiscussionOnly = false
       const askAuthor = (question: Omit<PendingSynopsisAuthorQuestion, "questionId" | "chapterSequence">, signal: AbortSignal) =>
         synopsisConversationStreamHub.waitForQuestionAnswer(input.projectId, input.workspaceRootRef, input.sessionId, {
-          ...question, questionId: this.dependencies.createId(), chapterSequence: nextFocusSequence ?? input.chapterSequence,
+          ...question, questionId: this.dependencies.createId(), chapterSequence: nextFocusSequence ?? chapterSequence,
         }, signal)
       const publishAndAdvance: typeof publishDraft = publishDraft && (async (operation) => {
+        const source = await activeFocus()
+        if (!source) throw new SynopsisInvalidStateError("焦点章已变化，发布确认已失效。")
         const result = await publishDraft(operation)
         if (result.status !== "completed" || result.error !== undefined) return result
         publicationCompleted = true
-        const handoff = await this.handoffPublishedFocus(input)
+        const handoff = await this.handoffPublishedFocus({ ...input, ...source })
         nextFocusSequence = handoff.nextFocusSequence
+        if (nextFocusSequence !== undefined) {
+          const focused = await this.dependencies.conversation.findActiveSession(input.projectId)
+          if (focused?.sessionId === input.sessionId && focused.chapterSequence === nextFocusSequence) {
+            synopsisConversationStreamHub.setFocusedSession(input.projectId, await this.withVolumeLifecycle(input.workspaceRootRef, focused), this.dependencies.now())
+          }
+        }
         return {
           ...result,
           summary: `${result.summary ?? "正文已入库。"} ${handoff.notice}`,
@@ -4766,9 +4786,9 @@ export class SynopsisConversationService {
         const volume = await this.readFocusedVolume(input.workspaceRootRef, session)
         if ((volume.lifecycle.phase !== "writing" && volume.lifecycle.phase !== "revision")
           || (volume.sceneChapter && volume.interview?.pendingQuestion !== undefined)
-          || await this.dependencies.chapters.nextChapterSequence(input.projectId) < input.chapterSequence
+          || await this.dependencies.chapters.nextChapterSequence(input.projectId) < chapterSequence
           || !await this.hasCompleteFocusedPlanning(input.workspaceRootRef, session)) return []
-        const draft = await this.findPublishableFocusDraft(input.projectId, input.chapterSequence)
+        const draft = await this.findPublishableFocusDraft(input.projectId, chapterSequence)
         return draft ? [{ ...draft, heading: session.title }] : []
       }
       let publishDecision: SynopsisAuthorAnswer | undefined
@@ -4782,11 +4802,96 @@ export class SynopsisConversationService {
         ? await this.dependencies.prompts.loadUserMessageBrackets?.({ phase: "synopsis_discuss", workflow: "synopsis" })
         : undefined
       let catalogChanged = false, advisorySent = false, declined: string | undefined
+      let focusHeading = input.heading
+      let focusChanged = false
+      let focusKind = input.focusKind ?? "plot_synopsis"
+      let focusedChapterIntent = input.chapterIntent
+      const chapterFocus = () => ({
+        chapterSequence, heading: focusHeading, kind: focusKind, locked: input.focusLocked === true,
+        planningPaths, draftPath,
+      })
+      const focusMaterials = () => ({ ...chapterFocus(), synopsis: observedPlanning.synopsis, outline: observedPlanning.outline,
+        committedBody, workingDraft: focusedDraftMarkdown })
+      const switchFocus = async (target: number, signal: AbortSignal): Promise<Record<string, unknown>> => {
+        const receipt = { name: "switch_focus", fromChapterSequence: chapterSequence, targetChapterSequence: target }
+        const error = (code: string, message: string) => ({ ...receipt, status: "error", code, message })
+        if (focusDiscussionOnly || publicationCompleted) return error("focus_switch_not_authorized", "本轮已进入仅讨论或已完成发布，不能再次切换焦点。")
+        const source = await activeFocus()
+        if (!source) return error("focus_changed", "当前焦点已被作者调整，不能用本轮旧焦点发起切换。")
+        if (target === chapterSequence) return { ...receipt, status: "already_focused", focus: chapterFocus(), message: `当前已在第${target}章。` }
+        const options = [
+          { label: `切换焦点到第${target}章`, description: "载入目标章的材料，在本轮继续。" },
+          { label: "仅讨论", description: "保留当前焦点，本轮只讨论。" },
+        ]
+        const answer = await askAuthor({ purpose: "focus_confirmation",
+          question: `把创作焦点从第${chapterSequence}章切换到第${target}章？`, options }, signal)
+        signal.throwIfAborted()
+        if (answer.kind !== "option" || answer.optionIndex !== 0) {
+          focusDiscussionOnly = true
+          return { ...receipt, status: "focus_discussion", focus: chapterFocus(), answer,
+            message: "作者未授权切章，本轮只讨论。请结合作者的回答继续。" }
+        }
+        let focused: SynopsisConversationSession
+        try {
+          const switched = await this.setFocus({ projectId: input.projectId, workspaceRootRef: input.workspaceRootRef,
+            chapterSequence: target, focusKind: "plot_synopsis", signal }, source)
+          focused = switched.session
+        } catch (cause) {
+          signal.throwIfAborted()
+          if (cause instanceof FocusHandoffSkippedError || cause instanceof SynopsisInvalidStateError) {
+            return error("focus_switch_blocked", cause.message)
+          }
+          throw cause
+        }
+        if (focused.chapterSequence !== target) return error("focus_changed", "作者已切换焦点，请以界面当前焦点为准。")
+        synopsisConversationStreamHub.setFocusedSession(input.projectId, focused, this.dependencies.now())
+        const root = input.workspaceRootRef
+        const folder = extractVolumeFolderNameFromPath(focused.synopsisPath) ?? DEFAULT_VOLUME_FOLDER_NAME
+        const outlinePath = siblingPlanningMarkdownPath(focused.synopsisPath, "outline") ?? deriveOutlineMarkdownPath(target, focused.title, folder)
+        const [synopsis, outline, body, draft, goals, freshCatalog] = await Promise.all([
+          this.readMarkdownSnapshot(root, focused.synopsisPath), this.readMarkdownSnapshot(root, outlinePath),
+          this.readFocusedCommittedBody(input.projectId, root, target), this.readFocusedLatestDraft(input.projectId, target),
+          this.dependencies.goals.list(input.projectId),
+          this.dependencies.catalog.createSnapshot({ projectId: input.projectId, workspaceRootRef: root,
+            snapshotId: this.dependencies.createId(), generatedAtMs: this.dependencies.now() }),
+        ])
+        signal.throwIfAborted()
+        const current = await this.dependencies.conversation.findActiveSession(input.projectId)
+        if (current?.sessionId !== input.sessionId || current.chapterSequence !== target || current.synopsisPath !== focused.synopsisPath) {
+          return error("focus_changed", "加载材料期间焦点已变化，请以界面当前焦点为准。")
+        }
+        const discardedChunks = draftChunkBuffer !== undefined
+        chapterSequence = target
+        focusHeading = focused.title
+        focusKind = focused.focusKind ?? "plot_synopsis"
+        planningPaths = { synopsis: focused.synopsisPath, outline: outlinePath }
+        draftPath = `工作草稿/第${target}章.md`
+        observedPlanning.synopsis = synopsis ?? ""
+        observedPlanning.outline = outline ?? ""
+        observedExists.synopsis = synopsis !== undefined
+        observedExists.outline = outline !== undefined
+        committedBody = body
+        focusedDraftMarkdown = draft
+        focusedChapterIntent = undefined
+        draftChunkBuffer = undefined
+        draftToolFailure = undefined
+        latestToolDraft = undefined
+        latestToolDraftUnchanged = false
+        readEvidence = []
+        catalog = freshCatalog
+        catalogChanged = true
+        focusChanged = true
+        return { ...receipt, status: "focus_switched", answer, focus: focusMaterials(), volume: focused.volumeLifecycle,
+          activeGoals: selectGoalsForChapterContext(goals.goals, target),
+          chapterProgress: goals.progress.filter(item => item.chapterSequence === target && item.status !== "superseded"),
+          message: `创作焦点已切到第${target}章。${discardedChunks ? "原焦点尚未保存的草稿分块已清空。" : ""}` }
+      }
+      const focusCheckPrompt = () => renderRuntimePrompt("discuss-tools", "author-focus-check", {
+        focus: JSON.stringify(chapterFocus()),
+      }, undefined, true)
       const material = {
         work: { title: currentWorkDisplayName, description: currentWorkDescription },
-        focus: { chapterSequence: input.chapterSequence, heading: input.heading, kind: input.focusKind, locked: input.focusLocked,
-          planningPaths, draftPath, synopsis: input.synopsisMarkdown, outline: input.outlineMarkdown,
-          committedBody: input.chapterBodyMarkdown, workingDraft: focusedDraftMarkdown },
+        focus: focusMaterials(),
         activeGoals: input.activeGoals, chapterProgress: input.chapterProgress, presentation: input.presentation,
         chapterIntent: input.chapterIntent, readEvidence,
         volume: fullCompose ? input.volumePlanning : input.authorVolumeContext,
@@ -4800,15 +4905,16 @@ export class SynopsisConversationService {
           : { source: "host", instruction: "宿主操作：按构思阶段说明处理当前章。作者此前提出的要求见材料快照。" },
         ...(input.signal ? { signal: input.signal } : {}),
         ...(wallLimitMs === undefined ? {} : { deadlineAtMs }),
+        ...(canSwitchFocus ? { switchFocus } : {}),
         ...(interactive ? { askAuthor: async (question, signal) => {
           const current = await this.dependencies.conversation.findActiveSession(input.projectId)
-          if (current?.sessionId !== input.sessionId || current.chapterSequence !== (nextFocusSequence ?? input.chapterSequence)) {
+          if (current?.sessionId !== input.sessionId || current.chapterSequence !== (nextFocusSequence ?? chapterSequence)) {
             throw new SynopsisInvalidStateError("焦点章已变化，无法向作者提问。")
           }
           return askAuthor(question, signal)
         } } : {}),
-        systemPrompt: [systemRules.text, phasePrompt.text, catalogText(),
-          ...(canRequestPublication ? ["作者本轮表达发布正文意向时，调用原生 publish_draft：先 describe 查到当前可发布版本，再带该版本标识 invoke。invoke 内会在创作台询问作者，以真实回执为准。仅讨论、自填或跳过时直接按作者意见回复，不再发起发布。没有发布意向时，只按当前要求创作或讨论，不主动请求发布。正文入库后，以工具回执报告的焦点为准；本轮捕获的章节写入权限随发布结束。"] : []),
+        systemPrompt: [systemRules.text, phasePrompt.text, catalogText(), focusCheckPrompt(),
+          ...(canRequestPublication ? [renderRuntimePrompt("discuss-tools", "author-publish-draft-guide", {}, undefined, true)] : []),
           ...(input.agentMode === "plan" ? ["当前是 Plan 只读模式；可以查阅和讨论，不能写入或发布。"] : [])].join("\n\n"),
         materials: `以下是本书当前材料快照，不是作者的新指令。\n${JSON.stringify(material)}`,
         available: name => name === "request_read" || isSynopsisToolAvailable(name, callbacks()),
@@ -4819,6 +4925,10 @@ export class SynopsisConversationService {
         nextNotice: rounds => {
           const notices: string[] = []
           if (catalogChanged) { notices.push(catalogText()); catalogChanged = false }
+          if (focusChanged && !publicationCompleted) {
+            notices.push(`本章焦点资料已更新。\n${focusCheckPrompt()}`)
+            focusChanged = false
+          }
           if (!advisorySent && rounds + (input.callAdvisory?.initialCalls ?? 0) >= advisoryThreshold) {
             notices.push(renderRuntimePrompt("discuss-repairs", "call-advisory", { threshold: advisoryThreshold })); advisorySent = true
           }
@@ -4844,9 +4954,12 @@ export class SynopsisConversationService {
           const request = { name, ...parseDiscussNativeToolCall(name, JSON.stringify(args)) }
           const targetsChapter = ["write_synopsis", "write_outline", "write_draft", "edit_draft", "rename_chapter", "restage_chapter", "chapter_workflow"].includes(name)
             || ((name === "write_file" || name === "edit_file") && callbacks().chapterFiles?.some(file => file.path === parseToolFilePath(request.arguments)) === true)
-          const staleChapterWrite = { name, status: "error", code: "chapter_write_scope_ended", chapterSequence: input.chapterSequence,
+          const staleChapterWrite = { name, status: "error", code: "chapter_write_scope_ended", chapterSequence,
             message: "本轮绑定的章节写入范围已失效。请以发布回执或当前焦点为准，等待作者下一条消息后再写入章节材料。" }
-          if (request.action === "invoke" && targetsChapter && (publicationCompleted || !await activeFocus())) return staleChapterWrite
+          if (request.action === "invoke" && focusDiscussionOnly && (targetsChapter || ["write_file", "edit_file", "publish_draft", "character_update", "memory_write", "original_work_download", "todo_write", "bash"].includes(name))) {
+            return { name, status: "error", code: "focus_discussion_only", chapterSequence, message: "作者已选择仅讨论，本轮未授权改写或发布。" }
+          }
+          if (request.action === "invoke" && (targetsChapter || name === "publish_draft") && (publicationCompleted || !await activeFocus())) return staleChapterWrite
           const visible = await this.dependencies.conversation.listDiscussContextMessages(input.sessionId)
           if (name === "publish_draft" && request.action === "invoke" && publishDecision !== undefined) {
             return { name, status: "error", code: "publication_already_decided", message: "作者已回答本轮发布确认。请依据回执回复，不要重复发起发布。" }
@@ -4858,7 +4971,7 @@ export class SynopsisConversationService {
               if (!await activeFocus()) throw new SynopsisInvalidStateError("焦点章已变化，发布确认已失效。")
               const answer = await askAuthor({
                 purpose: "publish_confirmation",
-                question: `将第${input.chapterSequence}章《${draft.heading}》的草稿 ${draft.draftLabel} 发布为正式正文？`,
+                question: `将第${chapterSequence}章《${draft.heading}》的草稿 ${draft.draftLabel} 发布为正式正文？`,
                 options: [
                   { label: "发布正文", description: "审核此版本，审核通过后进入设定抽取、图治理和正文入库。" },
                   { label: "仅讨论", description: "保留草稿，继续讨论这一版。" },
@@ -4868,9 +4981,9 @@ export class SynopsisConversationService {
               return answer
             } } : {}),
             context: { projectId: input.projectId, sessionId: input.sessionId, workspaceRootRef: input.workspaceRootRef,
-              chapterSequence: input.chapterSequence, model: input.model, signal,
+              chapterSequence, model: input.model, signal,
               ...(wallLimitMs === undefined ? {} : { deadlineMs: Math.max(1, deadlineAtMs - this.dependencies.now()) }),
-              ...(input.chapterIntent ? { chapterIntent: input.chapterIntent } : {}), ...(input.presentation ? { presentation: input.presentation } : {}) },
+              ...(focusedChapterIntent ? { chapterIntent: focusedChapterIntent } : {}), ...(input.presentation ? { presentation: input.presentation } : {}) },
             authorizeInvoke: async operation => {
               if (input.agentMode === "plan") return false
               const stage = operation.name === "restage_chapter" || (operation.name === "character_update" && input.writePermissionMode === "settings_write_confirm")
@@ -4896,6 +5009,9 @@ export class SynopsisConversationService {
             const updated = await this.dependencies.conversation.findSession(input.sessionId)
             if (updated) {
               const outline = siblingPlanningMarkdownPath(updated.synopsisPath, "outline")
+              focusChanged ||= focusHeading !== updated.title
+                || (outline !== undefined && planningPaths?.synopsis !== updated.synopsisPath)
+              focusHeading = updated.title
               if (outline) planningPaths = { synopsis: updated.synopsisPath, outline }
               await this.syncProceedProgressFromMaterials({ projectId: input.projectId, workspaceRootRef: input.workspaceRootRef, session: updated })
             }
@@ -4915,7 +5031,8 @@ export class SynopsisConversationService {
       const summary = lines.join("\n").trimEnd() || (unfinished ? "尚未交接审核。" : "已请求审核当前工作稿。")
       return respondFromHost({ content: unfinished ? `${summary}\n\n宿主回执：${unfinished}` : summary,
         ...(handoff && !unfinished ? { requestDraftStyleReview: true } : {}),
-        ...(fullCompose ? { flushedPlanning } : {}), ...draftReceipt() })
+        ...(fullCompose ? { flushedPlanning } : {}), ...draftReceipt(),
+        ...(latestToolDraft === undefined ? {} : { appendedDraftChapterSequence: chapterSequence }) })
     }
     // Only structured host workflows resume legacy retry gates or enter the phase loop below.
     const describeRetryStep = describeRequiredRetryStep(storedContext, DESCRIBE_REQUIRED_MESSAGE)
@@ -6933,7 +7050,7 @@ export class SynopsisConversationService {
 
       const temporalEvidence = await executeSynopsisTemporalReads({
         projectId: input.projectId,
-        sessionChapterSequence: input.chapterSequence,
+        sessionChapterSequence: chapterSequence,
         workspaceRootRef: input.workspaceRootRef,
         workspace: this.dependencies.workspace,
         catalog,
@@ -7630,6 +7747,7 @@ export class SynopsisConversationService {
       chunkIndex?: number
       done?: boolean
       workingDraftOnly?: true
+      volumeFolderName?: string
     }
     buffer: DiscussDraftChunkBuffer | undefined
     setBuffer: (next: DiscussDraftChunkBuffer | undefined) => void
@@ -7702,6 +7820,7 @@ export class SynopsisConversationService {
     body: string
     heading?: string
     workingDraftOnly?: true
+    volumeFolderName?: string
   }): Promise<SynopsisWriteDraftResult> {
     const revisions = this.dependencies.revisions
     if (revisions === undefined) throw new SynopsisInvalidStateError("草稿修订能力不可用")
@@ -7716,6 +7835,7 @@ export class SynopsisConversationService {
       },
       messageId: this.dependencies.createId(),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
+      ...(input.volumeFolderName === undefined ? {} : { volumeFolderName: input.volumeFolderName }),
       validateBody: (body) => assertDiscussDraftLength(input.chapterSequence, body, input.presentation),
       ...(input.workingDraftOnly === true ? { workingDraftOnly: true } : {}),
     })
@@ -9340,6 +9460,7 @@ function finalizeDiscussReturn(
     autoContinueBlocked?: boolean
     requestDraftStyleReview?: true
     appendedDraft?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
+    appendedDraftChapterSequence?: number
     reusedDraft?: Readonly<{ versionId: string; label: string }>
     reasoningContent?: string
     chapterTitle?: string
@@ -9397,6 +9518,7 @@ function finalizeDiscussReturn(
   autoContinueBlocked?: boolean
   requestDraftStyleReview?: true
   appendedDraft?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
+  appendedDraftChapterSequence?: number
   reusedDraft?: Readonly<{ versionId: string; label: string }>
   reasoningContent?: string
   chapterTitle?: string

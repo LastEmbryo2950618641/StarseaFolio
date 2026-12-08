@@ -2,6 +2,7 @@ import type {
   DiscussProceedProgress,
   PendingSynopsisAuthorQuestion,
   SynopsisAuthorAnswer,
+  SynopsisConversationSession,
   SynopsisConversationStreamEdit,
   SynopsisConversationStreamRun,
   SynopsisConversationStreamSearch,
@@ -70,6 +71,7 @@ type MutableSnapshot = {
   usage: MutableUsage
   compacting: boolean
   proceedProgress?: DiscussProceedProgress
+  focusedSession?: SynopsisConversationSession
   error?: string
   updatedAtMs: number
 }
@@ -232,6 +234,13 @@ export class SynopsisConversationStreamHub {
       compacting: false,
       updatedAtMs: nowMs,
     })
+  }
+
+  public setFocusedSession(projectId: string, session: SynopsisConversationSession, nowMs: number): void {
+    const current = this.byProject.get(projectId)
+    if (current?.status !== "running" || current.sessionId !== session.sessionId) return
+    current.focusedSession = session
+    current.updatedAtMs = nowMs
   }
 
   public setCompacting(projectId: string, compacting: boolean, nowMs: number): void {
@@ -521,6 +530,7 @@ export class SynopsisConversationStreamHub {
     return {
       ...(current.sessionId === undefined ? {} : { sessionId: current.sessionId }),
       ...(pendingQuestion === undefined ? {} : { pendingQuestion }),
+      ...(current.focusedSession === undefined ? {} : { focusedSession: current.focusedSession }),
       status: current.status,
       thinking: current.thinking,
       thinkingRounds: mapThinkingRounds(current.thinkingRounds),

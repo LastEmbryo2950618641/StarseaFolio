@@ -851,7 +851,10 @@ export async function executeSynopsisTool(input: Readonly<{
       return { ...envelope, status: "described", ...descriptions[request.name],
         ...(isChapterFileTool(request.name) ? { files: chapterFilesForTool(request.name, callbacks) } : {}),
         ...(request.name === "load_skill" ? { skills: listPlatformSkills().map(({ id, name, summary }) => ({ id, name, summary })) } : {}),
-        ...(request.name === "publish_draft" ? { drafts: await input.listDrafts() } : {}) }
+        ...(request.name === "publish_draft" ? {
+          drafts: await input.listDrafts(),
+          ...(input.confirmPublish ? { writingGuide: renderRuntimePrompt("discuss-tools", "author-publish-draft-guide", {}, undefined, true) } : {}),
+        } : {}) }
     }
     const authorize = async () => {
       const allowed = await input.authorizeInvoke?.(request)

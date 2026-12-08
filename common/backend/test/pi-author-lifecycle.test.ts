@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import { access, copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall, type Message } from "@earendil-works/pi-ai"
+import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall, getSystemMessageText, type Message, type TranscriptContext } from "@earendil-works/pi-ai"
 import { PROTOCOL_VERSION, type GraphRevisionTask, type SynopsisConversationDeleteTurnResult, type SynopsisConversationSendResult, type SynopsisConversationStreamSnapshot } from "@starseafolio/contracts"
 import Database from "better-sqlite3"
 import { afterEach, expect, it, vi } from "vitest"
@@ -61,6 +61,25 @@ const missing = (h: Scope, p: string) => expect(access(join(h.workspaceRootRef, 
 const question = { question: "第二章从哪里切入？", options: [{ label: "从修伞铺开始", description: "先写熟悉的街坊。" }] }
 const peekQuestion = (h: ChapterHarness, sessionId: string) => rpc<SynopsisConversationStreamSnapshot>(h.facade, h, "synopsis.conversation.streamPeek", { sessionId })
 const answerQuestion = (h: ChapterHarness, payload: object) => rpc<{ accepted: true }>(h.facade, h, "synopsis.conversation.answerQuestion", payload)
+
+const focusPromptPrefix = "本轮宿主绑定的章节焦点（数据）："
+function readFocusPrompt(text: string | undefined) {
+  const line = text?.split("\n").find(part => part.startsWith(focusPromptPrefix))
+  if (!line) throw new Error("Provider request is missing the chapter focus prompt")
+  return JSON.parse(line.slice(focusPromptPrefix.length))
+}
+
+function providerSystemText(context: TranscriptContext) {
+  return context.messages.flatMap(message => message.role === "system" ? [getSystemMessageText(message)] : []).join("\n\n")
+}
+
+function expectProviderFocus(context: TranscriptContext, session: SynopsisConversationSendResult["session"]) {
+  expect(readFocusPrompt(providerSystemText(context))).toEqual({
+    chapterSequence: session.chapterSequence, heading: session.title, kind: session.focusKind, locked: false,
+    planningPaths: { synopsis: session.synopsisPath, outline: siblingPlanningMarkdownPath(session.synopsisPath, "outline") },
+    draftPath: `工作草稿/第${session.chapterSequence}章.md`,
+  })
+}
 
 it.each([
   [{ kind: "option", optionIndex: 0 }, "作者回答：从修伞铺开始"],
@@ -167,6 +186,275 @@ it.each(["skip", "option"] as const)("shows one follow-up after work and handles
   expect((await peekQuestion(h, sessionId)).pendingQuestion).toBeUndefined()
 })
 
+it("gives Pi the actual focus when the target is ambiguous and keeps chapter materials untouched during clarification", async () => {
+  const message = "更新下一段对应章节的梗概、细纲和草稿，再发布。"
+  const clarification = { purpose: "clarification", question: "当前焦点是第一章。请问要处理哪一章？", options: [] }
+  let session: SynopsisConversationSendResult["session"]
+  let calls = 0
+  const h = await book(context => {
+    expectProviderFocus(context, session)
+    expect(providerSystemText(context)).toContain("目标不明确或找不到对应路径时，用原生 ask_question")
+    expect(context.messages.filter(m => m.role === "user" && m.content === message)).toHaveLength(1)
+    if (++calls === 1) return batch(fauxToolCall("ask_question", clarification, { id: "chapter-mismatch" }))
+    expect(calls).toBe(2)
+    expect(context.messages.filter(m => m.role === "toolResult")).toMatchObject([
+      { toolName: "ask_question", toolCallId: "chapter-mismatch", isError: false, content: [{ text: expect.stringContaining("先不改稿") }] },
+    ])
+    return fauxAssistantMessage("等你切换到第二章后再处理。")
+  })
+  const current = await rpc(h.facade, h, "synopsis.conversation.list")
+  session = current.session
+  expect(session.chapterSequence).toBe(1)
+  const { sessionId, synopsisPath } = session
+  const outlinePath = siblingPlanningMarkdownPath(synopsisPath, "outline")!
+  const originalSynopsis = await h.workspace.readMarkdown(h.workspaceRootRef, synopsisPath)
+  const originalOutline = await h.workspace.readMarkdown(h.workspaceRootRef, outlinePath)
+  const running = chat(h, message, { interactiveQuestions: true })
+  void running.catch(() => undefined)
+  const pending = await vi.waitFor(async () => {
+    const { pendingQuestion } = await peekQuestion(h, sessionId)
+    expect(pendingQuestion).toMatchObject({ ...clarification, chapterSequence: 1 })
+    return pendingQuestion!
+  }, { timeout: 5000 })
+  expect(calls).toBe(1)
+  await answerQuestion(h, { sessionId, questionId: pending.questionId, answer: { kind: "custom", text: "先不改稿，等我切换。" } })
+  const result = await running
+  expect(result.session).toMatchObject({ sessionId, chapterSequence: 1 })
+  expect(result.appendedDraft).toBeUndefined()
+  expect(result.autoContinue).toBeUndefined()
+  expect(await h.workspace.readMarkdown(h.workspaceRootRef, synopsisPath)).toBe(originalSynopsis)
+  expect(await h.workspace.readMarkdown(h.workspaceRootRef, outlinePath)).toBe(originalOutline)
+  expect(await rpc(h.facade, h, "chapter.draft.list")).toEqual([])
+  expect(await rpc(h.facade, h, "chapter.list")).toEqual([])
+})
+
+it.each(["switch", "discuss", "custom", "gate", "stop", "manual"] as const)("resolves native focus confirmation in the same Pi turn (%s)", async outcome => {
+  const message = "切到第二章，写梗概、细纲和正文草稿。"
+  const synopsis = "# 第二章 新站台\n\n售票员把空白车票递给林棠。"
+  const outline = "# 第二章 剧情细纲\n\n- 林棠接过车票。\n- 她发现目的地被雨水浸掉。"
+  const draft = "林棠接过车票。纸面一点墨迹也没有，只有一角被雨水打透。"
+  let source: SynopsisConversationSendResult["session"]
+  let targetPath: string
+  let calls = 0
+  const switchCall = fauxToolCall("switch_focus", { chapterSequence: 2 }, { id: "switch-two" })
+  const h = await book(context => {
+    const receipts = context.messages.filter(m => m.role === "toolResult")
+    const last = receipts.at(-1)
+    const payload = last?.content[0]
+    const result = payload?.type === "text" ? (() => { try { return JSON.parse(payload.text) } catch { return undefined } })() : undefined
+    expect(context.messages.filter(m => m.role === "user" && m.content === message)).toHaveLength(1)
+    switch (++calls) {
+      case 1:
+        expectProviderFocus(context, source)
+        expect(context.messages.some(m => m.role === "system" && m.toolsAdded?.some(tool => tool.name === "switch_focus"))).toBe(true)
+        return outcome === "switch"
+          ? batch(fauxToolCall("write_file", { path: source.synopsisPath, content: synopsis }, { id: "mixed-old-write" }),
+              fauxToolCall("switch_focus", { chapterSequence: 2 }, { id: "mixed-switch" }))
+          : batch(switchCall)
+      case 2:
+        if (outcome === "switch") {
+          expect(receipts).toMatchObject([{ toolCallId: "mixed-old-write", isError: true }, { toolCallId: "mixed-switch", isError: true }])
+          return batch(switchCall)
+        }
+        expect(last).toMatchObject({ toolCallId: "switch-two", toolName: "switch_focus", isError: outcome === "gate" })
+        if (outcome === "gate") {
+          expect(result).toMatchObject({ code: "focus_switch_blocked", message: expect.stringContaining("不能进入下一章") })
+          return fauxAssistantMessage("请先发布第一章。")
+        }
+        expect(result).toMatchObject({ status: "focus_discussion", focus: { chapterSequence: 1 },
+          answer: outcome === "custom" ? { kind: "custom", text: "先讨论车票。" } : { kind: "option", optionIndex: 1 } })
+        return batch(fauxToolCall("switch_focus", { chapterSequence: 2 }, { id: "repeat-switch" }),
+          fauxToolCall("write_file", { path: source.synopsisPath, content: synopsis }, { id: "repeat-write" }))
+      case 3: {
+        if (outcome !== "switch") {
+          expect(receipts.slice(-2)).toMatchObject([{ isError: true }, { isError: true }])
+          return batch(fauxToolCall("write_file", { path: source.synopsisPath, content: synopsis }, { id: "discuss-write" }))
+        }
+        expect(last).toMatchObject({ toolCallId: "switch-two", isError: false })
+        expect(result).toMatchObject({ status: "focus_switched", fromChapterSequence: 1, targetChapterSequence: 2,
+          focus: { chapterSequence: 2, draftPath: "工作草稿/第2章.md" } })
+        targetPath = result.focus.planningPaths.synopsis
+        expect(result.focus.committedBody).toBeUndefined()
+        expect(result.focus.workingDraft).toBeUndefined()
+        const notice = providerSystemText(context).split("本章焦点资料已更新。\n").at(-1)
+        expect(readFocusPrompt(notice)).toMatchObject({ chapterSequence: 2, planningPaths: result.focus.planningPaths })
+        return batch(fauxToolCall("write_file", { path: source.synopsisPath, content: synopsis }, { id: "stale-old-write" }),
+          fauxToolCall("write_file", { path: targetPath, content: synopsis }, { id: "target-synopsis" }),
+          fauxToolCall("write_file", { path: result.focus.planningPaths.outline, content: outline }, { id: "target-outline" }),
+          fauxToolCall("write_file", { path: "工作草稿/第2章.md", content: draft }, { id: "target-draft" }))
+      }
+      case 4:
+        if (outcome !== "switch") {
+          expect(result).toMatchObject({ code: "focus_discussion_only" })
+          return fauxAssistantMessage("我们先讨论车票。")
+        }
+        expect(receipts.slice(-4)).toMatchObject([{ isError: true }, ...["target-synopsis", "target-outline", "target-draft"].map(toolCallId => ({ toolCallId, isError: false }))])
+        expect(result).toMatchObject({ chapterSequence: 2, status: "draft_written" })
+        return batch(fauxToolCall("ask_question", { purpose: "follow_up", summary: "已保存第二章的梗概、细纲和草稿。",
+          question: "接下来要检查第二章吗？", options: [{ label: "检查第二章" }] }, { id: "new-focus-follow-up" }))
+      default: throw new Error("Unexpected Pi request")
+    }
+  })
+  if (outcome !== "gate") await seedCommittedChapter(h)
+  source = (await rpc(h.facade, h, "synopsis.conversation.setFocus", { chapterSequence: 1 })).session
+  const { sessionId, synopsisPath } = source
+  const originalSynopsis = await h.workspace.readMarkdown(h.workspaceRootRef, synopsisPath)
+  const sourceOutline = siblingPlanningMarkdownPath(synopsisPath, "outline")!
+  const originalOutline = await h.workspace.readMarkdown(h.workspaceRootRef, sourceOutline)
+  const running = chat(h, message, { interactiveQuestions: true })
+  void running.catch(() => undefined)
+  const pending = await vi.waitFor(async () => {
+    const snapshot = await peekQuestion(h, sessionId)
+    expect(snapshot.pendingQuestion).toMatchObject({ chapterSequence: 1, purpose: "focus_confirmation",
+      options: [{ label: "切换焦点到第2章" }, { label: "仅讨论" }] })
+    expect(snapshot.focusedSession).toBeUndefined()
+    return snapshot.pendingQuestion!
+  }, { timeout: 5000 })
+  const answer = { sessionId, questionId: pending.questionId, answer: outcome === "custom" ? { kind: "custom", text: "先讨论车票。" }
+    : { kind: "option", optionIndex: outcome === "discuss" ? 1 : 0 } }
+  if (outcome === "stop" || outcome === "manual") {
+    if (outcome === "stop") await rpc(h.facade, h, "synopsis.conversation.discardLastUserTurn", { sessionId })
+    else await rpc(h.facade, h, "synopsis.conversation.setFocus", { chapterSequence: 2 })
+    await running.catch(() => undefined)
+    await expect(answerQuestion(h, answer)).rejects.toThrow("已失效")
+    expect((await rpc(h.facade, h, "synopsis.conversation.list")).session.chapterSequence).toBe(outcome === "manual" ? 2 : 1)
+    expect(calls).toBe(1)
+    return
+  }
+  await answerQuestion(h, answer)
+  if (outcome === "switch") {
+    const followUp = await vi.waitFor(async () => {
+      const snapshot = await peekQuestion(h, sessionId)
+      expect(snapshot.focusedSession).toMatchObject({ sessionId, chapterSequence: 2, synopsisPath: targetPath })
+      expect(snapshot.pendingQuestion).toMatchObject({ chapterSequence: 2, purpose: "follow_up" })
+      return snapshot.pendingQuestion!
+    }, { timeout: 5000 })
+    await expect(answerQuestion(h, answer)).rejects.toThrow("已失效")
+    await answerQuestion(h, { sessionId, questionId: followUp.questionId, answer: { kind: "skip" } })
+  }
+  const result = await running
+  expect(result.session).toMatchObject({ sessionId, chapterSequence: outcome === "switch" ? 2 : 1 })
+  expect(result.autoContinue).toBeUndefined()
+  expect(await h.workspace.readMarkdown(h.workspaceRootRef, synopsisPath)).toBe(originalSynopsis)
+  expect(await h.workspace.readMarkdown(h.workspaceRootRef, sourceOutline)).toBe(originalOutline)
+  if (outcome === "switch") {
+    expect(result.appendedDraft?.draftVersionId).toBeDefined()
+    expect(result.session.draftVersionId).toBe(result.appendedDraft?.draftVersionId)
+    expect(await h.workspace.readMarkdown(h.workspaceRootRef, targetPath!)).toBe(synopsis)
+    expect(await h.workspace.readMarkdown(h.workspaceRootRef, siblingPlanningMarkdownPath(targetPath!, "outline")!)).toBe(outline)
+    expect(await rpc(h.facade, h, "chapter.draft.list")).toMatchObject([{ chapterSequence: 2, proposedBody: expect.stringContaining(draft) }])
+  } else {
+    expect(result.appendedDraft).toBeUndefined()
+    expect(await rpc(h.facade, h, "chapter.draft.list")).toEqual([])
+  }
+})
+
+it("binds publication to the new chapter and version after an approved native focus switch", async () => {
+  const message = "切换到第二章，写好三份材料，并发布正文。"
+  const draftBody = "站台只亮着一盏灯。林棠走到灯下，把车票翻到背面。"
+  let calls = 0
+  let candidate: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
+  const h = await book(context => {
+    expect(context.messages.filter(item => item.role === "user" && item.content === message)).toHaveLength(1)
+    const receipts = context.messages.filter(item => item.role === "toolResult")
+    const last = receipts.at(-1)
+    const json = last?.content[0]
+    const result = json?.type === "text" ? JSON.parse(json.text) : undefined
+    switch (++calls) {
+      case 1: return piCall("switch_focus", { chapterSequence: 2 })
+      case 2:
+        expect(result).toMatchObject({ status: "focus_switched", focus: { chapterSequence: 2 } })
+        return batch(
+          fauxToolCall("write_file", { path: result.focus.planningPaths.synopsis, content: "# 第二章\n\n林棠在站台发现车票背面的地址。" }),
+          fauxToolCall("write_file", { path: result.focus.planningPaths.outline, content: "# 第二章细纲\n\n- 林棠走到灯下。\n- 她读到地址。" }),
+          fauxToolCall("write_file", { path: result.focus.draftPath, content: draftBody }),
+        )
+      case 3:
+        expect(receipts.slice(-3)).toMatchObject([{ isError: false }, { isError: false }, { isError: false }])
+        expect(result).toMatchObject({ chapterSequence: 2, status: "draft_written" })
+        candidate = result.result
+        return piCall("publish_draft", { action: "describe" })
+      case 4:
+        expect(result).toMatchObject({ chapterSequence: 2, drafts: [{ revisionTaskId: candidate.revisionTaskId, draftVersionId: candidate.draftVersionId }] })
+        return batch(fauxToolCall("publish_draft", { action: "invoke", arguments: JSON.stringify({
+          revisionTaskId: candidate.revisionTaskId, draftVersionId: candidate.draftVersionId,
+        }) }, { id: "publish-after-switch" }))
+      case 5:
+        expect(last).toMatchObject({ toolCallId: "publish-after-switch", isError: false })
+        expect(result).toMatchObject({ chapterSequence: 2, status: "publication_submitted",
+          result: { status: "completed", draftVersionId: candidate.draftVersionId, nextFocusSequence: 3 } })
+        return piCall("ask_question", { purpose: "follow_up", summary: "第二章已入库。", question: "接下来要讨论第三章吗？", options: [{ label: "讨论第三章" }] })
+      default: throw new Error("Unexpected Pi request")
+    }
+  })
+  await seedCommittedChapter(h)
+  const { session: { sessionId } } = await rpc(h.facade, h, "synopsis.conversation.setFocus", { chapterSequence: 1 })
+  const first = await rpc<Array<{ chapterId: string; sequence: number; publishPath: string }>>(h.facade, h, "chapter.list")
+  const firstBody = await h.workspace.readMarkdown(h.workspaceRootRef, first[0]!.publishPath)
+  const running = chat(h, message, { interactiveQuestions: true, presentation: { minimumWordCount: 1, maximumWordCount: 300 } })
+  void running.catch(() => undefined)
+  const decision = (purpose: string, chapterSequence: number) => vi.waitFor(async () => {
+    const snapshot = await peekQuestion(h, sessionId)
+    expect(snapshot.pendingQuestion).toMatchObject({ purpose, chapterSequence })
+    if (chapterSequence > 1) expect(snapshot.focusedSession).toMatchObject({ sessionId, chapterSequence })
+    return snapshot.pendingQuestion!
+  }, { timeout: 5000 })
+  const switchCard = await decision("focus_confirmation", 1)
+  await answerQuestion(h, { sessionId, questionId: switchCard.questionId, answer: { kind: "option", optionIndex: 0 } })
+  const publishCard = await decision("publish_confirmation", 2)
+  expect(publishCard.question).toContain(candidate!.draftLabel)
+  expect(await rpc(h.facade, h, "chapter.list")).toHaveLength(1)
+  await answerQuestion(h, { sessionId, questionId: publishCard.questionId, answer: { kind: "option", optionIndex: 0 } })
+  const followUp = await decision("follow_up", 3)
+  await answerQuestion(h, { sessionId, questionId: followUp.questionId, answer: { kind: "skip" } })
+  const result = await running
+  expect(result.session).toMatchObject({ sessionId, chapterSequence: 3 })
+  expect(result.session.draftVersionId).toBeUndefined()
+  expect(result.appendedDraft).toBeUndefined()
+  const published = await rpc<typeof first>(h.facade, h, "chapter.list")
+  expect(published).toMatchObject([{ chapterId: first[0]!.chapterId, sequence: 1 }, { chapterId: candidate!.chapterId, sequence: 2 }])
+  expect(await h.workspace.readMarkdown(h.workspaceRootRef, first[0]!.publishPath)).toBe(firstBody)
+  expect(await h.workspace.readMarkdown(h.workspaceRootRef, published[1]!.publishPath)).toContain(draftBody)
+}, 30_000)
+
+it("refreshes the focus and planning paths for the next Pi request after renaming the chapter", async () => {
+  const title = "无人认领的车票"
+  let original: SynopsisConversationSendResult["session"]
+  let newPath: string
+  let calls = 0
+  const h = await book(context => {
+    const receipts = context.messages.filter(m => m.role === "toolResult")
+    switch (++calls) {
+      case 1:
+        expectProviderFocus(context, original)
+        return piCall("rename_chapter", { action: "describe" })
+      case 2:
+        return piCall("rename_chapter", { action: "invoke", arguments: JSON.stringify({ title }) })
+      case 3: {
+        const block = receipts.at(-1)?.content[0]
+        if (block?.type !== "text") throw new Error("Missing rename receipt")
+        const renamed = JSON.parse(block.text)
+        expect(renamed).toMatchObject({ status: "chapter_renamed", result: { chapterSequence: 1, title } })
+        newPath = renamed.result.synopsisPath
+        const notice = providerSystemText(context).split("本章焦点资料已更新。\n").at(-1)
+        expect(readFocusPrompt(notice)).toMatchObject({ chapterSequence: 1, heading: title,
+          planningPaths: { synopsis: newPath, outline: siblingPlanningMarkdownPath(newPath, "outline") } })
+        return batch(fauxToolCall("write_file", { path: newPath, content: `# ${title}\n\n售票员收起了没人认领的车票。` }, { id: "write-renamed-synopsis" }))
+      }
+      case 4:
+        expect(receipts.at(-1)).toMatchObject({ toolCallId: "write-renamed-synopsis", isError: false })
+        return fauxAssistantMessage("已改名并更新梗概。")
+      default: throw new Error("Host continued an ended Pi turn")
+    }
+  })
+  original = (await rpc(h.facade, h, "synopsis.conversation.list")).session
+  const result = await chat(h, `把当前章改名为《${title}》，然后更新梗概。`)
+  expect(calls).toBe(4)
+  expect(result.session).toMatchObject({ chapterSequence: 1, title, synopsisPath: newPath! })
+  expect(await h.workspace.readMarkdown(h.workspaceRootRef, newPath!)).toContain("售票员收起了没人认领的车票")
+  await missing(h, original.synopsisPath)
+})
+
 it.each(["publish", "volume-end", "discuss", "custom", "stop"] as const)("binds the live publication decision to the original Pi call (%s)", async outcome => {
   const confirmed = outcome === "publish" || outcome === "volume-end"
   const secondSynopsis = "# 第二章 接续\n\n灯熄灭后，售票员拿起那张无人认领的车票。"
@@ -176,18 +464,25 @@ it.each(["publish", "volume-end", "discuss", "custom", "stop"] as const)("binds 
   let nextOutlinePath = ""
   let originalSynopsisPath = ""
   let calls = 0
+  let firstFocus: SynopsisConversationSendResult["session"]
+  let nextFocus: SynopsisConversationSendResult["session"]
   let draft: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
   const h = await book(context => {
     const receipts = context.messages.filter(message => message.role === "toolResult")
     if (++calls === 1) return batch(fauxToolCall("write_file", { path: "工作草稿/第1章.md", content: body }, { id: "draft" }))
     if (calls === 2) return fauxAssistantMessage("已保存第一章草稿。")
     if (calls === 3) {
+      expectProviderFocus(context, firstFocus)
+      expect(providerSystemText(context)).toContain("先核对目标章节与当前焦点，再调用原生 publish_draft 的 describe")
       expect(context.messages.some(message => message.role === "system" && message.toolsAdded?.some(tool => tool.name === "publish_draft"))).toBe(true)
       return batch(fauxToolCall("publish_draft", { action: "describe" }, { id: "versions" }))
     }
     if (calls === 4) {
+      expectProviderFocus(context, firstFocus)
       const description = receipts.at(-1)?.content[0]
-      expect(description?.type === "text" && JSON.parse(description.text)).toMatchObject({ drafts: [expect.objectContaining({ draftVersionId: draft.draftVersionId })] })
+      expect(description?.type === "text" && JSON.parse(description.text)).toMatchObject({ chapterSequence: 1,
+        writingGuide: expect.stringContaining("只有作者点选「发布正文」才授权提交该版本"),
+        drafts: [expect.objectContaining({ heading: firstFocus.title, revisionTaskId: draft.revisionTaskId, draftVersionId: draft.draftVersionId })] })
       return batch(fauxToolCall("publish_draft", { action: "invoke", arguments: JSON.stringify({ revisionTaskId: draft.revisionTaskId, draftVersionId: draft.draftVersionId }) }, { id: "publication" }))
     }
     if (calls === 5) {
@@ -211,20 +506,25 @@ it.each(["publish", "volume-end", "discuss", "custom", "stop"] as const)("binds 
     }
     if (calls === 7) {
       expect(outcome).toBe("publish")
-      expect(JSON.stringify(context.messages)).toContain("工作草稿/第2章.md")
+      expectProviderFocus(context, nextFocus)
       return batch(
         fauxToolCall("write_file", { path: nextSynopsisPath, content: secondSynopsis }, { id: "next-synopsis" }),
         fauxToolCall("write_file", { path: nextOutlinePath, content: secondOutline }, { id: "next-outline" }),
         fauxToolCall("write_file", { path: "工作草稿/第2章.md", content: secondDraft }, { id: "next-draft" }),
+        fauxToolCall("write_file", { path: originalSynopsisPath, content: secondSynopsis }, { id: "wrong-chapter-path" }),
       )
     }
     expect(calls).toBe(8)
-    expect(receipts.slice(-3)).toMatchObject(["next-synopsis", "next-outline", "next-draft"].map(toolCallId => ({ toolCallId, isError: false })))
+    expect(receipts.slice(-4)).toMatchObject([
+      ...["next-synopsis", "next-outline", "next-draft"].map(toolCallId => ({ toolCallId, isError: false })),
+      { toolCallId: "wrong-chapter-path", isError: true, content: [{ text: expect.stringContaining("file_not_allowed") }] },
+    ])
     return fauxAssistantMessage("已保存第二章三份材料。")
   })
   const saved = await chat(h, "请保存第一章草稿。", { presentation: { minimumWordCount: 1, maximumWordCount: 300 } })
   expect(saved.appendedDraft).toBeDefined()
   draft = saved.appendedDraft!
+  firstFocus = saved.session
   const { sessionId } = saved.session
   originalSynopsisPath = saved.session.synopsisPath
   const originalOutlinePath = siblingPlanningMarkdownPath(originalSynopsisPath, "outline")!
@@ -269,6 +569,7 @@ it.each(["publish", "volume-end", "discuss", "custom", "stop"] as const)("binds 
     expect(result.session).toMatchObject({ sessionId, chapterSequence: expectedFocus })
     expect((await rpc(h.facade, h, "synopsis.conversation.list")).session.chapterSequence).toBe(expectedFocus)
     if (outcome === "publish") {
+      nextFocus = result.session
       nextSynopsisPath = result.session.synopsisPath
       nextOutlinePath = siblingPlanningMarkdownPath(nextSynopsisPath, "outline")!
       expect(result.session.draftVersionId).toBeUndefined()

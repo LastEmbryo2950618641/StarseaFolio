@@ -1310,7 +1310,7 @@ function AuthorQuestionCard({ cardRef, question, onAnswer }: Readonly<{
         {showCustom && <button type="submit" disabled={submitting || !displayText}>{submitting ? "提交中…" : "提交回答"}</button>}
         {hasOptions && <button type="button" disabled={submitting} aria-expanded={showCustom} aria-controls={`${customId}-field`}
           onClick={() => setCustomOpen(open => !open)}>{showCustom ? "收起自填" : "自己填写"}</button>}
-        {question.purpose !== "publish_confirmation" && <button type="button" disabled={submitting} onClick={() => { void submit({ kind: "skip" }) }}>
+        {question.purpose !== "publish_confirmation" && question.purpose !== "focus_confirmation" && <button type="button" disabled={submitting} onClick={() => { void submit({ kind: "skip" }) }}>
           {question.purpose === "follow_up" ? "暂不继续" : "跳过这题"}
         </button>}
       </div>

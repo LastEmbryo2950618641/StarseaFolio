@@ -1821,6 +1821,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
     setError(undefined)
     let pollStopped = false
     let observedRunningStream = false
+    let shownFocus: SynopsisConversationStreamSnapshot["focusedSession"]
     const pollStream = async (): Promise<void> => {
       while (!pollStopped) {
         try {
@@ -1836,6 +1837,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
             waitTimeoutMs: 15_000,
             onWaitTimeout: async () => "abandon",
           })
+          if (pollStopped || documentProjectRef.current !== project.projectId) return
           // Ignore idle until send() begins the hub; ignore stale completed/failed
           // leftovers from the previous turn until this send has been observed as running.
           if (peek.status === "idle") {
@@ -1860,7 +1862,15 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
             // staging search updates still reach the stream bubble.
           } else {
             observedRunningStream = true
+            const focused = peek.focusedSession
+            const newFocus = focused !== undefined && focused.projectId === project.projectId && focused.sessionId === peek.sessionId
+              && (shownFocus?.chapterSequence !== focused.chapterSequence || shownFocus.updatedAtMs !== focused.updatedAtMs)
+            if (newFocus) shownFocus = focused
             startTransition(() => {
+              if (newFocus) {
+                setSynopsisConversation(current => current.session?.sessionId === focused.sessionId
+                  ? { ...current, session: focused } : current)
+              }
               setSynopsisStream((previous) => {
                 if (previous !== undefined && synopsisStreamPeekUnchanged(previous, peek)) return previous
                 return peek
@@ -1868,6 +1878,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
               if (peek.usage !== undefined) setSynopsisUsage(peek.usage)
               if (peek.budgetAdvisory !== undefined) setSynopsisBudgetWarning(peek.budgetAdvisory)
             })
+            if (newFocus) void refreshWorkspace().catch(() => undefined)
           }
         } catch {
           // Peek is best-effort while the model streams.
