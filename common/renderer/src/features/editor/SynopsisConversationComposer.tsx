@@ -556,6 +556,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
                           discussPhase={pendingQuestion ? "idle" : discussPhase}
                           compacting={compacting}
                           chapterIngest={chapterIngest}
+                          networkRetry={props.stream?.networkRetry}
                           {...(props.onOpenSettingsLineage === undefined
                             ? {}
                             : { onOpenSettingsLineage: props.onOpenSettingsLineage })}
@@ -1454,6 +1455,23 @@ const CreationDeskMessage = memo(function CreationDeskMessage(props: Readonly<{
   </article>
 })
 
+function useRetryCountdown(retryAtMs: number | undefined): string | undefined {
+  const [, setNow] = useState(0)
+  useEffect(() => {
+    if (retryAtMs === undefined || retryAtMs <= Date.now()) return
+    const timer = window.setInterval(() => {
+      const now = Date.now()
+      setNow(now)
+      if (now >= retryAtMs) window.clearInterval(timer)
+    }, 250)
+    return () => window.clearInterval(timer)
+  }, [retryAtMs])
+  if (retryAtMs === undefined) return undefined
+  const seconds = Math.ceil((retryAtMs - Date.now()) / 1000)
+  if (seconds <= 0) return undefined
+  return seconds >= 60 ? `${String(Math.floor(seconds / 60))}分${String(seconds % 60).padStart(2, "0")}秒` : `${String(seconds)}秒`
+}
+
 const PROCESS_SEGMENT_KINDS = new Set(["thinking", "searching", "running", "editing"])
 
 /** Closed by default; mount heavy children only after the user opens the panel. */
@@ -1482,6 +1500,7 @@ const AgentStructuredBody = memo(function AgentStructuredBody({
   discussPhase = "idle",
   compacting = false,
   chapterIngest,
+  networkRetry,
   onOpenSettingsLineage,
 }: Readonly<{
   segments: readonly AgentTimelineSegment[]
@@ -1489,6 +1508,7 @@ const AgentStructuredBody = memo(function AgentStructuredBody({
   discussPhase?: DiscussBusyPhase
   compacting?: boolean
   chapterIngest?: ChapterIngestActivity | undefined
+  networkRetry?: SynopsisConversationStreamSnapshot["networkRetry"]
   onOpenSettingsLineage?(): void
 }>): React.JSX.Element {
   const processSegments = segments.filter((segment) => PROCESS_SEGMENT_KINDS.has(segment.kind))
@@ -1501,10 +1521,11 @@ const AgentStructuredBody = memo(function AgentStructuredBody({
     return index
   })()
   const processSummary = summarizeAgentProcess(processSegments, { compacting, chapterIngest })
+  const retryCountdown = useRetryCountdown(networkRetry?.phase === "waiting" ? networkRetry.retryAtMs : undefined)
   const backgroundActive = compacting || chapterIngest !== undefined
   const thinkingLive = streaming && discussPhase === "generating" && !backgroundActive
   const processActive = processSummary.active || backgroundActive || thinkingLive
-  const showProcessPanel = processSegments.length > 0 || processActive
+  const showProcessPanel = processSegments.length > 0 || processActive || networkRetry !== undefined
   const showThinkingPlaceholder = thinkingLive && lastThinkingIndex < 0
   const waitingForReply = streaming && discussPhase === "generating"
   const replyWaitLabel = backgroundActive && segments.length === 0
@@ -1518,6 +1539,12 @@ const AgentStructuredBody = memo(function AgentStructuredBody({
           summary={<>
             <ChevronRight size={14} aria-hidden="true" />
             <span className="agent-stream-activity-title">思考与工具</span>
+            {compacting ? <span className="agent-stream-activity-meta" role="status" data-testid="context-compaction-status">上下文压缩中</span> : null}
+            {networkRetry === undefined ? null : <span className="agent-stream-activity-meta" role="status" data-testid="network-retry-status">
+              {networkRetry.phase === "exhausted"
+                ? `网络重试已达上限 ${String(networkRetry.retryCount)}/${String(networkRetry.maxRetries)}`
+                : `网络重试 ${String(networkRetry.retryCount)}/${String(networkRetry.maxRetries)}${retryCountdown === undefined ? " · 正在等待响应" : ` · ${retryCountdown}后重试`}`}
+            </span>}
             {processSummary.meta.length > 0
               ? <span className="agent-stream-activity-meta">{processSummary.meta}</span>
               : null}

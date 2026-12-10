@@ -341,11 +341,18 @@ export function buildContextBudgetContent(input: {
 }
 
 export async function foldContextMessages(input: {
-  model: AIModelPort
+  model: Pick<AIModelPort, "compressContext">
   messages: readonly VisibleModelContextMessage[]
   currentTurnId: string
   windowTokens: number
   targetRatio: number
+  /** Request content outside the foldable projection, such as Pi's live tool batch. */
+  fixedInputTokens?: number
+  /** Bound the auxiliary work at a single Pi request boundary. */
+  maxFolds?: number
+  /** Keep groups intact and keep only summaries that actually reduce the request. */
+  requireReduction?: boolean
+  sourceMessageIds?: (message: VisibleModelContextMessage) => readonly string[]
   businessStage?: "ingestion"
   observedInputTokens?: number
   foldNotice?: string
@@ -363,29 +370,29 @@ export async function foldContextMessages(input: {
   const hiddenMessageIds: string[] = []
   const foldMessages: ContextFoldMessageDraft[] = []
   let foldsApplied = 0
+  const newSummaryIds = new Set<string>()
   const targetTokens = Math.max(1, Math.floor(input.windowTokens * input.targetRatio))
   const limit = compressLimitTokens(input.windowTokens)
-  const baselineLocal = totalMessageTokens(messages)
+  const fixedInputTokens = input.fixedInputTokens ?? 0
+  const baselineLocal = totalMessageTokens(messages) + fixedInputTokens
   const outgoingEstimate = (): number => {
-    const local = totalMessageTokens(messages)
+    const local = totalMessageTokens(messages) + fixedInputTokens
     if (input.observedInputTokens === undefined || baselineLocal <= 0) return local
-    return Math.max(0, Math.ceil(input.observedInputTokens * (local / Math.max(1, baselineLocal))))
+    return Math.max(0, Math.ceil(input.observedInputTokens * (local / baselineLocal)))
   }
 
-  for (let round = 0; round < 32; round += 1) {
+  for (let round = 0; round < (input.maxFolds ?? 32); round += 1) {
     input.signal?.throwIfAborted()
     if (outgoingEstimate() <= targetTokens) break
     const foldable = listFoldableMessages(messages, input.currentTurnId)
+      .filter(message => !input.sourceMessageIds || !newSummaryIds.has(message.messageId))
     if (foldable.length === 0) break
 
-    let chunk = selectOldestHalfByTokens(foldable)
-    const shrunk = shrinkChunkToCompressLimit(chunk, limit)
-    chunk = shrunk.messages
+    const candidates = input.requireReduction ? foldable.filter(message => messageTokens(message) <= limit) : selectOldestHalfByTokens(foldable)
+    const { messages: chunk, truncatedContent } = shrinkChunkToCompressLimit(candidates, limit)
     if (chunk.length === 0) break
 
-    const texts = shrunk.truncatedContent === undefined
-      ? chunk.map((message) => message.content)
-      : [shrunk.truncatedContent]
+    const texts = truncatedContent === undefined ? chunk.map(message => message.content) : [truncatedContent]
     if (input.model.compressContext === undefined) {
       throw new Error("当前模型未实现上下文分段折叠（compressContext）")
     }
@@ -394,11 +401,13 @@ export async function foldContextMessages(input: {
       ...(input.businessStage === undefined ? {} : { businessStage: input.businessStage }),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
+    input.signal?.throwIfAborted()
     const foldedIds = chunk.map((message) => message.messageId)
+    const sourceIds = input.sourceMessageIds === undefined ? foldedIds : chunk.flatMap(input.sourceMessageIds)
     const foldContent = buildFoldSummaryContent({
       summary: compressed.summary,
-      foldedMessageCount: foldedIds.length,
-      foldedMessageIds: foldedIds,
+      foldedMessageCount: sourceIds.length,
+      foldedMessageIds: sourceIds,
       ...(input.foldNotice === undefined ? {} : { notice: input.foldNotice }),
     })
     const foldDraft: ContextFoldMessageDraft = {
@@ -406,6 +415,7 @@ export async function foldContextMessages(input: {
       kind: "phase_instruction",
       content: foldContent,
     }
+    if (input.requireReduction && estimateModelMessageTokens(foldContent) >= totalMessageTokens(chunk)) break
     foldMessages.push(foldDraft)
     const hideSet = new Set(foldedIds)
     const maxSequence = messages.reduce((max, message) => Math.max(max, message.sequence), 0)
@@ -417,6 +427,7 @@ export async function foldContextMessages(input: {
       turnId: input.currentTurnId,
       content: foldContent,
     }
+    newSummaryIds.add(foldVisible.messageId)
     messages = [
       ...messages.filter((message) => !hideSet.has(message.messageId)),
       foldVisible,
@@ -427,7 +438,7 @@ export async function foldContextMessages(input: {
 
   const estimatedInputTokens = input.observedInputTokens === undefined || baselineLocal <= 0
     ? undefined
-    : Math.max(0, Math.ceil(input.observedInputTokens * (totalMessageTokens(messages) / baselineLocal)))
+    : outgoingEstimate()
 
   if (
     outgoingEstimate() > input.windowTokens

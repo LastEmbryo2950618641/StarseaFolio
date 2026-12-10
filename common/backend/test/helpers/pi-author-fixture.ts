@@ -4,11 +4,15 @@ import { FakeAiModelAdapter } from "../../src/infrastructure/models/fake-ai-mode
 
 // Only the provider's replies are scripted. Pi serializes the requests, runs the actual
 // Worldseed tools and schedules every subsequent model turn. Nothing here writes a file.
-export function piAuthorFixture(respond: FauxResponseFactory): AIModelPort {
-  const provider = createFauxCore({ tokensPerSecond: 0 })
+export function piAuthorFixture(respond: FauxResponseFactory, options?: {
+  contextWindow: number
+  compressContext: NonNullable<AIModelPort["compressContext"]>
+}): AIModelPort {
+  const provider = createFauxCore({ tokensPerSecond: 0, ...(options ? { models: [{ id: "faux-creative", contextWindow: options.contextWindow }] } : {}) })
   const business = new FakeAiModelAdapter()
   return {
     info: business.info,
+    ...(options ? { compressContext: options.compressContext } : {}),
     authorModel: { model: provider.getModel(), thinkingLevel: "off", streamFn(model, context, options) {
       provider.appendResponses([respond])
       return provider.streamSimple(model, context, options)

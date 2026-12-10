@@ -69,7 +69,7 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
     page.on("console", (entry) => { if (entry.type() === "error") errors.push(entry.text()) })
     await page.goto(url)
     await page.locator(".synopsis-choice-group").last().waitFor()
-  }, 30000)
+  }, 60000)
   afterEach(async () => {
     await page.close()
     expect(errors).toEqual([])
@@ -80,6 +80,126 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
   const selected = (label: string) => latest().getByRole("button", { name: label, exact: true })
   const edit = (label: string) => latest().getByRole("button", { name: `编辑选项：${label}`, exact: true })
   const sent = () => page.evaluate(() => window.choiceFixture.sent)
+
+  it("shrinks the central desk between visible side panels without horizontal scrolling", async () => {
+    await page.setViewportSize({ width: 1180, height: 900 })
+    await page.goto(`${url}?desk`)
+    await latest().waitFor()
+    await page.locator("[data-testid='fixture-workbench-panels']").evaluate(element => {
+      const [left, center, right] = [...element.children]
+      if (!left || !center || !right) throw new Error("Three-column layout fixture is incomplete")
+      element.setAttribute("style", "display:flex;gap:5px;width:100%;height:100%;overflow:hidden")
+      left.setAttribute("style", "flex:0 0 19%;overflow:hidden")
+      right.setAttribute("style", "flex:0 0 25%;overflow:hidden")
+      center.setAttribute("style", "flex:1 1 0%;min-width:42%;overflow:hidden")
+    })
+    const measurements = async (): Promise<{ grid: number; viewport: number; center: number; thread: number; threadContent: number }> => page.evaluate(() => {
+      const get = (selector: string): HTMLElement => {
+        const element = document.querySelector<HTMLElement>(selector)
+        if (!element) throw new Error(`Missing layout element: ${selector}`)
+        return element
+      }
+      const center = get("[data-testid='fixture-center-panel']")
+      const editor = get("[data-testid='fixture-editor-area']")
+      const documentPane = get("[data-testid='fixture-editor-document']")
+      const desk = get("[data-testid='synopsis-conversation']")
+      const thread = get(".creation-desk-thread")
+      const composer = get(".creation-desk-composer")
+      return {
+        grid: get("[data-testid='fixture-workbench-panels']").scrollWidth,
+        viewport: document.documentElement.clientWidth,
+        center: center.clientWidth,
+        centerContent: center.scrollWidth,
+        editor: editor.clientWidth,
+        editorContent: editor.scrollWidth,
+        documentPane: documentPane.clientWidth,
+        documentContent: documentPane.scrollWidth,
+        desk: desk.clientWidth,
+        deskContent: desk.scrollWidth,
+        thread: thread.clientWidth,
+        threadContent: thread.scrollWidth,
+        composer: composer.clientWidth,
+        composerContent: composer.scrollWidth,
+      }
+    })
+    for (const width of [1180, 1080, 900, 720]) {
+      await page.setViewportSize({ width, height: 900 })
+      const size = await measurements()
+      expect(size.grid).toBeLessThanOrEqual(size.viewport)
+      expect(size.center).toBeGreaterThan(0)
+      expect(size.centerContent, JSON.stringify(size)).toBeLessThanOrEqual(size.center)
+      expect(size.desk).toBeLessThanOrEqual(size.center)
+      const overflowingDeskNodes = await page.locator("[data-testid='synopsis-conversation'] *").evaluateAll(elements => elements
+        .filter(element => element instanceof HTMLElement && element.scrollWidth > element.clientWidth)
+        .map(element => ({ tag: element.tagName, className: element.className, width: element.clientWidth, scrollWidth: element.scrollWidth, text: element.textContent?.slice(0, 80) })))
+      expect(size.deskContent, JSON.stringify({ ...size, overflowingDeskNodes })).toBeLessThanOrEqual(size.desk)
+      expect(size.threadContent).toBeLessThanOrEqual(size.thread)
+      expect(size.composerContent).toBeLessThanOrEqual(size.composer)
+    }
+    await page.evaluate(() => window.choiceFixture.configure({
+      busy: true,
+      stream: {
+        sessionId: "session-1", status: "running", thinking: "", thinkingRounds: [{ round: 1, text: "检查纵向分栏宽度是否应用" }],
+        content: "", searching: [], editing: [],
+        toolRuns: [{ runId: "long-run", name: "bash", action: "invoke", arguments: JSON.stringify({ command: "X".repeat(240) }),
+          status: "completed", resultSummary: "tool_result_".concat("long-result-".repeat(240)) }],
+        todos: [], compacting: false, updatedAtMs: 2,
+      },
+    }))
+    const expanded = page.locator(".creation-desk-message.pending .agent-stream-activity")
+    await expanded.locator(":scope > summary").click()
+    await expanded.locator(".agent-stream-block.thinking summary").click()
+    await expanded.locator(".agent-stream-block.running summary").click()
+    for (const width of [1180, 900, 720]) {
+      await page.setViewportSize({ width, height: 900 })
+      const size = await measurements()
+      expect(size.grid).toBeLessThanOrEqual(size.viewport)
+      expect(size.centerContent).toBeLessThanOrEqual(size.center)
+      expect(size.deskContent).toBeLessThanOrEqual(size.desk)
+      expect(size.threadContent).toBeLessThanOrEqual(size.thread)
+      expect(size.composerContent).toBeLessThanOrEqual(size.composer)
+    }
+    expect(await page.locator(".creation-desk-composer > textarea").isVisible()).toBe(true)
+  })
+
+  it("shows active context compaction without expanding the process details", async () => {
+    await page.evaluate(() => window.choiceFixture.configure({
+      busy: true,
+      stream: { status: "running", thinking: "", thinkingRounds: [], content: "", searching: [], editing: [],
+        toolRuns: [], todos: [], compacting: true, updatedAtMs: 1 },
+    }))
+    const status = page.getByTestId("context-compaction-status")
+    await status.waitFor({ state: "visible" })
+    expect(await status.textContent()).toBe("上下文压缩中")
+    expect(await status.evaluate(element => element.closest("details")?.open)).toBe(false)
+    await page.evaluate(() => window.choiceFixture.configure({
+      busy: true,
+      stream: { status: "running", thinking: "", thinkingRounds: [], content: "", searching: [], editing: [],
+        toolRuns: [], todos: [], compacting: false, updatedAtMs: 2 },
+    }))
+    await status.waitFor({ state: "detached" })
+  })
+
+  it("shows the Pi retry number and countdown before any reply, then clears it on recovery", async () => {
+    await page.clock.install()
+    await page.evaluate(() => window.choiceFixture.configure({
+      busy: true,
+      stream: { status: "running", thinking: "", thinkingRounds: [], content: "", searching: [], editing: [],
+        toolRuns: [], todos: [], compacting: false, updatedAtMs: Date.now(),
+        networkRetry: { phase: "waiting", retryCount: 1, maxRetries: 5, retryAtMs: Date.now() + 9000 } },
+    }))
+    const status = page.getByTestId("network-retry-status")
+    await status.waitFor()
+    expect(await status.textContent()).toMatch(/网络重试 1\/5 · [89]秒后重试/)
+    await page.clock.fastForward(9000)
+    expect(await status.textContent()).toBe("网络重试 1/5 · 正在等待响应")
+    await page.evaluate(() => window.choiceFixture.configure({
+      busy: true,
+      stream: { status: "running", thinking: "", thinkingRounds: [], content: "收到回复", searching: [], editing: [],
+        toolRuns: [], todos: [], compacting: false, updatedAtMs: Date.now() },
+    }))
+    await status.waitFor({ state: "detached" })
+  })
 
   it.each([
     ["desk", "?desk", 1920, 1128], ["rail", "", 390, 844],

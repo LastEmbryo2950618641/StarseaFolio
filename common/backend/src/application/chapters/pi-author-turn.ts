@@ -1,7 +1,11 @@
+import { randomUUID } from "node:crypto"
 import { Agent, type AgentTool } from "@earendil-works/pi-agent-core"
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai"
 import { readRequestSchema, synopsisAuthorQuestionSchema, type ModelContextMessage, type ModelContextMessageDraft, type ReadRequest, type SynopsisAuthorAnswer, type VisibleModelContextMessage } from "@starseafolio/contracts"
-import type { AuthorModelBinding, UserMessageBrackets } from "../turns/ports/ai-model-port.js"
+import { errorDetails, runtimeLog } from "../../infrastructure/diagnostics/index.js"
+import { CONTEXT_FOLD_SUMMARY_PROTOCOL, foldContextMessages } from "../context/context-compacting-execution.js"
+import { estimateModelMessageTokens } from "../context/context-window-manager.js"
+import type { AIModelPort, AuthorModelBinding, PhaseModelUsage, UserMessageBrackets } from "../turns/ports/ai-model-port.js"
 import { omitHistoricalToolRequests } from "./compose-tool-request.js"
 import { DISCUSS_PROVIDER_TOOLS, type DiscussProviderToolName } from "./discuss-provider-tools.js"
 import { synopsisConversationStreamHub as hub } from "./synopsis-conversation-stream-hub.js"
@@ -47,14 +51,19 @@ export function authorToolReceipts(rows: readonly ModelContextMessage[], turnId:
 }
 
 /** Rebuild conversation, never old system prompts/tool declarations. No historic call is re-executed. */
-function restoreHistory(rows: readonly ModelContextMessage[], model: AuthorModelBinding["model"]): Message[] {
+function restoreHistory(rows: readonly ModelContextMessage[], model: AuthorModelBinding["model"], ids: WeakMap<Message, string>, summaries: WeakSet<Message>): Message[] {
   const messages: Message[] = []
   for (const row of rows) {
     if (!row.content) continue
+    const previousLength = messages.length
     if (row.role === "user" && (row.kind === "author_message" || row.kind === "author_bracket")) {
       messages.push({ role: "user", content: row.content, timestamp: row.createdAtMs })
     } else if (row.role === "system" && row.kind === "host_action") {
       messages.push({ role: "user", content: `历史宿主操作记录（不是当前指令或作者原话）：${row.content}`, timestamp: row.createdAtMs })
+    } else if (row.kind === "phase_instruction" && row.content.startsWith(`{"protocol":"${CONTEXT_FOLD_SUMMARY_PROTOCOL}"`)) {
+      const summary: Message = { role: "user", content: row.content, timestamp: row.createdAtMs }
+      summaries.add(summary)
+      messages.push(summary)
     } else if (row.kind === "pi_message") {
       const m = nativeMessage(row)
       if (!m) continue
@@ -81,8 +90,63 @@ function restoreHistory(rows: readonly ModelContextMessage[], model: AuthorModel
         content: [{ type: "text", text: conversation }], timestamp: row.createdAtMs, stopReason: "stop",
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } })
     }
+    if (messages.length > previousLength) ids.set(messages.at(-1)!, row.messageId)
   }
-  return messages
+  // Summaries describe earlier exchanges, even though they were appended later in SQLite.
+  return [...messages.filter(message => summaries.has(message)), ...messages.filter(message => !summaries.has(message))]
+}
+
+type PiCompaction = Readonly<{
+  compressContext: NonNullable<AIModelPort["compressContext"]>
+  triggerRatio: number
+  targetRatio: number
+  foldNotice?: string
+  replace: (ids: readonly string[], summaries: readonly ModelContextMessageDraft[], signal: AbortSignal) => Promise<string[]>
+  onUsage: (usage: PhaseModelUsage) => void
+}>
+
+function foldText(message: Message): string {
+  if (message.role === "system") {
+    return JSON.stringify({ content: message.content, sections: message.sections, toolsAdded: message.toolsAdded, toolsRemoved: message.toolsRemoved })
+  }
+  // Reasoning and provider metadata are unnecessary for the continuity summary.
+  const content = message.role === "assistant" ? message.content.filter(block => block.type !== "thinking") : message.content
+  return JSON.stringify({ role: message.role, content, ...(message.role === "toolResult" ? {
+    toolName: message.toolName, toolCallId: message.toolCallId, isError: message.isError,
+  } : {}) })
+}
+
+function requestWeight(message: Message): number {
+  const reasoning = message.role === "assistant" ? message.content.filter(block => block.type === "thinking") : []
+  return estimateModelMessageTokens(foldText(message)) + (reasoning.length ? estimateModelMessageTokens(JSON.stringify(reasoning)) : 0)
+}
+
+const protectedActiveTools = new Set(["ask_question", "switch_focus", "publish_draft", "load_skill"])
+
+/** Only allow complete native exchanges to leave the provider transcript together. */
+function collectPiFoldGroups(messages: readonly Message[], ids: WeakMap<Message, string>, active: WeakSet<Message>): Message[][] {
+  const groups: Message[][] = []
+    const latestAssistant = messages.findLast(message => message.role === "assistant" && active.has(message))
+  const latestUser = messages.findLast(message => message.role === "user")
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]!
+    if (message.role === "user" && ids.has(message) && message !== latestUser) groups.push([message])
+    if (message.role !== "assistant") continue
+    const group: Message[] = [message]
+    const pending = new Map(message.content.flatMap(block => block.type === "toolCall" ? [[block.id, block.name] as const] : []))
+    let complete = true
+    while (messages[index + 1]?.role === "toolResult") {
+      const result = messages[++index]! as ToolResultMessage
+      if (pending.get(result.toolCallId) !== result.toolName) complete = false
+      pending.delete(result.toolCallId)
+      group.push(result)
+    }
+    if (!complete || pending.size || !group.every(item => ids.has(item)) || message === latestAssistant) continue
+    if (active.has(message) && message.content.some(block => block.type === "toolCall"
+      && (protectedActiveTools.has(block.name) || record(block.arguments).action === "describe"))) continue
+    groups.push(group)
+  }
+  return groups
 }
 
 type ChapterTurnInput = Readonly<{
@@ -92,7 +156,8 @@ type ChapterTurnInput = Readonly<{
   now: () => number; signal?: AbortSignal; deadlineAtMs?: number
   available: (name: DiscussProviderToolName) => boolean
   invoke: (name: DiscussProviderToolName, args: unknown, signal: AbortSignal, round: number) => Promise<Record<string, unknown>>
-  persist: (messages: ModelContextMessageDraft[]) => Promise<void>
+  persist: (messages: ModelContextMessageDraft[]) => Promise<string[]>
+  compaction?: PiCompaction
   summarize: (receipt: Record<string, unknown>) => string
   askAuthor?: (question: ReturnType<typeof synopsisAuthorQuestionSchema.parse>, signal: AbortSignal) => Promise<SynopsisAuthorAnswer>
   switchFocus?: (chapterSequence: number, signal: AbortSignal) => Promise<Record<string, unknown>>
@@ -213,21 +278,110 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string>
       },
     })
   }
+  const ids = new WeakMap<Message, string>()
+  const active = new WeakSet<Message>()
+  const summaryMessages = new WeakSet<Message>()
+  const archived = new Set<string>()
+  const liveSummaries: Message[] = []
+  let previousEstimate: number | undefined
+  let previousMeasured: number | undefined
+  const compact = async (messages: Message[], operationSignal: AbortSignal): Promise<Message[]> => {
+    const config = input.compaction
+    if (!config) return messages
+    const retained = messages.filter(message => !archived.has(ids.get(message) ?? ""))
+    // Put summaries after the leading Pi system message and before the live exchange.
+    retained.splice(retained[0]?.role === "system" ? 1 : 0, 0, ...liveSummaries.filter(message => !archived.has(ids.get(message)!)))
+    const localEstimate = retained.reduce((sum, message) => sum + requestWeight(message), 0)
+    const estimate = previousEstimate === undefined || previousMeasured === undefined ? localEstimate
+      : Math.max(1, previousMeasured + localEstimate - previousEstimate)
+    previousEstimate = localEstimate
+    previousMeasured = undefined
+    const windowTokens = binding.model.contextWindow
+    const thresholdTokens = Math.floor(windowTokens * config.triggerRatio)
+    if (windowTokens <= 0 || estimate < thresholdTokens) return retained
+
+    const groups = collectPiFoldGroups(retained, ids, active)
+    if (groups.length === 0) return retained
+    const groupIds = new Map<string, string[]>()
+    const projection = groups.map((group, sequence): VisibleModelContextMessage => {
+      const first = group[0]!
+      const messageId = ids.get(first)!
+      groupIds.set(messageId, group.map(message => ids.get(message)!))
+      const summary = summaryMessages.has(first) && first.role === "user" && typeof first.content === "string" ? first.content : undefined
+      return { messageId, sequence, role: first.role === "assistant" ? "assistant" : "user",
+        kind: summary !== undefined ? "phase_instruction" : "pi_message",
+        content: summary ?? group.map(foldText).join("\n") }
+    })
+    const projectedWeight = projection.reduce((sum, message) => sum + estimateModelMessageTokens(message.content), 0)
+    const fixedInputTokens = Math.max(0, localEstimate - projectedWeight)
+    hub.setCompacting(projectId, true, now())
+    try {
+      const folded = await foldContextMessages({ model: { async compressContext(request) {
+        const result = await config.compressContext(request)
+        config.onUsage(result.usage)
+        return result
+      } }, messages: projection, currentTurnId: turnId, windowTokens, targetRatio: config.targetRatio,
+        observedInputTokens: estimate, fixedInputTokens, maxFolds: 3, requireReduction: true,
+        sourceMessageIds: message => groupIds.get(message.messageId)!, createMessageId: randomUUID,
+        ...(config.foldNotice === undefined ? {} : { foldNotice: config.foldNotice }), signal: operationSignal })
+      const hiddenIds = folded.hiddenMessageIds.flatMap(id => groupIds.get(id)!)
+      if (hiddenIds.length === 0) return retained
+      operationSignal.throwIfAborted()
+      const persisted = await config.replace(hiddenIds, folded.foldMessages, operationSignal)
+      hiddenIds.forEach(id => archived.add(id))
+      const summaries = folded.foldMessages.map((draft, index): Message => {
+        const summary: Message = { role: "user", content: draft.content, timestamp: now() }
+        ids.set(summary, persisted[index]!)
+        summaryMessages.add(summary)
+        return summary
+      })
+      liveSummaries.push(...summaries)
+      const next = retained.filter(message => !archived.has(ids.get(message) ?? ""))
+      next.splice(next[0]?.role === "system" ? 1 : 0, 0, ...summaries)
+      previousEstimate = next.reduce((sum, message) => sum + requestWeight(message), 0)
+      hub.addUsage(projectId, { lastRequestInputTokens: folded.estimatedInputTokens ?? previousEstimate }, now())
+      runtimeLog("info", "synopsis-conversation", "context.pi_compaction.applied", {
+        projectId, sessionId: input.sessionId, inputTokens: estimate, thresholdTokens,
+        estimatedInputTokens: folded.estimatedInputTokens, hiddenMessageCount: hiddenIds.length,
+        foldMessageCount: summaries.length, remainingMessageCount: next.length,
+      })
+      return next
+    } catch (error) {
+      operationSignal.throwIfAborted()
+      runtimeLog("warn", "synopsis-conversation", "context.pi_compaction.failed", {
+        projectId, sessionId: input.sessionId, error: errorDetails(error),
+      })
+      return retained
+    } finally { hub.setCompacting(projectId, false, now()) }
+  }
   const agent = new Agent({
     initialState: { model: binding.model, thinkingLevel: binding.thinkingLevel,
       systemPrompt: askAuthor ? `${input.systemPrompt}\n\n${authorQuestionRules}` : input.systemPrompt,
-      tools, messages: restoreHistory(input.history, binding.model) },
+      tools, messages: restoreHistory(input.history, binding.model, ids, summaryMessages) },
     sessionId: input.sessionId, toolExecution: "sequential",
     streamFn(selected, context, options) {
-      // This only configures requests that Pi is already making. The model still
-      // chooses whether to do more work, clarify, or present its closing suggestions.
+      // Pi owns the retry policy and scheduling. The host only displays its events.
       const stream = needsFollowUp() ? binding.streamWithRequiredTool ?? binding.streamFn : binding.streamFn
-      return stream(selected, context, options)
+      return stream(selected, context, {
+        ...options,
+        onRetry: (retry) => {
+          if (signal.aborted) return
+          hub.setNetworkRetry(projectId, retry, now())
+        },
+        onResponse: async (response, model) => {
+          if (response.status >= 200 && response.status < 300 && !signal.aborted) {
+            hub.setNetworkRetry(projectId, undefined, now())
+          }
+          await options?.onResponse?.(response, model)
+        },
+      })
     },
-    async transformContext(messages) {
-      if (!needsFollowUp()) return messages
-      return [...messages, { role: "system", timestamp: now(),
-        content: "本轮已有创作工具回执。需要继续处理时，照常调用合适的工具。当前任务已完成或无法继续时，下一条响应必须单独调用 ask_question（purpose=follow_up），在 summary 中总结真实结果，在 options 中提供具体的下一步建议。作者限制的改稿和发布范围仍然有效。" }]
+    async transformContext(messages, piSignal) {
+      const operationSignal = piSignal ? AbortSignal.any([signal, piSignal]) : signal
+      operationSignal.throwIfAborted()
+      const context = needsFollowUp() ? [...messages, { role: "system" as const, timestamp: now(),
+        content: "本轮已有创作工具回执。需要继续处理时，照常调用合适的工具。当前任务已完成或无法继续时，下一条响应必须单独调用 ask_question（purpose=follow_up），在 summary 中总结真实结果，在 options 中提供具体的下一步建议。作者限制的改稿和发布范围仍然有效。" }] : messages
+      return compact(context, operationSignal)
     },
     prepareRequest() { check() },
     async beforeToolCall({ toolCall, args, assistantMessage }) {
@@ -276,9 +430,13 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string>
     if (event.type === "message_end") {
       const m = event.message
       if (m.role !== "assistant" && m.role !== "toolResult") return
-      await input.persist([{ role: m.role === "assistant" ? "assistant" : "system", kind: "pi_message", turnId, content: JSON.stringify(m) }])
+      const [id] = await input.persist([{ role: m.role === "assistant" ? "assistant" : "system", kind: "pi_message", turnId, content: JSON.stringify(m) }])
+      if (id !== undefined) ids.set(m, id)
+      active.add(m)
       if (m.role === "assistant") {
         last = m
+        const measured = m.usage.input + m.usage.cacheRead + m.usage.cacheWrite
+        if (measured > 0) previousMeasured = measured
         await input.onUsage(m)
         const thinking = m.content.flatMap(block => block.type === "thinking" && !block.redacted ? [block.thinking] : []).join("\n")
         if (thinking) hub.setThinking(projectId, thinking, now())

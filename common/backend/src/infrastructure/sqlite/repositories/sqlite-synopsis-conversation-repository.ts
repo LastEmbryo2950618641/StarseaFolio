@@ -558,10 +558,15 @@ export class SqliteSynopsisConversationRepository {
     projectId: ProjectId
     createdAtMs: number
     messages: readonly ModelContextMessageDraft[]
-  }>): Promise<void> {
-    if (input.messages.length === 0) return
+    /** Hide the summarized originals in the same transaction as the replacement. */
+    replaceMessageIds?: readonly string[]
+    signal?: AbortSignal
+  }>): Promise<string[]> {
+    if (input.messages.length === 0) return []
     const drafts = input.messages.map((message) => modelContextMessageDraftSchema.parse(message))
+    const ids = drafts.map(() => randomUUID())
     await this.database.transaction().execute(async (transaction) => {
+      input.signal?.throwIfAborted()
       const latest = await transaction.selectFrom("synopsis_discuss_context_messages")
         .select("sequence_no")
         .where("session_id", "=", input.sessionId)
@@ -573,7 +578,7 @@ export class SqliteSynopsisConversationRepository {
           const content = message.content
           if (content === undefined) throw new Error("Discuss context message requires inline content")
           return {
-            id: randomUUID(),
+            id: ids[index]!,
             project_id: input.projectId,
             session_id: input.sessionId,
             sequence_no: startSequence + index,
@@ -590,7 +595,20 @@ export class SqliteSynopsisConversationRepository {
           }
         }),
       ).execute()
+      if (input.replaceMessageIds?.length) {
+        const hidden = await transaction.updateTable("synopsis_discuss_context_messages").set({ hidden_at: input.createdAtMs })
+          .where("session_id", "=", input.sessionId)
+          .where("project_id", "=", input.projectId)
+          .where("id", "in", [...input.replaceMessageIds])
+          .where("hidden_at", "is", null)
+          .executeTakeFirst()
+        if (Number(hidden.numUpdatedRows) !== input.replaceMessageIds.length) {
+          throw new Error("创作上下文已变化，未保存压缩摘要。")
+        }
+      }
+      input.signal?.throwIfAborted()
     })
+    return ids
   }
 
   public async hideDiscussContextMessages(

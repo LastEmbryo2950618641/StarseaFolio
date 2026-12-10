@@ -3,7 +3,7 @@ import { access, copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall, getSystemMessageText, type Message, type TranscriptContext } from "@earendil-works/pi-ai"
-import { PROTOCOL_VERSION, type GraphRevisionTask, type SynopsisConversationDeleteTurnResult, type SynopsisConversationSendResult, type SynopsisConversationStreamSnapshot } from "@starseafolio/contracts"
+import { PROTOCOL_VERSION, type GraphRevisionTask, type ProjectSettings, type SynopsisConversationDeleteTurnResult, type SynopsisConversationSendResult, type SynopsisConversationStreamSnapshot } from "@starseafolio/contracts"
 import Database from "better-sqlite3"
 import { afterEach, expect, it, vi } from "vitest"
 import { BackendContainer, BackendFacade } from "../src/index.js"
@@ -29,8 +29,8 @@ afterEach(async () => {
   facades.clear()
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true })
 })
-async function book(respond: Parameters<typeof piAuthorFixture>[0], beforePhase?: (phase: string) => Promise<void>) {
-  const model = piAuthorFixture(respond)
+async function book(respond: Parameters<typeof piAuthorFixture>[0], beforePhase?: (phase: string) => Promise<void>, compression?: Parameters<typeof piAuthorFixture>[1]) {
+  const model = piAuthorFixture(respond, compression)
   const harness = await openChapterHarness("独立 Pi 回合", { model: beforePhase === undefined ? model : {
     ...model, async execute(request, options) {
       await beforePhase(request.phase)
@@ -144,6 +144,137 @@ it.each([
     }
   }
 })
+
+it.each(["continue", "stop", "compressor fails"] as const)("folds complete Pi exchanges with a live author answer (%s)", async outcome => {
+  const authorText = "先读两份样章，再问我要保留哪个意象。"
+  const answer = { kind: "custom", text: "保留站台回声，不改草稿。" }
+  const summary = "读过站台和售票窗两份样章，回声是可保留的意象。"
+  const readIds = ["read-platform", "read-ticket-window"]
+  const excerpts = ["The echo stops at the end of the platform. ", "The ticket window closes at midnight. "]
+  let calls = 0
+  let compressionCalls = 0
+  let releaseCompression!: () => void
+  const release = new Promise<void>(resolve => { releaseCompression = resolve })
+  const h = await book(context => {
+    calls += 1
+    const receipts = context.messages.filter(message => message.role === "toolResult")
+    if (calls === 1) return batch(fauxToolCall("read_file", { path }, { id: readIds[0] }),
+      fauxToolCall("read_file", { path: second }, { id: readIds[1] }))
+    if (calls === 2) {
+      expect(receipts.map(message => message.toolCallId)).toEqual(readIds)
+      expect(receipts.map(message => message.isError)).toEqual([false, false])
+      expect(compressionCalls).toBe(0)
+      return batch(fauxToolCall("ask_question", question, { id: "clarify" }))
+    }
+    expect(calls).toBeLessThanOrEqual(4)
+    expectProviderFocus(context, session)
+    expect(context.messages.some(message => message.role === "system" && message.toolsAdded?.some(tool => tool.name === "read_file"))).toBe(true)
+    expect(context.messages.some(message => message.role === "user" && message.content === authorText)).toBe(true)
+    expect(receipts.find(message => message.toolCallId === "clarify")).toMatchObject({ isError: false })
+    expect(JSON.stringify(receipts)).toContain(answer.text)
+    const serialized = JSON.stringify(context.messages)
+    if (outcome === "continue") {
+      expect(serialized).toContain(summary)
+      expect(serialized).not.toContain(readIds[0])
+      expect(serialized).not.toContain(readIds[1])
+    } else {
+      expect(outcome).toBe("compressor fails")
+      expect(receipts.slice(0, 2).map(message => message.toolCallId)).toEqual(readIds)
+      expect(serialized).not.toContain(summary)
+    }
+    if (calls === 3) return batch(fauxToolCall("read_file", { path: second }, { id: "read-again" }))
+    return fauxAssistantMessage("已和作者确认保留站台回声。")
+  }, undefined, {
+    contextWindow: 24_000,
+    compressContext: async ({ texts, signal }) => {
+      compressionCalls += 1
+      expect(texts).toHaveLength(1)
+      const exchange = texts[0]!.split("\n").map(line => JSON.parse(line))
+      expect(exchange).toMatchObject([{ role: "assistant" }, ...readIds.map(toolCallId => ({ role: "toolResult", toolCallId, isError: false }))])
+      excerpts.forEach(text => expect(texts[0]).toContain(text.trim()))
+      if (outcome === "stop" && signal && !signal.aborted) {
+        await Promise.race([release, new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))])
+        expect(signal.aborted).toBe(true)
+      } else {
+        await release
+      }
+      if (outcome === "compressor fails") throw new Error("fixture compressor unavailable")
+      return { summary, usage: { inputTokens: 187, outputTokens: 19, latencyMs: 1 } }
+    },
+  })
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, path, excerpts[0]!.repeat(500))
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, second, excerpts[1]!.repeat(500))
+  const settings = await rpc<ProjectSettings>(h.facade, h, "project.settings.read")
+  await rpc(h.facade, h, "project.settings.save", { settings: { ...settings,
+    execution: { ...settings.execution, contextCompactionThresholdRatio: 0.5, contextCompressionTargetRatio: 0.4 },
+  } })
+  const { session } = await rpc(h.facade, h, "synopsis.conversation.list")
+  const { sessionId } = session
+  const running = chat(h, authorText, { interactiveQuestions: true })
+  void running.catch(() => undefined)
+  let result: SynopsisConversationSendResult | undefined
+  try {
+    const pending = await vi.waitFor(async () => {
+      const { pendingQuestion } = await peekQuestion(h, sessionId)
+      expect(pendingQuestion).toMatchObject({ ...question, chapterSequence: session.chapterSequence })
+      return pendingQuestion!
+    }, { timeout: 5000 })
+    await answerQuestion(h, { sessionId, questionId: pending.questionId, answer })
+    await vi.waitFor(async () => expect((await peekQuestion(h, sessionId)).compacting).toBe(true), { timeout: 5000 })
+    expect(calls).toBe(2)
+    if (outcome === "stop") {
+      await rpc(h.facade, h, "synopsis.conversation.discardLastUserTurn", { sessionId })
+      await expect(running).rejects.toThrow("Synopsis conversation send cancelled by user")
+    } else {
+      releaseCompression()
+      result = await running
+      expect(result.messages.at(-1)?.content).toContain("已和作者确认保留站台回声")
+    }
+  } finally {
+    releaseCompression()
+    if ((await peekQuestion(h, sessionId)).pendingQuestion) {
+      await rpc(h.facade, h, "synopsis.conversation.discardLastUserTurn", { sessionId })
+    }
+    await running.catch(() => undefined)
+  }
+  expect(compressionCalls).toBeGreaterThan(0)
+  expect((await peekQuestion(h, sessionId)).compacting).toBe(false)
+  const db = new Database(join(h.applicationDataRoot, "projects", h.projectId, "project.sqlite"), { readonly: true })
+  try {
+    const hiddenIds = db.prepare("SELECT id FROM synopsis_discuss_context_messages WHERE session_id = ? AND hidden_at IS NOT NULL ORDER BY sequence_no").pluck().all(sessionId)
+    const summaries = (db.prepare("SELECT content_text FROM synopsis_discuss_context_messages WHERE session_id = ? AND kind = 'phase_instruction' AND content_text LIKE ?").pluck().all(sessionId, '{"protocol":"context-fold-summary-v1"%') as string[]).map(text => JSON.parse(text))
+    if (outcome !== "continue") {
+      expect(hiddenIds).toEqual([])
+      expect(summaries).toEqual([])
+      expect(calls).toBe(outcome === "stop" ? 2 : 4)
+      return
+    }
+    expect(summaries).toMatchObject([{ summary, foldedMessageCount: 3, foldedMessageIds: hiddenIds }])
+    expect(hiddenIds).toHaveLength(3)
+  } finally { db.close() }
+  expect(calls).toBe(4)
+  expect(compressionCalls).toBe(1)
+  expect(result?.usage?.outputTokens).toBeGreaterThan(19)
+  await h.facade.close()
+  facades.delete(h.facade)
+  let resumedCalls = 0
+  const reopened = new BackendFacade(await BackendContainer.open({ applicationDataRoot: h.applicationDataRoot, promptPackageRoot,
+    model: piAuthorFixture(context => {
+      resumedCalls += 1
+      const serialized = JSON.stringify(context.messages)
+      expect(serialized).toContain(summary)
+      expect(serialized).toContain(answer.text)
+      expect(serialized).not.toContain(readIds[0])
+      expect(serialized).not.toContain(readIds[1])
+      expectProviderFocus(context, session)
+      return fauxAssistantMessage("重开后仍可继续讨论站台回声。")
+    }) }))
+  facades.add(reopened)
+  const resumed = await chat({ ...h, facade: reopened }, "继续讨论刚才的意象。")
+  expect(resumedCalls).toBe(1)
+  expect(resumed.messages.some(message => message.content === authorText)).toBe(true)
+  expect(resumed.messages.at(-1)?.content).toBe("重开后仍可继续讨论站台回声。")
+}, 35_000)
 
 it.each(["skip", "option"] as const)("shows one follow-up after work and handles %s in the original Pi run", async kind => {
   const summary = "已读取站台样章。"

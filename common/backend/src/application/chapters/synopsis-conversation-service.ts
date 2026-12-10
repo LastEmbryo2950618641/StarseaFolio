@@ -4090,7 +4090,7 @@ export class SynopsisConversationService {
         visibleMessageCount: storedContext.length,
       })
     }
-    await compactOlderHistory()
+    if (!piTurn || !input.model.compressContext) await compactOlderHistory()
     // Persist shared guidance for auditing. Active phase instructions are composed per request.
     if (storedContext.length === 0) {
       await this.dependencies.conversation.appendDiscussContextMessages({
@@ -4920,6 +4920,21 @@ export class SynopsisConversationService {
         available: name => name === "request_read" || isSynopsisToolAvailable(name, callbacks()),
         persist: messages => this.dependencies.conversation.appendDiscussContextMessages({ sessionId: input.sessionId,
           projectId: input.projectId, createdAtMs: this.dependencies.now(), messages }),
+        ...(input.model.compressContext === undefined ? {} : { compaction: {
+          compressContext: input.model.compressContext.bind(input.model),
+          triggerRatio: settings?.execution.contextCompactionThresholdRatio ?? defaultProjectSettings.execution.contextCompactionThresholdRatio,
+          targetRatio: settings?.execution.contextCompressionTargetRatio ?? defaultProjectSettings.execution.contextCompressionTargetRatio,
+          foldNotice: DISCUSS_ARCHIVE_NOTICE,
+          replace: (replaceMessageIds, messages, signal) => this.dependencies.conversation.appendDiscussContextMessages({
+            sessionId: input.sessionId, projectId: input.projectId, createdAtMs: this.dependencies.now(), messages, replaceMessageIds, signal,
+          }),
+          onUsage: ({ inputTokens, outputTokens, cacheHitInputTokens, cacheMissInputTokens }) => {
+            synopsisConversationStreamHub.addUsage(input.projectId, { inputTokens, outputTokens,
+              ...(cacheHitInputTokens === undefined ? {} : { cacheHitInputTokens }),
+              ...(cacheMissInputTokens === undefined ? {} : { cacheMissInputTokens }),
+            }, this.dependencies.now())
+          },
+        } }),
         declined: () => declined,
         summarize: summarizeSynopsisToolRunResult,
         nextNotice: rounds => {
