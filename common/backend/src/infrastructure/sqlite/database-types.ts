@@ -334,6 +334,8 @@ export type ChapterArtifactStateRow = {
   outline_write_count: number
   body_write_count: number
   body_digest: string | null
+  composition_review_json: string | null
+  compose_gate_required: number
   updated_at_ms: Timestamp
 }
 

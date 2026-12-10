@@ -51,6 +51,14 @@ export const PLATFORM_SKILLS: readonly SkillDefinition[] = Object.freeze([
     treeVisibility: "primary",
   },
   {
+    id: "setting-logic-review",
+    name: "设定与现实逻辑审核",
+    summary: "对照当前作品设定、已读证据、梗概、细纲和草稿，审核设定一致性与现实因果逻辑。",
+    primaryResource: "resources/skills/setting-logic-review/SKILL.md",
+    referenceResources: [],
+    treeVisibility: "primary",
+  },
+  {
     id: "draft-style-review",
     name: "去 AI 味审核",
     summary: "对照本章梗概、细纲和草稿，给出风格审核结论及可定位的修改意见。",

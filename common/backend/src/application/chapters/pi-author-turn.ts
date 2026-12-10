@@ -176,8 +176,27 @@ function assistantText(message: AssistantMessage | undefined): string {
   return message?.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n").trim() ?? ""
 }
 
+function terminalCompositionReview(text: string): { content: string; compositionReview?: unknown } {
+  const marker = /(?:^|\n)<composition-review-result>([\s\S]*?)<\/composition-review-result>\s*$/u
+  const match = marker.exec(text)
+  if (!match) return { content: text }
+  const content = text.slice(0, match.index).trimEnd()
+  try {
+    const compositionReview: unknown = JSON.parse(match[1]!)
+    if (compositionReview === null || typeof compositionReview !== "object" || Array.isArray(compositionReview)) {
+      return { content, compositionReview: null }
+    }
+    return { content, compositionReview }
+  } catch {
+    // An invalid terminal payload must not discard the turn's completed writes.
+    return { content, compositionReview: null }
+  }
+}
+
 /** One upstream Pi prompt. The host supplies tools and observes events; it never schedules the model's next request. */
-export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string> {
+export type PiChapterTurnResult = Readonly<{ content: string; compositionReview?: unknown }>
+
+export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapterTurnResult> {
   const { binding, projectId, now, turnId } = input
   const cancellation = synopsisSendSignal(projectId)
   const deadline = input.deadlineAtMs === undefined ? undefined : AbortSignal.timeout(Math.max(1, input.deadlineAtMs - now()))
@@ -469,12 +488,13 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<string>
       throw new Error(reason ? `创作模型响应中断：${reason}` : "创作模型响应中断，未返回具体原因。")
     }
     if (last?.stopReason === "error" || agent.state.errorMessage) throw new Error(last?.errorMessage || agent.state.errorMessage || "创作模型请求失败。")
-    if (input.declined()) return input.declined()!
+    if (input.declined()) return { content: input.declined()! }
     if (last?.stopReason === "length") throw new Error("创作模型输出达到长度上限，未得到完整回复。")
-    if (followUp?.skipped) return followUp.summary || "已跳过下一步建议。本轮处理结果见工具回执。"
+    if (followUp?.skipped) return { content: followUp.summary || "已跳过下一步建议。本轮处理结果见工具回执。" }
     if (last?.stopReason !== "stop") throw new Error(`创作模型未正常结束（${last?.stopReason ?? "无回复"}）。`)
     const text = assistantText(last)
     if (!text) throw new Error("创作模型没有返回可显示的最终回复。")
-    return [...new Set([followUp?.summary, text].filter(Boolean))].join("\n\n")
+    const terminal = terminalCompositionReview(text)
+    return { ...terminal, content: [...new Set([followUp?.summary, terminal.content].filter(Boolean))].join("\n\n") }
   } finally { unsubscribe(); signal.removeEventListener("abort", abort) }
 }

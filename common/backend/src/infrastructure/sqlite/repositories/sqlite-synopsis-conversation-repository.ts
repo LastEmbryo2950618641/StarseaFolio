@@ -103,6 +103,8 @@ export class SqliteSynopsisConversationRepository {
     outlineWriteCount: number
     bodyWriteCount: number
     bodyDigest?: string
+    compositionReview?: string
+    composeGateRequired?: boolean
   }> | undefined> {
     const row = await this.database.selectFrom("chapter_artifact_states").selectAll()
       .where("project_id", "=", projectId)
@@ -121,6 +123,8 @@ export class SqliteSynopsisConversationRepository {
       outlineWriteCount: row.outline_write_count,
       bodyWriteCount: row.body_write_count,
       ...(row.body_digest === null ? {} : { bodyDigest: row.body_digest }),
+      ...(row.composition_review_json === null ? {} : { compositionReview: row.composition_review_json }),
+      composeGateRequired: row.compose_gate_required === 1,
     }
   }
 
@@ -135,6 +139,8 @@ export class SqliteSynopsisConversationRepository {
     draftVersionId?: string | null
     draftDigest?: string | null
     bodyDigest?: string | null
+    compositionReview?: string | null
+    composeGateRequired?: boolean
     synopsisHasContent?: boolean
     outlineHasContent?: boolean
     bodyHasContent?: boolean
@@ -161,6 +167,8 @@ export class SqliteSynopsisConversationRepository {
       outline_write_count: outlineWriteCount,
       body_write_count: bodyWriteCount,
       body_digest: input.bodyDigest === undefined ? current?.body_digest ?? null : input.bodyDigest,
+      composition_review_json: input.compositionReview === undefined ? current?.composition_review_json ?? null : input.compositionReview,
+      compose_gate_required: input.composeGateRequired === undefined ? current?.compose_gate_required ?? 0 : input.composeGateRequired ? 1 : 0,
       updated_at_ms: input.updatedAtMs,
     }).onConflict((conflict) => conflict.columns(["project_id", "chapter_sequence"]).doUpdateSet({
       synopsis_content_state: input.synopsisContentState ?? current?.synopsis_content_state ?? "empty",
@@ -174,6 +182,8 @@ export class SqliteSynopsisConversationRepository {
       outline_write_count: outlineWriteCount,
       body_write_count: bodyWriteCount,
       body_digest: input.bodyDigest === undefined ? current?.body_digest ?? null : input.bodyDigest,
+      composition_review_json: input.compositionReview === undefined ? current?.composition_review_json ?? null : input.compositionReview,
+      compose_gate_required: input.composeGateRequired === undefined ? current?.compose_gate_required ?? 0 : input.composeGateRequired ? 1 : 0,
       updated_at_ms: input.updatedAtMs,
     })).executeTakeFirstOrThrow()
   }

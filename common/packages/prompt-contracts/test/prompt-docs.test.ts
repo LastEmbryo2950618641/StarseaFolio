@@ -110,12 +110,15 @@ describe("canonical compose stage", () => {
       "写改梗概用 `user-to-synopsis`",
       "写改细纲用 `synopsis-to-outline`",
       "新写、续写或修订草稿用 `outline-to-draft`",
-      "去 AI 味审核用 `draft-style-review`，由独立审核请求加载",
+      "设定与现实逻辑审核用 `setting-logic-review`；去 AI 味审核用 `draft-style-review`",
+      "在同一 Agent 回合内加载",
       "已有材料足以交接时直接复用",
       "本轮已加载的技能不重复调用",
     ]) expect(skillSelection).toContain(text)
     expect(fullCompose).toContain("按实际缺口决定复用、补写或回修")
-    for (const text of ["draft_written", "<review-draft-style/>"]) {
+    expect(fullCompose).toContain("`draftSnapshotId`")
+    expect(fullCompose).toContain("不追加正式版本")
+    for (const text of ["<composition-review-result>", "才保存最终草稿版本", "构思不发布正文"]) {
       expect(styleHandoff).toContain(text)
       expect(discussion).not.toContain(text)
     }

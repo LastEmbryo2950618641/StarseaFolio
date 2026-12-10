@@ -7,6 +7,7 @@ export const DISCUSS_PROVIDER_TOOL_NAMES = [
   "write_outline",
   "write_draft",
   "edit_draft",
+  "composition_review",
   "read_file",
   "write_file",
   "edit_file",
@@ -38,6 +39,7 @@ const TOOL_SUMMARIES: Readonly<Record<DiscussProviderToolName, string>> = {
   write_outline: "写入当前焦点章完整细纲，或 mode=patch 局部修订",
   write_draft: "追加当前焦点章完整草稿版本；超长可用 mode=chunk 分块",
   edit_draft: "在已有草稿上做局部 search/replace 修订",
+  composition_review: "提交完整构思的审核候选，绑定当前梗概、细纲摘要和临时稿快照；本工具不保存正式草稿",
   read_file: "读取目录中授权的章节材料或单书文件，返回正文与版本摘要",
   write_file: "写入授权的章节材料；create 在公布的单书目录新建，不覆盖；chunk 仅限草稿",
   edit_file: "用精确替换编辑目录中的文件，单书文件必须提交读取时的 baseDigest",
@@ -164,6 +166,32 @@ const EDIT_FILE_SCHEMA = {
   additionalProperties: false,
 } as const
 
+const COMPOSITION_REVIEW_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", enum: ["describe", "invoke"] },
+    synopsisDigest: { type: "string", minLength: 1 },
+    outlineDigest: { type: "string", minLength: 1 },
+    draftSnapshotId: { type: "string", minLength: 1 },
+    draftDigest: { type: "string", minLength: 1 },
+    settingLogic: {
+      type: "object", properties: {
+        verdict: { type: "string", enum: ["pass", "revise"] },
+        issues: { type: "array", items: { type: "string", minLength: 1 } },
+      }, required: ["verdict", "issues"], additionalProperties: false,
+    },
+    deslop: {
+      type: "object", properties: {
+        verdict: { type: "string", enum: ["pass", "revise"] },
+        issues: { type: "array", items: { type: "string", minLength: 1 } },
+      }, required: ["verdict", "issues"], additionalProperties: false,
+    },
+    verdict: { type: "string", enum: ["pass", "revise"] },
+  },
+  required: ["action"],
+  additionalProperties: false,
+} as const
+
 const EDIT_DRAFT_SCHEMA = {
   type: "object",
   properties: {
@@ -246,6 +274,7 @@ function schemaForTool(name: DiscussProviderToolName): Record<string, unknown> {
   }
   if (name === "write_draft") return { ...WRITE_DRAFT_SCHEMA }
   if (name === "edit_draft") return { ...EDIT_DRAFT_SCHEMA }
+  if (name === "composition_review") return { ...COMPOSITION_REVIEW_SCHEMA }
   if (name === "read_file") return { ...READ_FILE_SCHEMA }
   if (name === "write_file") return { ...WRITE_FILE_SCHEMA }
   if (name === "edit_file") return { ...EDIT_FILE_SCHEMA }

@@ -7,7 +7,7 @@ import type {
   VisibleModelContextMessage,
 } from "@starseafolio/contracts"
 import { characterUpdateSchema, conversationArchiveQuerySchema, type CharacterUpdate } from "@starseafolio/contracts"
-import { listPlatformSkills, resolveSkillDefinition } from "@starseafolio/prompt-contracts"
+import { compositionReviewCandidateSchema, listPlatformSkills, resolveSkillDefinition, type CompositionReviewCandidate } from "@starseafolio/prompt-contracts"
 import { digest, isWorkDescriptionRulePath, WORK_DESCRIPTION_RULES_DIR } from "../../core/index.js"
 import { renderRuntimePrompt } from "../../core/runtime-prompt.js"
 import { ChapterPatchError, normalizeNewlines } from "./chapter-file-tools-port.js"
@@ -144,7 +144,7 @@ export type SynopsisEditDraftInput = SynopsisToolContext & Readonly<{
   heading?: string
   baseDigest?: string
 }>
-export type SynopsisEditDraftResult = SynopsisWorkflowToolResult & Readonly<{
+export type SynopsisEditDraftResult = (SynopsisWorkflowToolResult | SynopsisTemporaryDraftReceipt) & Readonly<{
   appliedCount: number
   notices: readonly string[]
 }>
@@ -183,10 +183,22 @@ export type SynopsisWriteDraftChunkProgress = Readonly<{
   receivedChars: number
   done: boolean
 }>
+export type SynopsisTemporaryDraftReceipt = Readonly<{
+  saved: false
+  draftSnapshotId: string
+  baseDigest: string
+  heading: string
+  body: string
+}>
+export type SynopsisCompositionReviewInput = SynopsisToolContext & CompositionReviewCandidate
+export type SynopsisCompositionReviewResult = Readonly<{ status: "review_recorded" | "review_rejected"; verdict: "pass" | "revise"; message: string }>
 export type SynopsisWriteDraftResult = Readonly<{
   notices: readonly string[]
   chunk?: SynopsisWriteDraftChunkProgress
-  /** A complete write returns the saved version, including when identical bytes reused it. */
+  /** Compose writes can return only a turn-local snapshot, not a saved version. */
+  saved?: false
+  draftSnapshotId?: string
+  baseDigest?: string
   unchanged?: true
   revisionTaskId?: string
   chapterId?: string
@@ -218,6 +230,8 @@ export type SynopsisWorkflowToolCallbacks = Readonly<{
     baseDigest?: string
     draftVersionId?: string
     draftLabel?: string
+    draftSnapshotId?: string
+    saved?: false
     exists: boolean
   }>
   updateCharacter?: (input: SynopsisToolContext & { update: CharacterUpdate }) => Promise<{ relativePath: string; content: string }>
@@ -226,6 +240,7 @@ export type SynopsisWorkflowToolCallbacks = Readonly<{
   writeOutline?: (input: SynopsisWriteOutlineInput) => Promise<SynopsisWriteOutlineResult>
   writeDraft?: (input: SynopsisWriteDraftInput) => Promise<SynopsisWriteDraftResult>
   editDraft?: (input: SynopsisEditDraftInput) => Promise<SynopsisEditDraftResult>
+  compositionReview?: (input: SynopsisCompositionReviewInput) => Promise<SynopsisCompositionReviewResult>
   executeWorkflowTool?: (input: SynopsisWorkflowToolInput) => Promise<SynopsisWorkflowToolResult>
   publishDraft?: (input: SynopsisPublishDraftInput) => Promise<SynopsisPublishDraftResult>
   restageChapter?: (input: SynopsisRestageInput) => Promise<SynopsisRestageResult>
@@ -247,6 +262,7 @@ export type SynopsisToolName =
   | "write_outline"
   | "write_draft"
   | "edit_draft"
+  | "composition_review"
   | "chapter_workflow"
   | "publish_draft"
   | "restage_chapter"
@@ -298,6 +314,18 @@ const protocol = "synopsis-tools-v1"
 export const DESCRIBE_REQUIRED_MESSAGE = renderRuntimePrompt("discuss-tools", "describe-required")
 const chapterFilePathParameter = "使用该工具 files 或 book 中公开的路径。新建仅限公布的 createDirectory 下直接子级 .md。"
 const descriptions = {
+  composition_review: {
+    parameters: {
+      synopsisDigest: "本轮最终梗概摘要",
+      outlineDigest: "本轮最终细纲摘要",
+      draftSnapshotId: "本轮草稿读取回执的 draftSnapshotId（未定版的快照，不是正式版本 ID）",
+      draftDigest: "同一草稿读取回执的 baseDigest",
+      settingLogic: "设定一致性与现实逻辑审核结果",
+      deslop: "去 AI 味审核结果",
+      verdict: "两项审核汇总结论",
+    },
+    writingGuide: "提交完整构思两项审核的最终结构化结果；退回时需先依意见返工并重新审核。",
+  },
   read_file: {
     parameters: { path: chapterFilePathParameter },
     writingGuide: "读取当前章文件。result 包含 content、exists 和可用时的 baseDigest。可直接调用。",
@@ -467,6 +495,7 @@ function callbackForTool(
   if (name === "write_outline") return callbacks.writeOutline as ((input: never) => Promise<unknown>) | undefined
   if (name === "write_draft") return callbacks.writeDraft as ((input: never) => Promise<unknown>) | undefined
   if (name === "edit_draft") return callbacks.editDraft as ((input: never) => Promise<unknown>) | undefined
+  if (name === "composition_review") return callbacks.compositionReview as ((input: never) => Promise<unknown>) | undefined
   if (name === "chapter_workflow") return callbacks.executeWorkflowTool as ((input: never) => Promise<unknown>) | undefined
   if (name === "publish_draft") return callbacks.publishDraft as ((input: never) => Promise<unknown>) | undefined
   if (name === "restage_chapter") return callbacks.restageChapter as ((input: never) => Promise<unknown>) | undefined
@@ -540,6 +569,11 @@ export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, ar
         name: "edit_draft", displayName: "草稿局部修订",
         definition: renderRuntimePrompt("discuss-tools", "edit-draft-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "edit-draft-scenario"),
+      }]),
+      ...(callbacks.compositionReview === undefined ? [] : [{
+        name: "composition_review", displayName: "构思双审结论",
+        definition: "只在完整构思末尾调用。提交两项审核最终结论，并绑定本轮当前梗概、细纲摘要及草稿版本。该回执只记录候选审核结果，不替代最终门禁。",
+        scenario: "两审必须都完成；如任一审核退回，先按梗概、细纲、草稿顺序返工并重新审核，再提交最终结果。",
       }]),
       ...(callbacks.executeWorkflowTool === undefined ? [] : [{
         name: "chapter_workflow",
@@ -956,6 +990,13 @@ export async function executeSynopsisTool(input: Readonly<{
       })
       context.signal?.throwIfAborted()
       return { ...envelope, status: "draft_edited", result }
+    }
+    if (request.name === "composition_review") {
+      const args = parseArguments(request.arguments, ["synopsisDigest", "outlineDigest", "draftSnapshotId", "draftDigest", "settingLogic", "deslop", "verdict"])
+      if (callbacks.compositionReview === undefined) throw new Error("构思审核结果工具不可用")
+      const review = compositionReviewCandidateSchema.parse(args)
+      const result = await callbacks.compositionReview({ ...context, ...review })
+      return { ...envelope, ...result }
     }
     if (request.name === "chapter_workflow") {
       const args = parseArguments(request.arguments, ["userInput", "heading", "chapterSequences"])

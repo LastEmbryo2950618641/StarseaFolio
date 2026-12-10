@@ -119,6 +119,11 @@ function setup() {
       text: `【skill:${input.skillId}】demo`,
       digest: "skill-digest",
     })),
+    compositionReview: vi.fn(async (input) => ({
+      status: input.verdict === "pass" ? "review_recorded" as const : "review_rejected" as const,
+      verdict: input.verdict,
+      message: "review receipt",
+    })),
     searchOriginalWork: vi.fn(async (input) => ({ title: input.title, output: "候选作品 https://example.com/book" })),
     downloadOriginalWork: vi.fn(async (input) => ({ title: input.title, output: "已导入", importedFiles: ["参考文件/原作资料/book/README.md"] })),
   } satisfies SynopsisWorkflowToolCallbacks
@@ -300,10 +305,39 @@ describe("synopsis workflow progressive disclosure", () => {
     expect(callbacks.renameChapter).toHaveBeenCalledWith({ ...context, title: "新章名" })
   })
 
+  it("requires a described structured composition review and rejects inconsistent verdicts", async () => {
+    const { execute, callbacks, describeTool } = setup()
+    const description = await describeTool("composition_review")
+    expect(description).toMatchObject({ status: "described", parameters: {
+      synopsisDigest: expect.any(String), outlineDigest: expect.any(String), draftSnapshotId: expect.any(String),
+    } })
+    const valid = {
+      synopsisDigest: "synopsis-digest", outlineDigest: "outline-digest", draftSnapshotId: "temporary-draft", draftDigest: "draft-digest",
+      settingLogic: { verdict: "pass", issues: [] }, deslop: { verdict: "pass", issues: [] }, verdict: "pass",
+    }
+    expect(await execute({ name: "composition_review", action: "invoke", arguments: JSON.stringify(valid) }))
+      .toMatchObject({ status: "review_recorded", verdict: "pass" })
+    expect(callbacks.compositionReview).toHaveBeenCalledWith({ ...context, ...valid })
+    expect(await execute({ name: "composition_review", action: "invoke", arguments: JSON.stringify({
+      ...valid, settingLogic: { verdict: "revise", issues: ["线索与设定冲突"] }, verdict: "pass",
+    }) })).toMatchObject({ status: "error" })
+    expect(await execute({ name: "composition_review", action: "invoke", arguments: JSON.stringify({
+      ...valid, deslop: { verdict: "pass", issues: ["cannot pass with issue"] },
+    }) })).toMatchObject({ status: "error" })
+    expect(callbacks.compositionReview).toHaveBeenCalledOnce()
+  })
+
+  it("requires a described composition review before invoking it", async () => {
+    const { execute, callbacks } = setup()
+    expect(await execute({ name: "composition_review", action: "invoke", arguments: JSON.stringify({}) }))
+      .toMatchObject({ status: "error" })
+    expect(callbacks.compositionReview).not.toHaveBeenCalled()
+  })
+
   it("describes and invokes load_skill", async () => {
     const { execute, callbacks, describeTool } = setup()
     const description = await describeTool("load_skill")
-    const skillIds = ["user-to-synopsis", "synopsis-to-outline", "outline-to-draft", "draft-style-review"]
+    const skillIds = ["user-to-synopsis", "synopsis-to-outline", "outline-to-draft", "setting-logic-review", "draft-style-review"]
     expect(description).toMatchObject({ status: "described", parameters: { skillId: "string (required；使用技能目录中的 id)" } })
     const catalog = listPlatformSkills().map(({ id, name, summary }) => ({ id, name, summary }))
     expect(catalog.map(({ id }) => id)).toEqual(skillIds)

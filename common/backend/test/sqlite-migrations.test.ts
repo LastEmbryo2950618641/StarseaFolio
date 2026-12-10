@@ -43,7 +43,7 @@ describe("SQLite migrations", () => {
     await reopened.destroy()
   })
 
-  it("applies project migrations through 060 with required SQLite pragmas", async () => {
+  it("applies project migrations through 062 with required SQLite pragmas", async () => {
     const path = temporaryDatabasePath("project.sqlite")
     const database = await openProjectDatabase(path)
     const migrations = await database.selectFrom("schema_migrations").selectAll().orderBy("version").execute()
@@ -60,7 +60,7 @@ describe("SQLite migrations", () => {
     const workStyleGateColumns = await sql<{ name: string }>`PRAGMA table_info(work_style_gate_states)`.execute(database)
     const creativeSetupColumns = await sql<{ name: string; pk: number }>`PRAGMA table_info(creative_setup_states)`.execute(database)
 
-    expect(migrations.map((migration) => migration.version)).toEqual(Array.from({ length: 60 }, (_, index) => index + 1))
+    expect(migrations.map((migration) => migration.version)).toEqual(Array.from({ length: 62 }, (_, index) => index + 1))
     expect(tableNames).toEqual(expect.objectContaining(new Set([
       "projects",
       "project_manifests",
@@ -135,6 +135,8 @@ describe("SQLite migrations", () => {
       "outline_write_count",
       "body_write_count",
       "body_digest",
+      "composition_review_json",
+      "compose_gate_required",
     ]))
     expect(workStyleGateColumns.rows.map((column) => column.name)).toEqual(expect.arrayContaining([
       "novel_major_category_rule_path",
@@ -206,6 +208,28 @@ describe("SQLite migrations", () => {
       expect(await upgraded.selectFrom("synopsis_conversation_messages").select(["id", "content_text", "input_origin"]).orderBy("id").execute())
         .toEqual([{ id: "a", content_text: "开始构思", input_origin: null }, { id: "b", content_text: "我的原话", input_origin: null }])
       await expect(sql`UPDATE synopsis_conversation_messages SET input_origin='author', role='assistant' WHERE id='a'`.execute(upgraded)).rejects.toThrow(/CHECK/i)
+    } finally { await upgraded.destroy() }
+  })
+
+  it("upgrades v60 chapter artifacts without inventing review evidence or changing legacy eligibility", async () => {
+    const path = temporaryDatabasePath("legacy-chapter-artifacts.sqlite")
+    const legacy = await openProjectDatabase(path, 60)
+    try {
+      await sql`INSERT INTO projects(id,name,manifest_version,committed_sequence,created_at,updated_at)
+        VALUES ('p','book',1,0,1,1)`.execute(legacy)
+      await sql`INSERT INTO chapter_artifact_states(project_id, chapter_sequence, synopsis_content_state, outline_content_state,
+        draft_content_state, synopsis_digest, outline_digest, draft_version_id, draft_digest, updated_at_ms)
+        VALUES ('p',1,'ai_written','manual_modified','ai_written','synopsis','outline','v1','draft',20)`.execute(legacy)
+    } finally { await legacy.destroy() }
+    const upgraded = await openProjectDatabase(path)
+    try {
+      expect(await upgraded.selectFrom("schema_migrations").select("version").where("version", ">", 60).orderBy("version").execute())
+        .toEqual([{ version: 61 }, { version: 62 }])
+      expect(await upgraded.selectFrom("chapter_artifact_states").selectAll().executeTakeFirstOrThrow()).toMatchObject({
+        project_id: "p", chapter_sequence: 1, synopsis_digest: "synopsis", outline_digest: "outline",
+        draft_version_id: "v1", draft_digest: "draft", updated_at_ms: 20,
+        composition_review_json: null, compose_gate_required: 0,
+      })
     } finally { await upgraded.destroy() }
   })
 

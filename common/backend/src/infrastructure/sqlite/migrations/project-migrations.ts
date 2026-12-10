@@ -1351,4 +1351,10 @@ export const projectMigrations = Object.freeze([
     `ALTER TABLE synopsis_conversation_messages ADD COLUMN input_origin TEXT
       CHECK (input_origin IS NULL OR (role = 'user' AND input_origin IN ('author', 'host_action', 'automation')))`,
   ]),
+  defineSqlMigration<ProjectDatabase>(61, "061_composition_review_gate", [
+    "ALTER TABLE chapter_artifact_states ADD COLUMN composition_review_json TEXT",
+  ]),
+  defineSqlMigration<ProjectDatabase>(62, "062_compose_gate_required", [
+    "ALTER TABLE chapter_artifact_states ADD COLUMN compose_gate_required INTEGER NOT NULL DEFAULT 0",
+  ]),
 ])

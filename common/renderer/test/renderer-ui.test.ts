@@ -529,6 +529,81 @@ describe("renderer workbench UI contract", () => {
     expect(html).not.toMatch(/goal-proposals|creative-choices|内部目标数据|流式内部选项/u)
   })
 
+  it("offers a focus-bound compose action for an active writing chapter", () => {
+    const sent: Array<{ message: string; options?: Readonly<Record<string, unknown>> }> = []
+    const html = renderToStaticMarkup(React.createElement(SynopsisConversationComposer, {
+      projectId: "11111111-1111-4111-8111-111111111111",
+      workspaceRootRef: "ws",
+      session: {
+        sessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        projectId: "11111111-1111-4111-8111-111111111111",
+        chapterSequence: 1,
+        synopsisPath: "章节正文/第一卷 待命名/第一章 雨夜来信 [剧情梗概].md",
+        title: "雨夜来信",
+        focusKind: "chapter_body",
+        status: "active",
+        createdAtMs: 1,
+        updatedAtMs: 1,
+        volumeLifecycle: {
+          phase: "writing",
+          stages: [{ phase: "writing", label: "开始编撰", status: "current" }],
+          chapterCount: 0,
+          chapterLimit: 12,
+          wordCount: 0,
+          targetWordCount: 0,
+          subplotCount: 1,
+          subplotLimit: 6,
+          ended: false,
+          revision: false,
+        },
+      },
+      focusChapters: [{ sequence: 1, label: "第一章 雨夜来信" }],
+      messages: [], busy: false, running: false,
+      onSend: async (message, options) => { sent.push({ message, options }) },
+      onRefreshChoices: async () => {}, onPromoteStaging: async () => {}, onStartTurn: () => {},
+      descriptionRule: "", proseRule: "", minimumWordCount: "2000", maximumWordCount: "3000", wordCountValid: true,
+      descriptionRules: [], proseRules: [], novelMajorCategoryRulePath: "", novelSubcategoryRulePath: "",
+      novelMajorCategoryRules: [], novelSubcategoryRules: [], boundaryPace: "advance_allowed", causalityFocus: "auto",
+      onDescriptionRuleChange: () => {}, onProseRuleChange: () => {}, onNovelMajorCategoryRuleChange: () => {},
+      onNovelSubcategoryRuleChange: () => {}, onMinimumWordCountChange: () => {}, onMaximumWordCountChange: () => {},
+      onBoundaryPaceChange: () => {}, onCausalityFocusChange: () => {}, modelProfiles: [], activeModelProfileId: "",
+      onActiveModelIdChange: () => {}, onReasoningEffortChange: () => {},
+    }))
+
+    expect(html).toContain('data-testid="creation-desk-explicit-submit"')
+    expect(html).toContain(">开始构思</button>")
+    expect(html).toContain("通过后保存草稿，不发布。")
+    expect(html).toContain('data-testid="creation-desk-send"')
+    expect(sent).toHaveLength(0)
+  })
+
+  it("does not offer compose when focus is locked or chapter is published", () => {
+    const session = {
+      sessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", projectId: "11111111-1111-4111-8111-111111111111",
+      chapterSequence: 1, synopsisPath: "章节正文/第一卷 待命名/第一章 雨夜来信 [剧情梗概].md",
+      title: "雨夜来信", focusKind: "chapter_body" as const, status: "active" as const, createdAtMs: 1, updatedAtMs: 1,
+      volumeLifecycle: { phase: "writing" as const, stages: [{ phase: "writing" as const, label: "开始编撰", status: "current" as const }],
+        chapterCount: 0, chapterLimit: 12, wordCount: 0, targetWordCount: 0, subplotCount: 1, subplotLimit: 6, ended: false, revision: false },
+    }
+    const base = {
+      projectId: session.projectId, workspaceRootRef: "ws", session, messages: [], busy: false, running: false,
+      onSend: async () => {}, onRefreshChoices: async () => {}, onPromoteStaging: async () => {}, onStartTurn: () => {},
+      descriptionRule: "", proseRule: "", minimumWordCount: "2000", maximumWordCount: "3000", wordCountValid: true,
+      descriptionRules: [], proseRules: [], novelMajorCategoryRulePath: "", novelSubcategoryRulePath: "",
+      novelMajorCategoryRules: [], novelSubcategoryRules: [], boundaryPace: "advance_allowed" as const, causalityFocus: "auto" as const,
+      onDescriptionRuleChange: () => {}, onProseRuleChange: () => {}, onNovelMajorCategoryRuleChange: () => {},
+      onNovelSubcategoryRuleChange: () => {}, onMinimumWordCountChange: () => {}, onMaximumWordCountChange: () => {},
+      onBoundaryPaceChange: () => {}, onCausalityFocusChange: () => {}, modelProfiles: [], activeModelProfileId: "",
+      onActiveModelIdChange: () => {}, onReasoningEffortChange: () => {},
+    }
+    const locked = renderToStaticMarkup(React.createElement(SynopsisConversationComposer, { ...base, focusLocked: true }))
+    const published = renderToStaticMarkup(React.createElement(SynopsisConversationComposer, {
+      ...base, focusChapters: [{ sequence: 1, label: "第一章", bodyPath: "章节正文/第一卷/第一章.md" }],
+    }))
+    expect(locked).not.toContain('data-testid="creation-desk-explicit-submit"')
+    expect(published).not.toContain('data-testid="creation-desk-explicit-submit"')
+  })
+
   it("renders a searchable chapter focus bar on the creation desk", () => {
     const html = renderToStaticMarkup(React.createElement(EditorArea, editorDefaults({
       synopsisSession: {

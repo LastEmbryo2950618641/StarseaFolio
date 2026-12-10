@@ -44,6 +44,10 @@ describe("discuss provider tools", () => {
         baseDigest: { type: "string" },
       },
     })
+    const compositionReview = DISCUSS_PROVIDER_TOOLS.find((item) => item.function.name === "composition_review")!
+    expect(compositionReview.function.parameters).toMatchObject({ required: ["action"], properties: { draftSnapshotId: { type: "string" } } })
+    expect((compositionReview.function.parameters as { properties: Record<string, unknown> }).properties.draftVersionId).toBeUndefined()
+    expect((compositionReview.function.parameters as { anyOf?: unknown }).anyOf).toBeUndefined()
     const draft = DISCUSS_PROVIDER_TOOLS.find((item) => item.function.name === "write_draft")!
     const draftProps = (draft.function.parameters as { properties: Record<string, unknown> }).properties
     expect(draftProps.body).toBeDefined()

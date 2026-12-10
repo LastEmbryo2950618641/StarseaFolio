@@ -97,6 +97,17 @@ export type ChapterRevisionServiceDependencies = Readonly<{
 type SceneDraftBase = Readonly<{ versionId: string | null; bodyDigest?: string; assertFocus: () => Promise<void> }>
 const sceneVersionConflict = () => new RevisionConflictError("草稿已变更，本次试写未保存。请核对最新草稿后重试。")
 type SavedDraftVersion = RevisionDraftVersion & Readonly<{ unchanged?: true }>
+type CompositionDraftBase = Readonly<{
+  revisionTaskId: string
+  contentDigest: string
+  version: RevisionDraftVersion | undefined
+}>
+type CompositionDraftCommit = Readonly<{
+  base: CompositionDraftBase | undefined
+  validate: () => Promise<void>
+  reviewEvidence: (version: RevisionDraftVersion) => string
+}>
+const compositionDraftConflict = () => new RevisionConflictError("构思期间正式草稿已变化；未保存临时稿，请以最新版本重新构思。")
 type StartChapterDraftInput = Readonly<{
   projectId: ProjectId
   workspaceRootRef: string
@@ -110,6 +121,7 @@ type StartChapterDraftInput = Readonly<{
   workingDraftOnly?: boolean
   /** A scene extends, never replaces, the observed unpublished working text. null means no version yet. */
   appendScene?: SceneDraftBase
+  composition?: CompositionDraftCommit
   /** Android 手写草稿可以先于章纲创建，审核和发布仍执行各自的校验。 */
   localManualDraft?: boolean
   reuseUnchanged?: true
@@ -125,6 +137,7 @@ type AppendDraftVersionInput = Readonly<{
   parentVersionId?: string
   messageId?: string
   expectedBase?: Pick<RevisionDraftVersion, "versionId" | "heading" | "bodyDigest">
+  composition?: CompositionDraftCommit
   appendScene?: SceneDraftBase
   beforeSave?: () => Promise<void>
   reuseUnchanged?: true
@@ -176,6 +189,17 @@ export class ChapterRevisionService {
     return index === undefined ? undefined : this.findDisplayRevision(input.projectId, index.chapterId)
   }
 
+  /** Read the active draft without materializing legacy or published baselines. */
+  public async readCompositionDraftBase(projectId: ProjectId, chapterSequence: number): Promise<CompositionDraftBase | undefined> {
+    const index = (await this.dependencies.chapterIndex.list(projectId)).find((chapter) => chapter.sequence === chapterSequence)
+    const revision = index === undefined
+      ? (await this.dependencies.revisions.listUnpublished(projectId)).find((draft) => draft.chapterSequence === chapterSequence)
+      : await this.dependencies.revisions.findActiveForChapter(projectId, index.chapterId)
+    if (revision === undefined) return undefined
+    return { revisionTaskId: revision.revisionTaskId, contentDigest: revision.contentDigest,
+      version: (await this.dependencies.draftVersions.list(revision.revisionTaskId)).at(-1) }
+  }
+
   public async startForChapterSequence(input: StartChapterDraftInput): Promise<SavedDraftVersion> {
     if (!Number.isSafeInteger(input.chapterSequence) || input.chapterSequence < 1) {
       throw new RevisionInvalidStateError("Chapter sequence must be a positive integer")
@@ -201,10 +225,13 @@ export class ChapterRevisionService {
       await input.appendScene.assertFocus()
     }
     let revision: ChapterRevision | undefined
+    let composition = input.composition
     input.signal?.throwIfAborted()
     if (index !== undefined) {
       revision = await this.dependencies.revisions.findActiveForChapter(input.projectId, index.chapterId)
       if (revision === undefined) {
+        if (input.composition?.base !== undefined) throw compositionDraftConflict()
+        await input.composition?.validate()
         // The baseline is the published chapter, not the incoming working draft.
         const official = await this.read(input.projectId, index.chapterId)
         revision = await this.start({
@@ -212,12 +239,20 @@ export class ChapterRevisionService {
           baseSourceId: official.sourceId, heading: official.heading, body: official.body,
           inputMode: input.source === "manual" ? "direct" : "agent",
         }, { workingDraftOnly: input.workingDraftOnly === true })
+        if (composition !== undefined) {
+          const baseline = (await this.dependencies.draftVersions.list(revision.revisionTaskId)).at(-1)
+          const contentDigest = digest(assembleChapterDocument(official.heading, official.body))
+          if (baseline === undefined || baseline.source !== "baseline"
+            || baseline.heading !== official.heading || baseline.bodyDigest !== digest(official.body)) throw compositionDraftConflict()
+          composition = { ...composition, base: { revisionTaskId: revision.revisionTaskId, contentDigest, version: baseline } }
+        }
       }
     } else {
       revision = (await this.dependencies.revisions.listUnpublished(input.projectId))
         .find((draft) => draft.chapterSequence === input.chapterSequence)
     }
     if (revision === undefined) {
+      if (composition?.base !== undefined) throw compositionDraftConflict()
       if (input.appendScene !== undefined && input.appendScene.versionId !== null) throw sceneVersionConflict()
       if (input.workingDraftOnly === true && await this.dependencies.chapterSynopsis.findPlanningHeading(input) === undefined) {
         throw new RevisionInvalidStateError(`第 ${String(input.chapterSequence)} 章不存在，不能保存工作草稿`)
@@ -230,6 +265,7 @@ export class ChapterRevisionService {
       const heading = normalizeChapterHeading(input.heading)
       const content = assembleChapterDocument(heading, input.body)
       const contentRef = await this.dependencies.internalStore.writeImmutableDocument(this.dependencies.internalProjectStore, proposedSourceId, content)
+      await composition?.validate()
       const nowMs = this.dependencies.now()
       const chapterId = this.dependencies.createId()
       await this.dependencies.taskScopes.create({
@@ -259,12 +295,14 @@ export class ChapterRevisionService {
         versionId: version.versionId,
         body: version.body,
         source: input.source,
+        ...(composition === undefined ? {} : { compositionReview: composition.reviewEvidence(version) }),
       })
       return version
     }
     return this.appendDraftVersion({
       revisionTaskId: revision.revisionTaskId, source: input.source, heading: input.heading, body: input.body,
       ...(input.appendScene === undefined ? {} : { appendScene: input.appendScene }),
+      ...(composition === undefined ? {} : { composition }),
       ...(input.reuseUnchanged ? { reuseUnchanged: true } : {}),
       ...(input.parentVersionId === undefined ? {} : { parentVersionId: input.parentVersionId }),
       ...(input.signal === undefined ? {} : { beforeSave: async () => { input.signal?.throwIfAborted() } }),
@@ -465,6 +503,14 @@ export class ChapterRevisionService {
     }
     const revision = await this.requireRevision(input.revisionTaskId)
     assertEditable(revision)
+    if (input.composition !== undefined) {
+      const base = input.composition.base
+      const latest = (await this.dependencies.draftVersions.list(input.revisionTaskId)).at(-1)
+      if (base?.revisionTaskId !== revision.revisionTaskId || base.contentDigest !== revision.contentDigest
+        || base.version?.versionId !== latest?.versionId || base.version?.heading !== latest?.heading
+        || base.version?.bodyDigest !== latest?.bodyDigest) throw compositionDraftConflict()
+      await input.composition.validate()
+    }
     const listed = await this.ensureBaselineDraft(input.revisionTaskId)
     const latest = listed.at(-1)
     if (input.expectedBase !== undefined) {
@@ -487,9 +533,17 @@ export class ChapterRevisionService {
     await input.beforeSave?.()
     const heading = scene !== undefined && latest !== undefined ? latest.heading : normalizeChapterHeading(input.heading)
     const body = scene !== undefined && latest?.body ? `${latest.body}\n\n${input.body}` : input.body
+    await input.composition?.validate()
     // Reuse only the current working text, never an earlier matching version or an outdated proposal.
     if (input.reuseUnchanged === true && latest !== undefined && latest.heading === heading && latest.body === body
-      && matchesProposed(revision, latest)) {
+      && matchesProposed(revision, latest) && (input.composition === undefined || latest.source !== "baseline")) {
+      if (input.composition !== undefined && revision.chapterSequence !== undefined) {
+        await this.dependencies.chapterSynopsis.recordDraftVersionState({
+          projectId: revision.projectId, chapterSequence: revision.chapterSequence, versionId: latest.versionId,
+          body: latest.body, source: latest.source === "baseline" ? input.source : latest.source,
+          compositionReview: input.composition.reviewEvidence(latest),
+        })
+      }
       return { ...latest, unchanged: true }
     }
     const stored = await this.dependencies.draftVersions.append({
@@ -511,6 +565,7 @@ export class ChapterRevisionService {
         versionId: stored.versionId,
         body: stored.body,
         source: input.source,
+        ...(input.composition === undefined ? {} : { compositionReview: input.composition.reviewEvidence(stored) }),
       })
     }
     return (await this.dependencies.draftVersions.find(stored.versionId)) ?? stored

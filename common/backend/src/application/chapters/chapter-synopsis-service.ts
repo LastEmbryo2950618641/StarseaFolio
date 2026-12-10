@@ -233,6 +233,7 @@ export class ChapterSynopsisService {
       ...(kind === "synopsis"
         ? { synopsisContentState: "empty" as const, synopsisDigest: null }
         : { outlineContentState: "empty" as const, outlineDigest: null }),
+      compositionReview: null,
       updatedAtMs: nowMs,
     })
     if (session === undefined) return
@@ -261,6 +262,7 @@ export class ChapterSynopsisService {
       projectId: input.projectId,
       chapterSequence: input.chapterSequence,
       ...stateUpdate,
+      compositionReview: null,
       ...(input.kind === "synopsis"
         ? { synopsisHasContent: hasPlanningContent(input.markdown, true) }
         : { outlineHasContent: hasPlanningContent(input.markdown, false) }),
@@ -283,6 +285,7 @@ export class ChapterSynopsisService {
     versionId: string
     body: string
     source: "agent" | "manual" | "workflow" | "rollback"
+    compositionReview?: string
   }>): Promise<void> {
     const session = await this.dependencies.conversation.findBySequence(input.projectId, input.chapterSequence)
     const draftContentState = input.body.trim().length === 0
@@ -295,6 +298,7 @@ export class ChapterSynopsisService {
       draftContentState,
       draftVersionId: input.versionId,
       draftDigest: digest(input.body),
+      compositionReview: input.compositionReview ?? null,
       updatedAtMs: nowMs,
     })
     if (session === undefined) return

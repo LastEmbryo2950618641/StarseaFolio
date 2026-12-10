@@ -43,8 +43,11 @@ import {
   selectGoalsForChapterContext,
 } from "@starseafolio/contracts"
 import {
+  compositionReviewCandidateSchema,
   consumeDiscussToolExclusiveStrip,
   synopsisDiscussArtifactSchema,
+  type CompositionReviewCandidate,
+  type RecordedCompositionReview,
   type DiscussTurnWriteScope,
   type SynopsisDiscussArtifact,
 } from "@starseafolio/prompt-contracts"
@@ -209,6 +212,7 @@ import {
   type SynopsisWorkflowToolCallbacks,
   type SynopsisWorkflowToolResult,
   type SynopsisWriteDraftResult,
+  type SynopsisTemporaryDraftReceipt,
   type SynopsisWriteSynopsisInput,
   type SynopsisWriteOutlineResult,
   type SynopsisWriteSynopsisResult,
@@ -1605,8 +1609,8 @@ export class SynopsisConversationService {
           assist.content = "已取消本轮拟议的创作内容写入。"
         }
       }
-      // In complete compose, the model chooses when to hand off to independent review.
-      const runStyleReview = shouldReviewComposedDraft && (!fullCompose || assist.requestDraftStyleReview === true)
+      // Complete compose reviews inside Pi; other workflows keep their existing independent review.
+      const runStyleReview = shouldReviewComposedDraft && !fullCompose
       if (runStyleReview) {
         synopsisConversationStreamHub.resumeHostWork(input.projectId, this.dependencies.now())
         synopsisConversationStreamHub.setContent(input.projectId, assist.content, this.dependencies.now())
@@ -2707,11 +2711,12 @@ export class SynopsisConversationService {
         && !volumeStoryNeedsUser
         && (await this.readVolumePlanningContext(input.workspaceRootRef, nextVolume, volumePlanningState)).ready
       let savedDraft = draftApply.appended
+      const compositionReviewRecorded = discussResult.compositionReview
       const savedDraftPublished = savedDraft !== undefined && this.dependencies.revisions !== undefined
         && (await this.dependencies.revisions.readRevision(savedDraft.revisionTaskId)).status === "completed"
-      const draftToReview = runStyleReview && !draftSaveBlocked && !savedDraftPublished
+      const draftToReview = runStyleReview && !fullCompose && !draftSaveBlocked && !savedDraftPublished
         && appliedFocusSequence === undefined
-        ? savedDraft ?? (fullCompose || draftApply.unchanged === true
+        ? savedDraft ?? (draftApply.unchanged === true
           ? await this.findPublishableFocusDraft(input.projectId, session.chapterSequence)
           : undefined)
         : undefined
@@ -2863,7 +2868,9 @@ export class SynopsisConversationService {
       const publishableDraft = savedDraft === undefined ? undefined : publishableFocusDraft
       if (publishableDraft !== undefined && publishableDraft.draftVersionId === savedDraft?.draftVersionId) {
         persistedChoices = withDraftConfirmationChoice(persistedChoices, publishableDraft)
-        if (!assistantContent.includes(DRAFT_PUBLISH_CONFIRMATION)) {
+        // Complete composition already reports the saved version. Keep the optional
+        // publish action without asking the author to start a second workflow.
+        if (!fullCompose && !assistantContent.includes(DRAFT_PUBLISH_CONFIRMATION)) {
           assistantContent += "\n\n草稿已经写好。请确认「草稿可以，发布正文」；确认后会自动完成设定抽取、图治理并落入正文，中间不再询问。"
         }
         // Stay on draft_discuss until the user starts 章节入库 (publish confirm).
@@ -3107,6 +3114,7 @@ export class SynopsisConversationService {
         ...(Object.keys(creationDeskSettings).length === 0 ? {} : { creationDeskSettings }),
         ...(rejectedCreationDeskRulePaths.length === 0 ? {} : { rejectedCreationDeskRulePaths }),
         ...(draftApply.appended === undefined ? {} : { appendedDraft: draftApply.appended }),
+        ...(compositionReviewRecorded === undefined ? {} : { compositionReview: compositionReviewRecorded }),
         ...(autoContinue === undefined ? {} : { autoContinue }),
         ...(proceedProgress === undefined ? {} : { proceedProgress }),
       }
@@ -3867,6 +3875,7 @@ export class SynopsisConversationService {
     continueTurn?: boolean
     autoContinueBlocked?: boolean
     requestDraftStyleReview?: true
+    compositionReview?: RecordedCompositionReview
     choices?: SynopsisConversationSendResult["messages"][number]["choices"]
     goalProposals?: readonly Readonly<{ payload: GoalProposalPayload; reason?: string }>[]
     stagingDelta?: Readonly<{
@@ -4259,6 +4268,8 @@ export class SynopsisConversationService {
     let latestBudgetAdvisory: SynopsisConversationBudgetAdvisory | undefined
     let latestToolDraft: SynopsisWorkflowToolResult | undefined
     let latestToolDraftUnchanged = false
+    let compositionReviewRecorded: RecordedCompositionReview | undefined
+    let pendingCompositionReview: CompositionReviewCandidate | undefined
     let draftToolFailure: string | undefined
     let draftToolWrapUpRetried = false
     let chapterRenamedViaTool = false
@@ -4368,6 +4379,20 @@ export class SynopsisConversationService {
     let chapterSequence = input.chapterSequence
     let committedBody = input.chapterBodyMarkdown
     let focusedDraftMarkdown = input.latestDraftMarkdown
+    const compositionRevisions = fullCompose && piTurn?.source === "start_compose" ? this.dependencies.revisions : undefined
+    const compositionBase = await compositionRevisions?.readCompositionDraftBase(input.projectId, chapterSequence)
+    const existingDraft = compositionBase?.version
+    let temporaryDraft: SynopsisTemporaryDraftReceipt | undefined = existingDraft === undefined ? undefined : {
+      saved: false, draftSnapshotId: this.dependencies.createId(), baseDigest: existingDraft.bodyDigest,
+      heading: existingDraft.heading, body: existingDraft.body,
+    }
+    const stageCompositionDraft = (heading: string, body: string, signal?: AbortSignal) => {
+      signal?.throwIfAborted()
+      const snapshot = { saved: false as const, draftSnapshotId: this.dependencies.createId(), baseDigest: digest(body), heading, body }
+      temporaryDraft = snapshot
+      pendingCompositionReview = undefined
+      return snapshot
+    }
     const observedPlanning = { synopsis: input.synopsisMarkdown, outline: input.outlineMarkdown }
     const observedExists = { synopsis: piTurn?.synopsisExists, outline: piTurn?.outlineExists }
     // Only content delivered by read_file or by a successful write constitutes a known book-file revision.
@@ -4413,10 +4438,39 @@ export class SynopsisConversationService {
       : await this.dependencies.readProjectSettings()
     const chapterWorkflowEnabled = projectSettingsForTools?.creationDesk.chapterWorkflowEnabled === true
     const executeWorkflowTool = this.dependencies.executeWorkflowTool
+    const writeDraft = async (request: Parameters<SynopsisConversationService["executeWriteDraftTool"]>[0]): Promise<SynopsisWriteDraftResult> => {
+      if (compositionRevisions === undefined) return this.executeWriteDraftTool(request)
+      const title = normalizeDiscussDraftHeading(request.heading ?? "", "正文")
+      const short = title.replace(/^第(?:\d+|[零一二三四五六七八九十百千万]+)章\s*/u, "")
+      const heading = normalizeChapterHeading(`${formatChapterSequenceLabel(request.chapterSequence)} ${short}`.trimEnd())
+      const body = await this.writeChapterFile(stripHeadingFromDraftBody(heading, request.body, request.chapterSequence), request.signal)
+      assertDiscussDraftLength(request.chapterSequence, body, request.presentation)
+      if (!body.trim()) throw new SynopsisInvalidStateError("正文为空，未暂存临时稿。")
+      return { ...stageCompositionDraft(heading, body, request.signal), chapterSequence: request.chapterSequence,
+        notices: ["已暂存当前完整正文；双审通过且提交匹配终态后，才会保存草稿版本。"] }
+    }
+    const editDraft = async (request: Parameters<SynopsisConversationService["executeEditDraftTool"]>[0]): Promise<SynopsisEditDraftResult> => {
+      if (compositionRevisions === undefined) return this.executeEditDraftTool(request)
+      const base = temporaryDraft
+      if (base === undefined) throw new ChapterPatchError("本轮没有可修订的临时稿，请先写入完整正文。", { code: "edit_base_missing" })
+      if (request.baseDigest !== undefined && request.baseDigest !== base.baseDigest) {
+        throw new ChapterPatchError("临时稿已变化（baseDigest 不匹配），请读回当前正文。", { code: "base_digest_mismatch", baseDigest: base.baseDigest })
+      }
+      const edited = await editChapterFileResult(this.dependencies.chapterFileTools, base.body, request.ops, request.signal)
+      if (!edited.ok) {
+        const { ok: _ok, reason, ...details } = edited
+        throw new ChapterPatchError(reason, { baseDigest: base.baseDigest, ...details })
+      }
+      const heading = request.heading?.trim() ? normalizeChapterHeading(request.heading) : base.heading
+      if (!edited.content.trim()) throw new SynopsisInvalidStateError("修订后的正文为空，未替换临时稿。")
+      assertDiscussDraftLength(request.chapterSequence, edited.content, request.presentation)
+      return { ...stageCompositionDraft(heading, edited.content, request.signal), appliedCount: request.ops.length,
+        notices: ["已修订本轮临时稿，尚未保存为草稿版本。"] }
+    }
     const workflowCallbacks: SynopsisWorkflowToolCallbacks = {
           ...(this.dependencies.updateCharacter === undefined ? {} : { updateCharacter: this.dependencies.updateCharacter }),
           renameChapter: (request) => this.executeRenameChapterTool(request),
-          ...(this.dependencies.revisions === undefined ? {} : { editDraft: (request) => this.executeEditDraftTool(request) }),
+          ...(this.dependencies.revisions === undefined ? {} : { editDraft }),
           ...{
                 writeSynopsis: async (request): Promise<SynopsisWriteSynopsisResult> => {
                   if (piTurn) return savePiPlanning("synopsis", request)
@@ -4544,7 +4598,8 @@ export class SynopsisConversationService {
                   const planningTitle = planningPaths === undefined ? undefined : parseSynopsisMarkdownPath(planningPaths.synopsis)?.title
                   let heading = request.heading
                   if (heading === undefined && (request.chunkIndex === undefined || request.chunkIndex === 0)) {
-                    const current = await this.readLatestEditableDraft(input.projectId, request.chapterSequence)
+                    const current = compositionRevisions === undefined
+                      ? await this.readLatestEditableDraft(input.projectId, request.chapterSequence) : temporaryDraft
                     const official = current === undefined && committedBody !== undefined
                       ? await this.dependencies.chapterIndex.findBySequence(input.projectId, request.chapterSequence) : undefined
                     heading = current?.heading ?? (official === undefined ? undefined
@@ -4563,10 +4618,11 @@ export class SynopsisConversationService {
                       request: draftRequest,
                       buffer: draftChunkBuffer,
                       setBuffer: (next) => { draftChunkBuffer = next },
+                      writeDraft,
                     })
                   }
                   try {
-                    const written = await this.executeWriteDraftTool(draftRequest)
+                    const written = await writeDraft(draftRequest)
                     draftChunkBuffer = undefined
                     return written
                   } catch (error) {
@@ -4632,8 +4688,38 @@ export class SynopsisConversationService {
             }
           },
         }
+    const validateCompositionMaterials = async (review: CompositionReviewCandidate, signal?: AbortSignal) => {
+      signal?.throwIfAborted()
+      const current = await this.dependencies.conversation.findActiveSession(input.projectId)
+      if (current?.sessionId !== input.sessionId || current.chapterSequence !== chapterSequence
+        || current.synopsisPath !== planningPaths?.synopsis) {
+        throw new SynopsisInvalidStateError("构思焦点或材料路径已变化，未保存草稿版本。")
+      }
+      const synopsis = await this.readSynopsisFile(input.workspaceRootRef, planningPaths.synopsis)
+      const outline = await this.readSynopsisFile(input.workspaceRootRef, planningPaths.outline)
+      const draft = temporaryDraft
+      if (!hasPlanningContent(synopsis, true) || !hasPlanningContent(outline, false)
+        || draft === undefined || !draft.body.trim() || draftChunkBuffer !== undefined) {
+        throw new SynopsisInvalidStateError("构思审核材料不完整；请完成并读回梗概、细纲和临时稿。")
+      }
+      if (review.synopsisDigest !== digest(synopsis) || review.outlineDigest !== digest(outline)
+        || review.draftSnapshotId !== draft.draftSnapshotId || review.draftDigest !== draft.baseDigest) {
+        throw new SynopsisInvalidStateError("构思材料已变化，请读回最新材料后重新审核。")
+      }
+      signal?.throwIfAborted()
+      return draft
+    }
     const toolCallbacks: SynopsisWorkflowToolCallbacks = {
       ...workflowCallbacks,
+      ...(compositionRevisions === undefined ? {} : { compositionReview: async ({ synopsisDigest, outlineDigest,
+        draftSnapshotId, draftDigest, settingLogic, deslop, verdict, signal }) => {
+        const candidate = { synopsisDigest, outlineDigest, draftSnapshotId, draftDigest, settingLogic, deslop, verdict }
+        await validateCompositionMaterials(candidate, signal)
+        pendingCompositionReview = candidate
+        return { status: verdict === "pass" ? "review_recorded" as const : "review_rejected" as const, verdict,
+          message: verdict === "pass" ? "候选双审结论已核对；临时稿仍未定版。请在最终回复中提交一致的结构化结论。"
+            : "审核未通过。请按梗概、细纲、临时稿顺序返工，并从设定与现实逻辑审核重新复审。" }
+      } }),
       readConversationArchive: (query) => this.readConversationArchive(
         { projectId: input.projectId, sessionId: input.sessionId }, query,
       ),
@@ -4695,6 +4781,12 @@ export class SynopsisConversationService {
         readChapterFile: async ({ kind, signal }) => {
           const tools = this.dependencies.chapterFileTools
           if (kind === "draft") {
+            if (compositionRevisions !== undefined) {
+              const draft = temporaryDraft
+              if (draft === undefined) return { content: "", exists: false }
+              return { content: await tools.read(draft.body, signal), exists: true, saved: false,
+                baseDigest: draft.baseDigest, draftSnapshotId: draft.draftSnapshotId }
+            }
             const draft = await this.readLatestEditableDraft(input.projectId, chapterSequence)
             if (draft === undefined) return { content: "", exists: false }
             const content = await tools.read(draft.body, signal)
@@ -4899,7 +4991,7 @@ export class SynopsisConversationService {
           hookScheduleAudit: input.hookScheduleAudit } : {}),
         workspacePaths: catalog.entries.filter(entry => entry.entryKind === "file").map(entry => entry.relativePath),
       }
-      const content = await runPiChapterTurn({ projectId: input.projectId, sessionId: input.sessionId, turnId: sendTurnId,
+      const piResult = await runPiChapterTurn({ projectId: input.projectId, sessionId: input.sessionId, turnId: sendTurnId,
         binding, history: storedContext, now: this.dependencies.now,
         entry: piTurn.source === "author" ? { source: "author", text: input.userMessage, ...(brackets ? { brackets } : {}) }
           : { source: "host", instruction: "宿主操作：按构思阶段说明处理当前章。作者此前提出的要求见材料快照。" },
@@ -5039,13 +5131,53 @@ export class SynopsisConversationService {
         },
       })
       const unfinished = unfinishedDraftToolNote()
-      // A terminal protocol line is a handoff, never a write or permission to publish. Do not parse prose for tools.
-      const lines = content.split(/\r?\n/u)
-      const handoff = fullCompose && !declined && lines.at(-1) === "<review-draft-style/>"
-      if (handoff) lines.pop()
-      const summary = lines.join("\n").trimEnd() || (unfinished ? "尚未交接审核。" : "已请求审核当前工作稿。")
-      return respondFromHost({ content: unfinished ? `${summary}\n\n宿主回执：${unfinished}` : summary,
-        ...(handoff && !unfinished ? { requestDraftStyleReview: true } : {}),
+      const { content, compositionReview: terminalReview } = piResult
+      let reviewNotice: string | undefined
+      if (compositionRevisions !== undefined && input.agentMode !== "plan") {
+        const parsed = compositionReviewCandidateSchema.safeParse(terminalReview)
+        const finalReview = parsed.success ? parsed.data : undefined
+        if (declined || unfinished) {
+          reviewNotice = "本轮构思未完成，临时稿未保存为草稿版本。"
+        } else if (finalReview === undefined || pendingCompositionReview === undefined
+          || digest(finalReview) !== digest(pendingCompositionReview)) {
+          reviewNotice = "本轮缺少与工具回执一致的最终双审结论，未保存草稿版本。"
+        } else if (finalReview.verdict !== "pass") {
+          reviewNotice = "本轮双审未通过，未保存草稿版本。"
+        } else {
+          try {
+            const draft = await validateCompositionMaterials(finalReview, input.signal)
+            assertDiscussDraftLength(chapterSequence, draft.body, input.presentation)
+            synopsisConversationStreamHub.resumeHostWork(input.projectId, this.dependencies.now())
+            const stored = await compositionRevisions.startForChapterSequence({
+              projectId: input.projectId, workspaceRootRef: input.workspaceRootRef, chapterSequence,
+              heading: draft.heading, body: draft.body, source: "agent", messageId: this.dependencies.createId(),
+              workingDraftOnly: true, reuseUnchanged: true,
+              ...(input.signal === undefined ? {} : { signal: input.signal }),
+              ...(planningPaths === undefined ? {} : { volumeFolderName: extractVolumeFolderNameFromPath(planningPaths.synopsis) ?? DEFAULT_VOLUME_FOLDER_NAME }),
+              composition: {
+                base: compositionBase,
+                validate: async () => { await validateCompositionMaterials(finalReview, input.signal) },
+                reviewEvidence: version => JSON.stringify({ ...finalReview, draftVersionId: version.versionId,
+                  chapterSequence, recordedAtMs: this.dependencies.now() }),
+              },
+            })
+            const revision = await compositionRevisions.readRevision(stored.revisionTaskId)
+            latestToolDraft = { revisionTaskId: stored.revisionTaskId, chapterId: revision.chapterId,
+              draftVersionId: stored.versionId, draftLabel: stored.label, heading: stored.heading, body: stored.body }
+            latestToolDraftUnchanged = stored.unchanged === true
+            compositionReviewRecorded = { ...finalReview, draftVersionId: stored.versionId }
+            reviewNotice = stored.unchanged ? `双审通过，复用草稿 ${stored.label}，构思结束。`
+              : `双审通过，已保存草稿 ${stored.label}，构思结束。`
+          } catch (error) {
+            input.signal?.throwIfAborted()
+            if (!(error instanceof SynopsisInvalidStateError || error instanceof RevisionInvalidStateError
+              || error instanceof RevisionConflictError || error instanceof DiscussDraftLengthError)) throw error
+            reviewNotice = `构思未定版：${error.message}`
+          }
+        }
+      }
+      return respondFromHost({ content: [content.trimEnd(), unfinished, reviewNotice].filter(Boolean).join("\n\n"),
+        ...(compositionReviewRecorded === undefined ? {} : { compositionReview: compositionReviewRecorded }),
         ...(fullCompose ? { flushedPlanning } : {}), ...draftReceipt(),
         ...(latestToolDraft === undefined ? {} : { appendedDraftChapterSequence: chapterSequence }) })
     }
@@ -5317,7 +5449,6 @@ export class SynopsisConversationService {
           : []),
       ]
       let streamedReasoning = ""
-      let requestDraftStyleReview = false
       const thinkingRound = attempt + 1
       let compactedEstimate: number | undefined
       let execution
@@ -5568,15 +5699,7 @@ export class SynopsisConversationService {
           }
           const { text, continueTurn } = extractContinueTurnMarker(artifact.assistantMessage)
           const toolRequestParsed = parseComposeToolRequest(text)
-          // Only a final compose response can hand off to review, never a file tool call.
-          const reviewMarker = /(?:^|\r?\n)<review-draft-style\/>$/u
-          const rawText = fullCompose && continueTurn !== true && toolRequestParsed.toolRequest === undefined
-            && !("toolRequest" in artifact) && reviewMarker.test(text.trimEnd())
-            ? (() => {
-                requestDraftStyleReview = draftChunkBuffer === undefined
-                return text.trimEnd().replace(reviewMarker, "").trimEnd()
-              })()
-            : text
+          const rawText = text
           if (toolRequestParsed.toolRequest !== undefined) {
             const visible = toolRequestParsed.text.trim()
             execution = {
@@ -6754,7 +6877,6 @@ export class SynopsisConversationService {
         return finalizeDiscussReturn(input.projectId, latestBudgetAdvisory, {
           content: finalAssistantMessage,
           ...(autoContinueBlocked ? { autoContinueBlocked: true } : {}),
-          ...(requestDraftStyleReview ? { requestDraftStyleReview: true as const } : {}),
           availableProseStylePaths,
           availableDescriptionRulePaths,
           availableNovelMajorCategoryRulePaths,
@@ -7766,6 +7888,7 @@ export class SynopsisConversationService {
     }
     buffer: DiscussDraftChunkBuffer | undefined
     setBuffer: (next: DiscussDraftChunkBuffer | undefined) => void
+    writeDraft: (request: Parameters<SynopsisConversationService["executeWriteDraftTool"]>[0]) => Promise<SynopsisWriteDraftResult>
   }>): Promise<SynopsisWriteDraftResult> {
     const body = input.request.body
     if (body.trim().length === 0) {
@@ -7806,7 +7929,7 @@ export class SynopsisConversationService {
         chunk: { index: chunkIndex, nextIndex, receivedChars, done: false },
       }
     }
-    const written = await this.executeWriteDraftTool({
+    const written = await input.writeDraft({
       ...input.request,
       body: combined,
       ...(heading === undefined ? {} : { heading }),
@@ -9473,7 +9596,7 @@ function finalizeDiscussReturn(
   result: Readonly<{
     content: string
     autoContinueBlocked?: boolean
-    requestDraftStyleReview?: true
+    compositionReview?: RecordedCompositionReview
     appendedDraft?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
     appendedDraftChapterSequence?: number
     reusedDraft?: Readonly<{ versionId: string; label: string }>
@@ -9531,7 +9654,7 @@ function finalizeDiscussReturn(
 ): Readonly<{
   content: string
   autoContinueBlocked?: boolean
-  requestDraftStyleReview?: true
+  compositionReview?: RecordedCompositionReview
   appendedDraft?: NonNullable<SynopsisConversationSendResult["appendedDraft"]>
   appendedDraftChapterSequence?: number
   reusedDraft?: Readonly<{ versionId: string; label: string }>
@@ -9838,7 +9961,7 @@ function conversationInputOrigin(input: SynopsisConversationSendInput): NonNulla
  */
 function buildPreciseComposeOfferChoices(chapterSequence: number): SynopsisConversationChoice[] {
   return [
-    { label: "开始构思（梗概 → 细纲 → 草稿 → 去 AI 味审核）", action: "start_compose", chapterSequence },
+    { label: "开始构思（梗概 → 细纲 → 临时稿 → 双审 → 保存草稿）", action: "start_compose", chapterSequence },
     { label: "仅讨论（本轮不写入）", action: "discuss_only", chapterSequence },
   ]
 }

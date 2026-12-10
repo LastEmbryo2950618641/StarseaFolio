@@ -650,6 +650,26 @@ export const discussTurnWriteScopeSchema = planningWriteIntentSchema.extend({
 })
 export type DiscussTurnWriteScope = z.infer<typeof discussTurnWriteScopeSchema>
 
+const compositionReviewPart = z.discriminatedUnion("verdict", [
+  z.object({ verdict: z.literal("pass"), issues: z.array(z.string()).length(0) }),
+  z.object({ verdict: z.literal("revise"), issues: z.array(z.string().trim().min(1)).min(1).max(20) }),
+])
+
+/** Pi's terminal presentation binds the reviewed snapshot, never an as-yet unsaved version. */
+export const compositionReviewCandidateSchema = z.object({
+  synopsisDigest: z.string().min(1),
+  outlineDigest: z.string().min(1),
+  draftSnapshotId: z.string().min(1),
+  draftDigest: z.string().min(1),
+  settingLogic: compositionReviewPart,
+  deslop: compositionReviewPart,
+  verdict: z.enum(["pass", "revise"]),
+}).strict().refine(value => (value.verdict === "pass") === (value.settingLogic.verdict === "pass" && value.deslop.verdict === "pass"), {
+  path: ["verdict"], message: "构思总审核结论必须与两项审核一致",
+})
+export type CompositionReviewCandidate = z.infer<typeof compositionReviewCandidateSchema>
+export type RecordedCompositionReview = CompositionReviewCandidate & Readonly<{ draftVersionId: string }>
+
 export const synopsisDiscussArtifactSchema = z.object({
   assistantMessage: z.string().min(1),
   /** Structured additions; the host applies confirmed core fields last. */
