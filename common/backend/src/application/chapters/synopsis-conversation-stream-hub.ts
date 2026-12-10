@@ -70,6 +70,7 @@ type MutableSnapshot = {
   /** Per-turn usage while a send is running. */
   usage: MutableUsage
   compacting: boolean
+  networkRetry?: SynopsisConversationStreamSnapshot["networkRetry"]
   proceedProgress?: DiscussProceedProgress
   focusedSession?: SynopsisConversationSession
   error?: string
@@ -240,6 +241,13 @@ export class SynopsisConversationStreamHub {
     const current = this.byProject.get(projectId)
     if (current?.status !== "running" || current.sessionId !== session.sessionId) return
     current.focusedSession = session
+    current.updatedAtMs = nowMs
+  }
+
+  public setNetworkRetry(projectId: string, retry: SynopsisConversationStreamSnapshot["networkRetry"] | undefined, nowMs: number): void {
+    const current = this.byProject.get(projectId)
+    if (current === undefined || current.status !== "running") return
+    current.networkRetry = retry
     current.updatedAtMs = nowMs
   }
 
@@ -531,6 +539,7 @@ export class SynopsisConversationStreamHub {
       ...(current.sessionId === undefined ? {} : { sessionId: current.sessionId }),
       ...(pendingQuestion === undefined ? {} : { pendingQuestion }),
       ...(current.focusedSession === undefined ? {} : { focusedSession: current.focusedSession }),
+      ...(current.networkRetry === undefined ? {} : { networkRetry: current.networkRetry }),
       status: current.status,
       thinking: current.thinking,
       thinkingRounds: mapThinkingRounds(current.thinkingRounds),

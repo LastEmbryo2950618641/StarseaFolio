@@ -84,7 +84,13 @@ function Fixture(): React.JSX.Element {
       ...choice, ...(context.questionId === undefined ? {} : { setupQuestionId: context.questionId }),
     })),
   }
-  return <SynopsisConversationComposer
+  return <main className="workbench-panels fixture-workbench-panels" data-testid="fixture-workbench-panels">
+    <aside className="workbench-panel" data-panel="left" data-testid="fixture-left-panel" />
+    <section className="workbench-panel" data-panel="center" data-testid="fixture-center-panel">
+      <div className="editor-area" data-testid="fixture-editor-area">
+        <header className="editor-tabs" />
+        <div className="editor-document" data-testid="fixture-editor-document">
+          <SynopsisConversationComposer
     layout={new URLSearchParams(window.location.search).has("desk") ? "desk" : "rail"}
     projectId={context.projectId} workspaceRootRef={undefined}
     session={{
@@ -129,7 +135,12 @@ function Fixture(): React.JSX.Element {
     onMinimumWordCountChange={() => {}} onMaximumWordCountChange={() => {}}
     onBoundaryPaceChange={() => {}} onCausalityFocusChange={() => {}}
     modelProfiles={[]} activeModelProfileId="" onActiveModelIdChange={() => {}} onReasoningEffortChange={() => {}}
-  />
+          />
+        </div>
+      </div>
+    </section>
+    <aside className="workbench-panel" data-panel="right" data-testid="fixture-right-panel" />
+  </main>
 }
 
 const root = document.getElementById("root")

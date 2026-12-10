@@ -8,6 +8,7 @@ import {
 export function NetworkSettingsPanel(): React.JSX.Element {
   const [preferences, update] = useNetworkPreferences()
   const timeoutMinutes = Math.max(1, Math.round(preferences.requestTimeoutMs / 60_000))
+  const retryCount = Math.max(0, preferences.maxAttempts - 1)
 
   return <section className="settings-page" data-testid="network-settings-panel">
     <header>
@@ -42,19 +43,19 @@ export function NetworkSettingsPanel(): React.JSX.Element {
       <label className="settings-field-row">
         <span>
           <strong>重试次数</strong>
-          <small>含首次请求的总尝试次数，默认 {String(DEFAULT_NETWORK_SETTINGS.maxAttempts)} 次</small>
+          <small>首次请求失败后再次尝试的次数，默认 {String(DEFAULT_NETWORK_SETTINGS.maxAttempts - 1)} 次（最多 {String(DEFAULT_NETWORK_SETTINGS.maxAttempts)} 次尝试）</small>
         </span>
         <span className="settings-number-input">
           <input
             aria-label="重试次数"
             type="number"
-            min={1}
-            max={10}
+            min={0}
+            max={9}
             step={1}
-            value={preferences.maxAttempts}
+            value={retryCount}
             onChange={(event) => {
-              const maxAttempts = Math.min(10, Math.max(1, Number(event.target.value) || 1))
-              update({ maxAttempts })
+              const retries = Math.min(9, Math.max(0, Number(event.target.value) || 0))
+              update({ maxAttempts: retries + 1 })
             }}
           />
           <em>次</em>

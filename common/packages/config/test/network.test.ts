@@ -6,10 +6,10 @@ import {
 } from "../src/index.js"
 
 describe("network settings", () => {
-  it("defaults to a 5-minute request timeout and 4 attempts", () => {
+  it("defaults to a 2-minute request timeout and 5 retries", () => {
     expect(defaultNetworkSettings).toEqual({
-      requestTimeoutMs: 300_000,
-      maxAttempts: 4,
+      requestTimeoutMs: 120_000,
+      maxAttempts: 6,
     })
   })
 

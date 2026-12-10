@@ -1,0 +1,107 @@
+diff --git a/dist/api/anthropic-messages.js b/dist/api/anthropic-messages.js
+index e54a4db070ccad890d530adf8fcda5e8acc31cd9..53a7d5906e03abb6fb6ad99eb6cf7caa81e02091 100644
+--- a/dist/api/anthropic-messages.js
++++ b/dist/api/anthropic-messages.js
+@@ -524,6 +524,7 @@ export const stream = (model, context, options) => {
+                 maxRetryDelayMs: options?.maxRetryDelayMs,
+                 signal: options?.signal,
+                 onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
++                onRetry: options?.onRetry,
+             });
+             let disablePreferredStrictTools = hasExceededStrictToolLimits(options?.sessionId);
+             let response;
+diff --git a/dist/api/openai-completions.js b/dist/api/openai-completions.js
+index add29251fd9bef7ff0b15d151328905548f24f40..73a552db7f4517ee056e4ff2f757aec286824cee 100644
+--- a/dist/api/openai-completions.js
++++ b/dist/api/openai-completions.js
+@@ -138,6 +138,7 @@ export const stream = (model, context, options) => {
+                 maxRetryDelayMs: options?.maxRetryDelayMs,
+                 signal: options?.signal,
+                 onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
++                onRetry: options?.onRetry,
+             });
+             await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
+             stream.push({ type: "start", partial: output });
+diff --git a/dist/api/openai-responses.js b/dist/api/openai-responses.js
+index 78abc6efa0de12a6d7beb304cd32d4e48ff09f69..6620f58f7112b6dfa6719803ed0beceb8069074d 100644
+--- a/dist/api/openai-responses.js
++++ b/dist/api/openai-responses.js
+@@ -152,6 +152,7 @@ export const stream = (model, context, options) => {
+                 maxRetryDelayMs: options?.maxRetryDelayMs,
+                 signal: options?.signal,
+                 onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
++                onRetry: options?.onRetry,
+             });
+             await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
+             stream.push({ type: "start", partial: output });
+diff --git a/dist/api/simple-options.js b/dist/api/simple-options.js
+index a119bf912008e77ec051af6d9701e24c9f2b468b..1936989d384ca95a14ba70c3a8b6ae477adae7f5 100644
+--- a/dist/api/simple-options.js
++++ b/dist/api/simple-options.js
+@@ -46,6 +46,7 @@ export function buildBaseOptions(model, context, options, apiKey) {
+         identity: options?.identity,
+         onPayload: options?.onPayload,
+         onResponse: options?.onResponse,
++        onRetry: options?.onRetry,
+         onProviderStreamEvent: options?.onProviderStreamEvent,
+         timeoutMs: options?.timeoutMs,
+         websocketConnectTimeoutMs: options?.websocketConnectTimeoutMs,
+diff --git a/dist/types.d.ts b/dist/types.d.ts
+index 3d11ef451d1a88367a662ebabea20e3947f4fd61..0d1eaf1528b0e2973c45c02041200b4010b35dbf 100644
+--- a/dist/types.d.ts
++++ b/dist/types.d.ts
+@@ -106,7 +106,13 @@ export interface ProviderRequestOptions<TModel = Model<Api>> {
+      */
+     maxRetryDelayMs?: number;
+ }
++export type ProviderRetryProgress = Readonly<{ retryCount: number; maxRetries: number }> & (
++    | Readonly<{ phase: "waiting"; retryAtMs: number }>
++    | Readonly<{ phase: "requesting" | "exhausted" }>
++);
+ export interface StreamOptions extends ProviderRequestOptions<Model<Api>> {
++    /** Observe Pi's HTTP retries, including connection errors and request timeouts. */
++    onRetry?: (progress: ProviderRetryProgress) => void;
+     /**
+      * Optional callback invoked after each HTTP response is received, including error responses and
+      * responses to retried attempts. Successful responses are reported before their body stream is consumed.
+diff --git a/dist/utils/provider-retry.d.ts b/dist/utils/provider-retry.d.ts
+index 03afbea02d9e467fd9d618656522d345a5ecd405..55ef07e6ec35b6d6f3f71134e05fc90741d0c616 100644
+--- a/dist/utils/provider-retry.d.ts
++++ b/dist/utils/provider-retry.d.ts
+@@ -1,5 +1,6 @@
+-import type { ProviderResponse } from "../types.ts";
++import type { ProviderResponse, ProviderRetryProgress } from "../types.ts";
+ interface ProviderRetryOptions {
++    onRetry?: (progress: ProviderRetryProgress) => void;
+     maxRetries?: number;
+     maxRetryDelayMs?: number;
+     signal?: AbortSignal;
+diff --git a/dist/utils/provider-retry.js b/dist/utils/provider-retry.js
+index 649a6a9858ab9fb20b23cc84324f28d2cf808151..41027c20e1d28173e15a3a3e05d2586d4b36eb86 100644
+--- a/dist/utils/provider-retry.js
++++ b/dist/utils/provider-retry.js
+@@ -89,13 +89,21 @@ export async function retryProviderRequest(request, options = {}) {
+                 const headers = error.headers ? headersToRecord(error.headers) : {};
+                 await options.onErrorResponse?.({ status: error.status, headers });
+             }
+-            if (retriesRemaining <= 0 || !isProviderError(error) || !isRetryableProviderError(error))
++            if (!isProviderError(error) || !isRetryableProviderError(error) ||
++                (error.status !== undefined && options.noRetryStatuses?.includes(error.status)))
+                 throw error;
+-            if (error.status !== undefined && options.noRetryStatuses?.includes(error.status))
++            if (retriesRemaining <= 0) {
++                if (maxRetries > 0) options.onRetry?.({ phase: "exhausted", retryCount: maxRetries, maxRetries });
+                 throw error;
++            }
+             const retryIndex = maxRetries - retriesRemaining;
++            const delayMs = Math.max(0, getRetryDelayMs(error, retryIndex, options.maxRetryDelayMs));
++            const progress = { retryCount: retryIndex + 1, maxRetries };
+             retriesRemaining--;
+-            await abortableSleep(getRetryDelayMs(error, retryIndex, options.maxRetryDelayMs), options.signal);
++            options.onRetry?.({ ...progress, phase: "waiting", retryAtMs: Date.now() + Math.ceil(delayMs) });
++            await abortableSleep(delayMs, options.signal);
++            options.signal?.throwIfAborted();
++            options.onRetry?.({ ...progress, phase: "requesting" });
+         }
+     }
+ }

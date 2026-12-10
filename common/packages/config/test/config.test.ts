@@ -91,8 +91,8 @@ describe("current configuration", () => {
     expect(defaultDeepSeekRuntimeConfig.jsonModeEnabled).toBe(true)
     expect(defaultDeepSeekRuntimeConfig.thinkingModeEnabled).toBe(true)
     expect(defaultDeepSeekRuntimeConfig.reasoningEffort).toBe("high")
-    expect(defaultDeepSeekRuntimeConfig.timeoutMs).toBe(300_000)
-    expect(defaultDeepSeekRuntimeConfig.maxAttempts).toBe(4)
+    expect(defaultDeepSeekRuntimeConfig.timeoutMs).toBe(120_000)
+    expect(defaultDeepSeekRuntimeConfig.maxAttempts).toBe(6)
     expect(deepSeekRuntimeConfigSchema.safeParse({
       ...defaultDeepSeekRuntimeConfig,
       model: "deepseek-v4-flash",

@@ -10,8 +10,8 @@ export const networkSettingsSchema = z.object({
 export type NetworkSettings = z.infer<typeof networkSettingsSchema>
 
 export const defaultNetworkSettings = Object.freeze({
-  requestTimeoutMs: 300_000,
-  maxAttempts: 4,
+  requestTimeoutMs: 120_000,
+  maxAttempts: 6,
 } as const satisfies NetworkSettings)
 
 export function parseNetworkSettings(raw: unknown): NetworkSettings {

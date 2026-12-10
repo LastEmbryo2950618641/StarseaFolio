@@ -80,6 +80,33 @@ describe("Pi author model transport", () => {
     } finally { await close(proxy); await close(origin) }
   })
 
+  it("retries a 524 after the provider Retry-After delay and completes the same Pi prompt", async () => {
+    let requests = 0
+    const server = createServer(async (req, res) => {
+      for await (const _chunk of req) { /* drain request */ }
+      requests += 1
+      if (requests === 1) {
+        res.writeHead(524, { "Content-Type": "application/json", "Retry-After": "1" })
+          .end(JSON.stringify({ error: { message: "upstream temporarily unavailable" } }))
+        return
+      }
+      res.writeHead(200, { "Content-Type": "text/event-stream" }).end(chatSse)
+    })
+    const baseUrl = await listen(server)
+    try {
+      const binding = bindPiAuthorModel({ ...defaultDeepSeekRuntimeConfig, baseUrl, maxAttempts: 2, timeoutMs: 3500,
+        thinkingModeEnabled: false, serviceTier: "default" }, async () => "local-test-key")
+      const agent = new Agent({ initialState: { model: binding.model, thinkingLevel: binding.thinkingLevel }, streamFn: binding.streamFn })
+      const startedAt = Date.now()
+      await agent.prompt("写一句站台描写。")
+      const elapsedMs = Date.now() - startedAt
+      expect(requests).toBe(2)
+      expect(elapsedMs).toBeGreaterThanOrEqual(850)
+      expect(agent.state.errorMessage).toBeUndefined()
+      expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }] })
+    } finally { await close(server) }
+  })
+
   it.each([[true, "none", "disabled"], [false, "high", "disabled"], [true, "high", "enabled"]] as const)(
     "honors both DeepSeek thinking controls on the wire (%s, %s)", async (thinkingModeEnabled, reasoningEffort, expected) => {
       // Intercept the SDK's HTTP boundary: no request leaves the process, even on failure.

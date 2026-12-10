@@ -17,3 +17,5 @@ allowBuilds:
   "@electron/rebuild": true
   # Its postinstall only warns about dependent version ranges; runtime JS is prebuilt.
   protobufjs: false
+patchedDependencies:
+  '@earendil-works/pi-ai@1.8.0': patches/@earendil-works__pi-ai@1.8.0.patch

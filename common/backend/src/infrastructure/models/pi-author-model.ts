@@ -40,7 +40,8 @@ export function bindPiAuthorModel(config: DeepSeekRuntimeConfig, getKey: () => P
       if (!apiKey) throw new Error("创作模型未配置 API Key。")
       if (selected.api !== api) throw new Error("创作模型与配置的接口协议不一致。")
       const transport: SimpleStreamOptions = { ...options, apiKey,
-        timeoutMs: config.timeoutMs, maxRetries: config.maxAttempts - 1,
+        // Accept the provider's Retry-After independently of the timeout for each request.
+        timeoutMs: config.timeoutMs, maxRetries: config.maxAttempts - 1, maxRetryDelayMs: 0,
         ...(proxyFetch ? { fetch: proxyFetch } : {}),
         onPayload: (payload) => {
           if (!payload || typeof payload !== "object") return payload

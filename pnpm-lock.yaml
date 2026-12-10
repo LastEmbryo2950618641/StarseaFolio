@@ -4,6 +4,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  '@earendil-works/pi-ai@1.8.0': 540318c554c40671e145f701ee221aff4d5a8d9491a6294a85a72cf0971fd078
+
 importers:
 
   .:
@@ -43,7 +46,7 @@ importers:
         version: 1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(undici@8.9.0)(ws@8.18.3)(zod@4.4.3)
       '@earendil-works/pi-ai':
         specifier: 1.8.0
-        version: 1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(undici@8.9.0)(ws@8.18.3)(zod@4.4.3)
+        version: 1.8.0(patch_hash=540318c554c40671e145f701ee221aff4d5a8d9491a6294a85a72cf0971fd078)(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(undici@8.9.0)(ws@8.18.3)(zod@4.4.3)
       '@starseafolio/config':
         specifier: workspace:*
         version: link:../packages/config
@@ -4619,7 +4622,7 @@ snapshots:
 
   '@earendil-works/pi-agent-core@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(undici@8.9.0)(ws@8.18.3)(zod@4.4.3)':
     dependencies:
-      '@earendil-works/pi-ai': 1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(undici@8.9.0)(ws@8.18.3)(zod@4.4.3)
+      '@earendil-works/pi-ai': 1.8.0(patch_hash=540318c554c40671e145f701ee221aff4d5a8d9491a6294a85a72cf0971fd078)(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(undici@8.9.0)(ws@8.18.3)(zod@4.4.3)
       '@earendil-works/pi-schema': 1.8.0
     transitivePeerDependencies:
       - '@modelcontextprotocol/sdk'
@@ -4634,7 +4637,7 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-ai@1.8.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(undici@8.9.0)(ws@8.18.3)(zod@4.4.3)':
+  '@earendil-works/pi-ai@1.8.0(patch_hash=540318c554c40671e145f701ee221aff4d5a8d9491a6294a85a72cf0971fd078)(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(undici@8.9.0)(ws@8.18.3)(zod@4.4.3)':
     dependencies:
       '@anthropic-ai/sdk': 0.129.0(zod@4.4.3)
       '@aws-sdk/client-bedrock-runtime': 3.1127.0

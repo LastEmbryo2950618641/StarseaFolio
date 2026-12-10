@@ -445,7 +445,18 @@ export const synopsisAuthorAnswerSchema = z.discriminatedUnion("kind", [
 ])
 export type SynopsisAuthorAnswer = z.infer<typeof synopsisAuthorAnswerSchema>
 
+const networkRetryCountsSchema = z.object({
+  retryCount: z.number().int().positive(),
+  maxRetries: z.number().int().positive(),
+})
+export const synopsisConversationNetworkRetrySchema = z.discriminatedUnion("phase", [
+  networkRetryCountsSchema.extend({ phase: z.literal("waiting"), retryAtMs: z.number().int().nonnegative() }),
+  networkRetryCountsSchema.extend({ phase: z.enum(["requesting", "exhausted"]) }),
+])
+export type SynopsisConversationNetworkRetry = z.infer<typeof synopsisConversationNetworkRetrySchema>
+
 export const synopsisConversationStreamSnapshotSchema = z.object({
+  networkRetry: synopsisConversationNetworkRetrySchema.optional(),
   pendingQuestion: pendingSynopsisAuthorQuestionSchema.optional(),
   focusedSession: synopsisConversationSessionSchema.optional(),
   sessionId: idSchema.optional(),

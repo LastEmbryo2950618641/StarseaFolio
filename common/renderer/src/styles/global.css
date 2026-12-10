@@ -1134,7 +1134,8 @@ a.project-rail-download {
 }
 .post-commit-notice-close:hover { background: #5a4720; border-color: var(--warning); }
 
-.workbench-panels { min-height: 0; }
+.workbench-panels { min-width: 0; min-height: 0; }
+.workbench-panels > [data-panel] { min-width: 0; }
 .resize-handle { width: 5px; background: var(--border); position: relative; display: flex; align-items: center; justify-content: center; color: transparent; }
 .resize-handle:hover, .resize-handle[data-resize-handle-active] { background: var(--accent); color: var(--info); }
 
@@ -5207,9 +5208,19 @@ a.project-rail-download {
   flex-direction: column;
   background: var(--bg-primary);
 }
+.creation-desk-workspace,
+.creation-desk-body,
+.creation-desk-thread-wrap,
+.creation-desk-thread,
+.creation-desk-message,
+.creation-desk-message-body,
+.agent-structured-body,
+.agent-stream-activity,
+.agent-stream-activity-body {
+  min-width: 0;
+}
 .creation-desk-body {
   flex: 1 1 auto;
-  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
