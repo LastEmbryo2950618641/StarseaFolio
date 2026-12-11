@@ -43,23 +43,28 @@ describe("user message brackets", () => {
   })
 })
 
-it("preserves original deslop examples as reference and keeps the baseline active", () => {
+it("keeps prose voice rules concise and specialist references available on demand", () => {
   const voice = readResource("resources/v1/prompt-docs/system/03-writing-voice.md")
-  const baseline = readResource("resources/presentation/表现输出/描写规则/去AI味.md")
-  expect(extractPromptDocSection(voice, "phase:deslop-reference")).toContain("# 去 AI 味（deslop）")
-  expect(sharedStageMarkdown(voice)).not.toContain("# 去 AI 味（deslop）")
   const shared = sharedStageMarkdown(voice)
-  expect(extractPromptDocSection(voice, "phase:prose-craft-reference")).toContain("# 对话与台词（dialogue）")
-  expect(shared).not.toMatch(/# 对话与台词（dialogue）|一章至多一次|战术话轮与高密度台词专项/u)
-  expect(shared).toContain("不设每章配额")
   const description = readResource("resources/v1/prompt-docs/system/06-writing-description.md")
-  expect(shared).not.toContain("不强迫每句话承担战术")
+  expect(shared).toContain("人物的学养与专业性落在有根据的判断、证据和引用上")
+  expect(shared).toContain("不得无依据替人物添加知识、观点或口头禅")
+  expect(shared).toContain("《06 写作描写》")
+  expect(shared).not.toMatch(/# 对话与台词（dialogue）|# 去 AI 味（deslop）|战术话轮与高密度台词专项/u)
+  expect(voice.length).toBeLessThan(2500)
   expect(description).toContain("不强迫每句话承担战术")
-  expect(baseline).toContain("心理可以直写")
-  expect(baseline).toContain("我没事")
-  expect(baseline).toContain("刘悠没给她纸，也没给她编号")
-  expect(baseline).toContain("按本章任务决定是否留钩")
-  expect(baseline).toContain("美得不像话")
+  for (const resource of [
+    "resources/vendor/chinese-webnovel-skills/skills/deslop.md",
+    "resources/vendor/chinese-webnovel-skills/skills/dialogue.md",
+    "resources/vendor/chinese-webnovel-skills/skills/human.md",
+    "resources/vendor/chinese-webnovel-skills/skills/emotion.md",
+    "resources/vendor/webnovel-handbook/docs/core-writing/04-character-and-dialogue.md",
+    "resources/vendor/webnovel-handbook/docs/core-writing/37-project-style-bible-character-voice.md",
+    "resources/vendor/webnovel-handbook/docs/core-writing/106-naming-address-terminology-recognition-consistency.md",
+    "resources/vendor/webnovel-handbook/docs/advanced-craft/75-dialogue-subtext-tactical-conversation.md",
+    "resources/vendor/oh-story-claudecode/skills/story-long-analyze/references/style-profile-generator.md",
+    "resources/v1/webnovel-prose-logic.md",
+  ]) expect(readResource(resource).trim().length, resource).toBeGreaterThan(80)
 })
 
 it("maps eight business stages to distinct Markdown files, independent of Skill count", () => {

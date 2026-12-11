@@ -61,7 +61,9 @@ describe("skill selective loading", () => {
     expect(proseDiscuss.text).not.toContain("图的局部组织与查询路径")
     for (const { text } of [draft, proseDiscuss, await adapter.loadSynopsisDiscussSystemRules({ includeWritingDescription: true })]) {
       expect(text.split("## 正文基本要求")).toHaveLength(2)
-      expect(text).toMatch(/## 正文基本要求[\s\S]*先把事情写通[\s\S]*让人物说他在这个场合会说的话[\s\S]*用顺口、准确的中文[\s\S]*## 场面重心与信息投放/u)
+      expect(text).toMatch(/## 正文基本要求[\s\S]*先把事情写通[\s\S]*让人物说他在这个场合会说的话[\s\S]*按人物自身的思路与声口写每个角色[\s\S]*用顺口、准确的中文[\s\S]*## 场面重心与信息投放/u)
+      expect(text).toContain("不把所有人改成同一种解释腔")
+      expect(text).toContain("不擅自给角色添加设定中没有的知识、观点或口头禅")
       expect(text).toContain("不另加签字、请示、表态或新发现")
       expect(text).toContain("保留有用的停顿、读者得知关键信息的先后")
       expect(text).toContain("## 自动场景调度")
