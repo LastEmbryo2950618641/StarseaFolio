@@ -17,7 +17,7 @@ import { filterInventoryForSkillView } from "./skill-tree-filter.js"
 import { isChapterBodyMarkdownPath } from "../editor/synopsis-path.js"
 import { WorkspaceTreeContextMenu } from "./WorkspaceTreeContextMenu.js"
 import { workspaceTreeLabel } from "./workspace-tree-labels.js"
-import { filterVisiblePromptEntries, isPromptPath, promptTag, workspaceDirectoryBadge } from "./prompt-paths.js"
+import { filterVisiblePromptEntries, isPromptPath, isWorkDescriptionPromptPath, promptTag, workspaceDirectoryBadge } from "./prompt-paths.js"
 
 export const SETTINGS_LINEAGE_VIRTUAL_PATH = "__virtual__/设定沿革"
 
@@ -172,7 +172,8 @@ function TreeRow({
   const lockKind = resolveWorkspaceLockKind(node.path)
   // Prompt files are editable; show the fixed/message/stage tag instead of the scaffold lock.
   const promptFile = node.kind === "file" && isPromptPath(node.path)
-  const promptBadge = promptFile ? promptTag(node.path) ?? "提示词" : undefined
+  const workDescriptionPrompt = node.kind === "file" && isWorkDescriptionPromptPath(node.path)
+  const promptBadge = promptFile || workDescriptionPrompt ? promptTag(node.path) ?? "提示词" : undefined
   const skillFile = node.kind === "file" && isWorkspaceSkillPath(node.path)
   const fileBadge = skillFile ? "技能" : promptBadge
   const directoryBadge = node.kind === "directory" ? workspaceDirectoryBadge(node.path) : undefined
@@ -234,7 +235,8 @@ function TreeRow({
         <span className="tree-row-label" title={displayNameTitle}>{displayName}</span>
       </button>
       {fileBadge !== undefined
-        ? <UiTooltip label={skillFile ? "平台技能正文，只读预览" : "平台提示词，可编辑；保存前会确认写入全局提示词库"}>
+        ? <UiTooltip label={skillFile ? "平台技能正文，只读预览" : workDescriptionPrompt
+          ? "本作品的正文系统提示词，可编辑；只保存到本作品" : "平台提示词，可编辑；保存前会确认写入全局提示词库"}>
             <span className="tree-row-virtual-badge">{fileBadge}</span>
           </UiTooltip>
         : lockKind === undefined

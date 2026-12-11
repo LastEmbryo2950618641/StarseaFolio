@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import { INGESTION_STAGE_PROMPT_DOCS } from "@starseafolio/prompt-contracts"
+import { INGESTION_STAGE_PROMPT_DOCS, WRITING_DESCRIPTION_PROMPT_DOC } from "@starseafolio/prompt-contracts"
 
 import { NodeWorkspaceAdapter } from "../src/infrastructure/filesystem/node-workspace-adapter.js"
 import { NodePromptResourceAdapter } from "../src/infrastructure/prompts/node-prompt-resource-adapter.js"
@@ -14,6 +14,8 @@ import {
 } from "../src/infrastructure/prompts/prompt-library.js"
 
 const packageRoot = resolve(process.cwd(), "common/packages/prompt-contracts")
+const writingDescriptionPath = "基础规则/系统提示词/06-写作描写.md"
+const writingDescriptionMirror = `提示词/${writingDescriptionPath}`
 const temporaryDirectories: string[] = []
 
 async function temporaryLibrary(): Promise<PromptLibraryService> {
@@ -49,7 +51,7 @@ describe("prompt library", () => {
   it("seeds the fixed system/stage/dynamic prompt documents once", async () => {
     const library = await temporaryLibrary()
     await library.ensureSeeded()
-    expect(library.entries).toHaveLength(18)
+    expect(library.entries).toHaveLength(19)
     expect(library.entries.some((entry) => entry.libraryPath === "基础规则/系统提示词/06-讨论技能索引.md")).toBe(false)
     expect(library.entries.some((entry) => entry.libraryPath === "基础规则/系统提示词/03-去AI味与写作声音.md")).toBe(true)
     expect(library.entries.some((entry) => entry.libraryPath === "基础规则/阶段提示词/02-构思阶段.md")).toBe(true)
@@ -58,6 +60,7 @@ describe("prompt library", () => {
     const files = await library.buildWorkspaceMirrorFiles()
     const byPath = new Map(files.map((file) => [file.relativePath, file.markdown]))
     expect(byPath.has("提示词/基础规则/系统提示词/03-去AI味与写作声音.md")).toBe(true)
+    expect(byPath.get(writingDescriptionMirror)).toContain("## 局部改稿保真")
     expect(byPath.has("提示词/基础规则/阶段提示词/02-构思阶段.md")).toBe(true)
     const ingestion = byPath.get("提示词/基础规则/阶段提示词/04-章节入库阶段.md")
     expect(ingestion).toContain("# 章节入库阶段")
@@ -169,12 +172,15 @@ describe("prompt library", () => {
     const prompts = new NodePromptResourceAdapter(packageRoot, library)
     const compose = await prompts.loadComposePrompt("full")
     const discuss = await prompts.loadDefaultPromptPack("synopsis_discuss")
-    expect(compose.text).toContain("<review-draft-style/>")
-    expect((await prompts.loadComposePrompt()).text).not.toMatch(/review-draft-style|## 完整构思|## 直接编辑|## 只读终审/u)
-    expect((await prompts.loadComposePrompt("edit")).text).toContain("只读写本轮任务所需的材料")
+    expect(compose.text).toContain("<composition-review-result>")
+    expect(compose.text).toContain("两审都通过，才保存最终草稿版本")
+    expect((await prompts.loadComposePrompt()).text).not.toMatch(/<composition-review-result>|## 完整构思|## 直接编辑|## 只读终审/u)
+    const edit = (await prompts.loadComposePrompt("edit")).text
+    expect(edit).toContain("只读写本轮任务所需的材料")
+    expect(edit).not.toContain("<composition-review-result>")
     const review = (await prompts.loadComposePrompt("review")).text
     expect(review).toContain("独立去 AI 味审核使用同一份草稿")
-    expect(review).not.toContain("<review-draft-style/>")
+    expect(review).not.toContain("<composition-review-result>")
     expect(compose.text + discuss.text).not.toMatch(/开始推演|批量推演|start_turn|chapterDraftProposal|contentMarkdown|开书冷启动/u)
     const composeDraftSkill = (await prompts.loadSkill("outline-to-draft")).text
     expect(composeDraftSkill).toContain("【skill:outline-to-draft】")
@@ -228,8 +234,18 @@ describe("prompt library", () => {
     const oldUser = join(root, "提示词/用户规则/消息前后/用户消息后")
     await mkdir(oldBase, { recursive: true })
     await mkdir(oldUser, { recursive: true })
+    await mkdir(join(root, "提示词/基础规则/系统提示词"), { recursive: true })
     await writeFile(join(oldBase, "01-用户消息前.md"), "# 消息前\r\n")
     await writeFile(join(oldUser, "规则.md"), "自定义消息后规则\n")
+    await writeFile(join(root, writingDescriptionMirror), "# 已过期的工作区镜像\n", "utf8")
+    const editedDescription = "# 作者修改后的描写原则\n"
+    const previousManifest = await readSeedManifest(library)
+    await library.write(writingDescriptionPath, editedDescription)
+    await library.ensureSeeded()
+    const prompts = new NodePromptResourceAdapter(packageRoot, library)
+    expect((await readSeedManifest(library)).seeds[writingDescriptionPath]).toBe(previousManifest.seeds[writingDescriptionPath])
+    expect((await prompts.loadSynopsisDiscussSystemRules({ includeWritingDescription: true })).text).toContain(editedDescription.trim())
+    expect((await prompts.loadTurnSystemRules({ phase: "draft", workflow: "turn" })).text).toContain(editedDescription.trim())
     await new NodeWorkspaceAdapter().ensurePlatformDocuments(root, {
       worldRulesOverview: "# 总览\n",
       baseRules: "# 规则\n",
@@ -252,6 +268,7 @@ describe("prompt library", () => {
       promptLibraryFiles: await library.buildWorkspaceMirrorFiles(),
     })
     const adapter = new NodeWorkspaceAdapter()
+    expect(await adapter.readMarkdown(root, writingDescriptionMirror)).toBe(editedDescription)
     const stageDirectory = "提示词/基础规则/阶段提示词"
     expect(await readdir(join(root, stageDirectory))).toEqual([
       "01-新章节阶段.md", "02-构思阶段.md", "04-章节入库阶段.md",
@@ -287,11 +304,13 @@ describe("prompt library", () => {
     expect((await readSeedManifest(library)).seeds[targetPath]).toBe(seededDigest)
   })
 
-  it("updates a document whose file still matches the recorded seed digest", async () => {
+  it.each([
+    ["基础规则/阶段提示词/02-构思阶段.md", "resources/v1/prompt-docs/stages/02-compose.md"],
+    [writingDescriptionPath, WRITING_DESCRIPTION_PROMPT_DOC],
+  ])("updates %s when its file still matches the recorded seed digest", async (targetPath, resourcePath) => {
     const library = await temporaryLibrary()
     await library.ensureSeeded()
-    const targetPath = "基础规则/阶段提示词/02-构思阶段.md"
-    const previousSeed = "# 旧版阶段提示词\n\nOLD-SEED-CONTENT\n"
+    const previousSeed = "# 旧版默认提示词\n\nOLD-SEED-CONTENT\n"
     await writeFile(join(library.libraryRoot, targetPath), previousSeed, "utf8")
     const manifest = await readSeedManifest(library)
     await writeFile(
@@ -301,9 +320,11 @@ describe("prompt library", () => {
     )
 
     await library.ensureSeeded()
-    const bundled = await bundledMarkdown({ resourcePath: "resources/v1/prompt-docs/stages/02-compose.md" })
+    const bundled = await bundledMarkdown({ resourcePath })
     expect(await readFile(join(library.libraryRoot, targetPath), "utf8")).toBe(bundled)
     expect((await readSeedManifest(library)).seeds[targetPath]).toBe(seedDigest(bundled))
+    const mirrors = await library.buildWorkspaceMirrorFiles()
+    expect(mirrors.find((file) => file.relativePath === `提示词/${targetPath}`)?.markdown).toBe(bundled)
   })
 
   it("seeds compose from the current document even when retired stage files exist", async () => {

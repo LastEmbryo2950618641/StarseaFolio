@@ -8,6 +8,7 @@ export class ModelContextAppender {
     modelRequest: unknown,
     previousMessages: readonly VisibleModelContextMessage[],
     separateAuthorMessage?: string,
+    projectEvidence?: (evidence: unknown) => unknown,
   ): unknown {
     const source = asRecord(modelRequest)
     const input = asRecord(source.input)
@@ -18,7 +19,8 @@ export class ModelContextAppender {
     ))
     const resurfacedReadIds = arrayOfStrings(input.resurfacedReadIds)
     const readEvidence = selectNewEvidence(input.readEvidence, previousInputs, resurfacedReadIds)
-    const presentationEvidence = readEvidence.filter(isPresentationEvidence)
+    const presentationEvidence = readEvidence.filter(isPresentationEvidence).map(evidence =>
+      projectEvidence === undefined ? evidence : projectEvidence(evidence))
     const factualEvidence = readEvidence.filter((evidence) => !isPresentationEvidence(evidence))
     const readIds = new Set(readEvidence.flatMap((value) => {
       const readId = asRecord(value).readId

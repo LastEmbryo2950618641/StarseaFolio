@@ -44,6 +44,7 @@ export type ChapterPresentationBudget = Readonly<{
 export function chapterPresentationPhaseAppendix(
   presentation: ChapterPresentationBudget | undefined,
   phase: AIPhase,
+  writingDescriptionSystem = false,
 ): string | undefined {
   if (presentation === undefined || (phase !== "draft" && phase !== "synopsis_discuss")) return undefined
   const referenceWordCount = Math.round((presentation.minimumWordCount + presentation.maximumWordCount) / 2)
@@ -62,7 +63,10 @@ export function chapterPresentationPhaseAppendix(
     }))
   }
   const baselines = { sensory: SENSORY_DESCRIPTION_RULE_PATH, polish: DEAI_DESCRIPTION_RULE_PATH }
-  if (isAutoDescriptionSelection(presentation.descriptionRulePath)) {
+  if (writingDescriptionSystem) {
+    const description = isAutoDescriptionSelection(presentation.descriptionRulePath) ? "自动" : formatPath(presentation.descriptionRulePath)
+    lines.push("", `### 本轮描写：${description}\n通用感官、场面调度与局部改稿遵循系统提示词《06 写作描写》。锁定场面卡时，按该卡处理适用场面。`)
+  } else if (isAutoDescriptionSelection(presentation.descriptionRulePath)) {
     lines.push("", renderRuntimePrompt("chapter-settings", "auto-description", { auto: AUTO_DESCRIPTION_RULE_PATH, ...baselines }))
   } else {
     lines.push("", renderRuntimePrompt("chapter-settings", "selected-description", {

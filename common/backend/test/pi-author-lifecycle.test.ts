@@ -168,6 +168,57 @@ function expectProviderFocus(context: TranscriptContext, session: SynopsisConver
   })
 }
 
+it("loads all current work descriptions as system rules and refreshes them after a file save and on the next turn", async () => {
+  const old = "旧版专用笔法：盯住柜台上的纸角。", current = "新版专用笔法：留意没说完的话。"
+  const secondRule = "次规则正文：只写视点人物能看到的神色。"
+  const locked = "表现输出/描写规则/近景跟随.md", style = "表现输出/笔风规则/默认笔风规则.md"
+  const lockedText = "选中场面卡：窗框特写规则。", styleText = "选择的笔风：说话常有停顿。", excluded = "未选场面卡：禁入标识。"
+  const alternate = "表现输出/笔风规则/测试笔风.md", alternateText = "另一笔风：对话平实自然。"
+  let calls = 0
+  const h = await book(context => {
+    calls += 1
+    const system = providerSystemText(context)
+    expect(system).toContain("# 06 写作描写")
+    expect(system).toContain("## 局部改稿保真")
+    const firstSystem = context.messages[0]
+    expect(firstSystem?.role === "system" ? getSystemMessageText(firstSystem) : "").toContain("## 交锋、举证与人物措辞")
+    expect(JSON.stringify(context.messages).split("## 交锋、举证与人物措辞")).toHaveLength(2)
+    expect(system).toContain(secondRule)
+    expect(system).toContain(calls <= 2 ? old : current)
+    expect(system).not.toContain(calls <= 2 ? current : old)
+    const first = context.messages[0]
+    expect(first?.role === "system" && first.toolsAdded?.some(tool => tool.name === "read_file")).toBe(true)
+    const material = context.messages.find(m => m.role === "user" && typeof m.content === "string" && m.content.startsWith("以下是本书当前材料快照"))
+    const data = JSON.parse(String(material?.content).split("\n")[1]!)
+    const evidence = data.readEvidence as { ownerId: string; semanticText: string }[]
+    expect(evidence.find(row => row.ownerId === locked)?.semanticText).toBe(lockedText)
+    expect(evidence.some(row => [path, second, style, alternate, "表现输出/描写规则/感官描写.md", "表现输出/描写规则/去AI味.md"].includes(row.ownerId))).toBe(false)
+    expect(system).not.toContain(lockedText)
+    expect(system).toContain(calls === 4 ? alternateText : styleText)
+    expect(system).not.toContain(calls === 4 ? styleText : alternateText)
+    expect(system.split("### 本轮选用的笔风规则")).toHaveLength(2)
+    expect(JSON.stringify(evidence)).not.toContain(excluded)
+    if (calls === 1) return piCall("read_file", { path })
+    if (calls === 2) {
+      const receipt = piReceipts(context).at(-1)
+      return piCall("edit_file", { path, baseDigest: receipt.result.baseDigest, ops: [{ oldText: old, newText: current }] })
+    }
+    if (calls === 3) expect(piReceipts(context).at(-1)?.status).toBe("file_edited")
+    return fauxAssistantMessage("处理完成。")
+  })
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, path, old)
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, second, secondRule)
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, locked, lockedText)
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, style, styleText)
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, alternate, alternateText)
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, "表现输出/描写规则/过场白描.md", excluded)
+  const presentation = { minimumWordCount: 1, maximumWordCount: 300, descriptionRulePath: locked }
+  await chat(h, "修改第一条作品描写规则。", { presentation })
+  const next = await chat(h, "切换笔风，讨论下一段的写法。", { presentation: { ...presentation, proseStyleRulePath: alternate } })
+  expect(calls).toBe(4)
+  expect(next.appendedDraft).toBeUndefined()
+})
+
 it.each([
   [{ kind: "option", optionIndex: 0 }, "作者回答：从修伞铺开始"],
   [{ kind: "custom", text: "让林棠先去车站。" }, "作者回答：让林棠先去车站。"],
@@ -237,6 +288,7 @@ it.each(["continue", "stop", "compressor fails"] as const)("folds complete Pi ex
   const answer = { kind: "custom", text: "保留站台回声，不改草稿。" }
   const summary = "读过站台和售票窗两份样章，回声是可保留的意象。"
   const readIds = ["read-platform", "read-ticket-window"]
+  const referenceA = "参考文件/站台样章.md", referenceB = "参考文件/售票窗样章.md"
   const excerpts = ["The echo stops at the end of the platform. ", "The ticket window closes at midnight. "]
   let calls = 0
   let compressionCalls = 0
@@ -245,8 +297,8 @@ it.each(["continue", "stop", "compressor fails"] as const)("folds complete Pi ex
   const h = await book(context => {
     calls += 1
     const receipts = context.messages.filter(message => message.role === "toolResult")
-    if (calls === 1) return batch(fauxToolCall("read_file", { path }, { id: readIds[0] }),
-      fauxToolCall("read_file", { path: second }, { id: readIds[1] }))
+    if (calls === 1) return batch(fauxToolCall("read_file", { path: referenceA }, { id: readIds[0] }),
+      fauxToolCall("read_file", { path: referenceB }, { id: readIds[1] }))
     if (calls === 2) {
       expect(receipts.map(message => message.toolCallId)).toEqual(readIds)
       expect(receipts.map(message => message.isError)).toEqual([false, false])
@@ -255,6 +307,8 @@ it.each(["continue", "stop", "compressor fails"] as const)("folds complete Pi ex
     }
     expect(calls).toBeLessThanOrEqual(4)
     expectProviderFocus(context, session)
+    expect(providerSystemText(context)).toContain("# 06 写作描写")
+    expect(providerSystemText(context)).toContain("折叠后仍生效的作品描写：保留站台回声。")
     expect(context.messages.some(message => message.role === "system" && message.toolsAdded?.some(tool => tool.name === "read_file"))).toBe(true)
     expect(context.messages.some(message => message.role === "user" && message.content === authorText)).toBe(true)
     expect(receipts.find(message => message.toolCallId === "clarify")).toMatchObject({ isError: false })
@@ -269,7 +323,7 @@ it.each(["continue", "stop", "compressor fails"] as const)("folds complete Pi ex
       expect(receipts.slice(0, 2).map(message => message.toolCallId)).toEqual(readIds)
       expect(serialized).not.toContain(summary)
     }
-    if (calls === 3) return batch(fauxToolCall("read_file", { path: second }, { id: "read-again" }))
+    if (calls === 3) return batch(fauxToolCall("read_file", { path: referenceB }, { id: "read-again" }))
     return fauxAssistantMessage("已和作者确认保留站台回声。")
   }, undefined, {
     contextWindow: 24_000,
@@ -289,8 +343,9 @@ it.each(["continue", "stop", "compressor fails"] as const)("folds complete Pi ex
       return { summary, usage: { inputTokens: 187, outputTokens: 19, latencyMs: 1 } }
     },
   })
-  await h.workspace.saveUserMarkdown(h.workspaceRootRef, path, excerpts[0]!.repeat(500))
-  await h.workspace.saveUserMarkdown(h.workspaceRootRef, second, excerpts[1]!.repeat(500))
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, referenceA, excerpts[0]!.repeat(500))
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, referenceB, excerpts[1]!.repeat(500))
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, "表现输出/本作品描写/回声规则.md", "折叠后仍生效的作品描写：保留站台回声。")
   const settings = await rpc<ProjectSettings>(h.facade, h, "project.settings.read")
   await rpc(h.facade, h, "project.settings.save", { settings: { ...settings,
     execution: { ...settings.execution, contextCompactionThresholdRatio: 0.5, contextCompressionTargetRatio: 0.4 },

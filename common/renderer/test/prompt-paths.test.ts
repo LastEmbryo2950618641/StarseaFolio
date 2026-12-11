@@ -82,15 +82,22 @@ describe("prompt paths", () => {
 
   it("labels presentation directories that inject or share prompt overlays", () => {
     expect(workspaceDirectoryBadge("表现输出/本作品描写")).toEqual({
-      label: "构思阶段",
-      tooltip: "本文件夹内提示词在构思阶段全部注入讨论与生成",
+      label: "系统提示词",
+      tooltip: "本目录的 Markdown 全部作为本书的正文系统提示词，适用于写作、续写和改稿。仅当前作品生效。",
     })
     expect(workspaceDirectoryBadge("表现输出\\本作品描写")).toEqual({
-      label: "构思阶段",
-      tooltip: "本文件夹内提示词在构思阶段全部注入讨论与生成",
+      label: "系统提示词",
+      tooltip: "本目录的 Markdown 全部作为本书的正文系统提示词，适用于写作、续写和改稿。仅当前作品生效。",
     })
     expect(workspaceDirectoryBadge("表现输出/描写规则")?.label).toBe("共享")
-    expect(workspaceDirectoryBadge("表现输出/笔风规则")?.label).toBe("共享")
+    expect(workspaceDirectoryBadge("表现输出/笔风规则")?.label).toBe("可选系统提示词")
+    expect(workspaceDirectoryBadge("表现输出\\笔风规则")?.tooltip).toContain("仅当前选中")
+    expect(isPromptPath("表现输出/笔风规则/默认笔风规则.md")).toBe(false)
+    expect(promptTag("表现输出/本作品描写/作品风格.md")).toBe("系统")
+    expect(promptTag("表现输出\\本作品描写\\神态.md")).toBe("系统")
+    expect(promptTag("表现输出/本作品描写/子目录/风格.md")).toBeUndefined()
+    expect(isPromptPath("表现输出/本作品描写/作品风格.md")).toBe(false)
+    expect(promptTag("提示词/基础规则/系统提示词/06-写作描写.md")).toBe("系统")
     expect(workspaceDirectoryBadge("表现输出/本作品描写/作品风格.md")).toBeUndefined()
     expect(workspaceDirectoryBadge("设定集")).toBeUndefined()
   })

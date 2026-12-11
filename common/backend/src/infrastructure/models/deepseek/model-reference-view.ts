@@ -168,6 +168,7 @@ function createModelInput(value: unknown): unknown {
     phaseRunIds: ignoredPhaseRunIds,
     workspaceCatalog,
     readEvidence,
+    activePresentationReadIds: ignoredActivePresentationReadIds,
     retrievalGaps,
     verificationProbeExecutions,
     validationArtifacts: ignoredValidationArtifacts,
@@ -181,6 +182,7 @@ function createModelInput(value: unknown): unknown {
   void ignoredSourceUnitIds
   void ignoredPhaseRunIds
   void ignoredValidationArtifacts
+  void ignoredActivePresentationReadIds
   return {
     ...semanticInput,
     ...(synopsisDiscuss === undefined

@@ -14,6 +14,8 @@ import {
   SETTINGS_REVISION_GUIDE_RESOURCE,
   WEBNOVEL_PROSE_LOGIC_RESOURCE,
   WEBNOVEL_VENDOR_WRITE_RULE_RESOURCES,
+  WRITING_DESCRIPTION_PROMPT_DOC,
+  WRITING_VOICE_PROMPT_DOC,
   PLATFORM_BASE_RULE_RESOURCES,
   SYNOPSIS_DISCUSS_BASE_RULE_RESOURCES,
   PLATFORM_SKILLS,
@@ -104,7 +106,7 @@ describe("prompt contracts", () => {
     expect(resolvePassivePromptDefinition("formal-draft-writing")?.resourcePath).toBe(OUTLINE_TO_DRAFT_GUIDE_RESOURCE)
     expect(defaultPromptIdsForPhase("settings_extraction")).toEqual([])
     expect(defaultPromptIdsForPhase("synopsis_discuss")).toEqual(["discuss-workflow", "plot-synopsis"])
-    const skillIds = ["user-to-synopsis", "synopsis-to-outline", "outline-to-draft", "draft-style-review"]
+    const skillIds = ["user-to-synopsis", "synopsis-to-outline", "outline-to-draft", "setting-logic-review", "draft-style-review"]
     expect(PLATFORM_SKILLS.map(({ id }) => id)).toEqual(skillIds)
     for (const id of skillIds) {
       expect(resolveSkillDefinition(id)).toMatchObject({
@@ -262,7 +264,7 @@ describe("prompt contracts", () => {
     expect(defaultPromptIdsForPhase("synopsis_discuss")).not.toContain("book-cold-start")
     const draftSkill = readResource("resources/skills/outline-to-draft/SKILL.md")
     expect(draftSkill).toContain("回读新旧接缝")
-    expect(draftSkill).toContain("段末是否重述刚写过的动作或反应")
+    expect(draftSkill).toContain("按《06 写作描写》回读当前场面与替换接缝")
     expect(defaultPromptIdsForPhase("settings_extraction")).toEqual([])
     expect(defaultPromptIdsForPhase("synopsis_discuss")).not.toContain("settings-revision")
     const settingsExtractionPrompt = readResource(promptDefinitions.settings_extraction.resourcePath)
@@ -277,8 +279,8 @@ describe("prompt contracts", () => {
     expect(readResource(PLOT_SYNOPSIS_GUIDE_RESOURCE)).toContain("作品风格.md")
     expect(readResource(PLOT_SYNOPSIS_GUIDE_RESOURCE)).toContain("具体句段、描写密度和机位由执笔时按场面决定")
     const draftGuide = readResource(OUTLINE_TO_DRAFT_GUIDE_RESOURCE)
-    expect(draftGuide).toContain("结合 `作品风格.md` 和已发布前文写作")
-    expect(draftGuide).toContain("按场面分配详略")
+    expect(draftGuide).toContain("`作品风格.md` 和已发布前文写作")
+    expect(draftGuide).toContain("场面重心、信息投放、对白与描写遵循系统提示词《06 写作描写》")
     expect(draftGuide).toContain("按作者明确的数量、禁用内容和篇幅核对实际文本")
     expect(readResource("resources/presentation/表现输出/描写规则/感官描写.md")).toContain("按场面、人物视点和作品语气决定")
     expect(ruleAssembly).toContain("本阶段没有正文或长文本字段")
@@ -355,7 +357,8 @@ describe("prompt contracts", () => {
     const guide = readFileSync(resolve(packageRoot, OUTLINE_TO_DRAFT_GUIDE_RESOURCE), "utf8")
     expect(guide).toContain("# 用户要求 + 梗概 + 细纲 → 正文草稿")
     expect(guide).toContain("回读核对剧情必达项")
-    expect(guide).toContain("按场面分配详略")
+    expect(guide).toContain("场面重心、信息投放、对白与描写遵循系统提示词《06 写作描写》")
+    expect(guide).not.toContain("## 场面重心与信息投放")
     expect(guide).toContain("artifact.contentMarkdown")
     const runtime = readFileSync(resolve(packageRoot, "resources/v1/runtime/turn-context.md"), "utf8")
     expect(runtime).toContain("宿主随正式 `draft` 提供的 `formal-draft-writing`")
@@ -369,7 +372,8 @@ describe("prompt contracts", () => {
     const outlineToDraft = readFileSync(resolve(packageRoot, "resources/skills/outline-to-draft/SKILL.md"), "utf8")
     const plotSynopsis = readFileSync(resolve(packageRoot, PLOT_SYNOPSIS_GUIDE_RESOURCE), "utf8")
     const synopsisDiscuss = readFileSync(resolve(packageRoot, promptDefinitions.synopsis_discuss.resourcePath), "utf8")
-    const prose = readFileSync(resolve(packageRoot, WEBNOVEL_PROSE_LOGIC_RESOURCE), "utf8")
+    const voice = readFileSync(resolve(packageRoot, WRITING_VOICE_PROMPT_DOC), "utf8").split("<!-- /source:v1/webnovel-prose-logic.md -->")[0]
+    const description = readFileSync(resolve(packageRoot, WRITING_DESCRIPTION_PROMPT_DOC), "utf8")
 
     expect(userToSynopsis).toContain("作者已有明确分场或草稿时，可从中提取")
     expect(plotSynopsis).toContain("用户本轮明确要求重写或改变既有事实时")
@@ -384,18 +388,18 @@ describe("prompt contracts", () => {
     expect(outlineToDraft).toContain("依据作者指定稿续写或修订，未指定时先用当前工作稿")
     expect(outlineToDraft).toContain("局部修改保留范围外的场景和文字，只做必要衔接")
     expect(outlineToDraft).toContain("回读成文核对必达场面、章末结果、人物／对象覆盖和可辨识性、视点、设定及时空连续性")
-    expect(outlineToDraft).toContain("核对人物声口和当下处境")
+    expect(outlineToDraft).toContain("正文写法遵循系统提示词《06 写作描写》")
     expect(outlineToDraft).toContain("字数按界面口径核验，标题不计，去空白后计字符，标点计入")
     expect(synopsisDiscuss).toContain("planningWriteIntent")
     expect(synopsisDiscuss).toContain("授权内受影响的材料走当前结构化字段或专用工具提交")
     const compose = readFileSync(resolve(packageRoot, "resources/v1/prompt-docs/stages/02-compose.md"), "utf8")
     expect(compose).toContain("写入仅限本轮获准的材料")
     expect(compose).toContain("规划材料不等同于修改目标或设定")
-    expect(prose).toContain("蒙太奇保结果")
-    expect(prose).toContain("整章长度服从创作台预算")
-    expect(prose).toContain("不要求每种手段都出现")
-    expect(prose).toContain("不把要求逐条改写成说明或动作清单")
-    expect(prose).toContain("不规定固定章数")
+    expect(voice).toContain("整章长度服从创作台预算")
+    expect(voice).toContain("不规定固定章数")
+    expect(voice).not.toContain("蒙太奇保结果")
+    expect(description).toContain("不直接把要求换成旁白总结或动作清单")
+    expect(description).toContain("不按清单全加")
   })
 
   it("keeps scene structure and chapter endings adaptive to the requested story", () => {
@@ -404,17 +408,17 @@ describe("prompt contracts", () => {
     const synopsisToOutline = readFileSync(resolve(packageRoot, "resources/skills/synopsis-to-outline/SKILL.md"), "utf8")
     const plotSynopsis = readFileSync(resolve(packageRoot, PLOT_SYNOPSIS_GUIDE_RESOURCE), "utf8")
     const userToSynopsis = readFileSync(resolve(packageRoot, "resources/skills/user-to-synopsis/SKILL.md"), "utf8")
-    const prose = readFileSync(resolve(packageRoot, WEBNOVEL_PROSE_LOGIC_RESOURCE), "utf8")
+    const description = readFileSync(resolve(packageRoot, WRITING_DESCRIPTION_PROMPT_DOC), "utf8")
 
     expect(outlineToDraft).toContain("续写先细读上一章结尾")
-    expect(outlineToDraft).toContain("快切仍给关键行动、差异化反应和后果足够篇幅")
-    expect(outlineToDraft).toContain("并非每场都要有冲突、选择、代价或反转")
+    expect(description).toContain("仍要让读者看清关键行动、不同人物或势力的反应，以及实际发生的后果")
+    expect(description).toContain("不要求每场都出现冲突、选择、代价或反转")
     expect(synopsisToOutline).toContain("不给每场套同一栏目")
     expect(synopsisToOutline).toContain("安静场面可以靠视角、关系或氛围组织，不补造冲突")
     expect(plotSynopsis).toContain("结尾也可以完成事件、落在情绪或关系变化")
     expect(userToSynopsis).toContain("写清本章从哪里接起")
     expect(userToSynopsis).toContain("结尾可以落在事件、关系或情绪上，不强设新钩子")
-    expect(prose).toContain("章节结尾按当前叙事任务选择落点")
+    expect(description).toContain("章节结尾按当前叙事任务选择落点")
   })
 
   it("accepts model-interpreted planning write intents without parsing the user message", () => {
@@ -478,12 +482,14 @@ describe("prompt contracts", () => {
     expect(revision).toContain("人物一人一份")
     expect(revision).toContain("characterOperations")
     expect(revision).toContain("姓名、性别、性格、背景")
-    expect(guide).toContain("保留人物的性格和选择")
+    const description = readFileSync(resolve(packageRoot, WRITING_DESCRIPTION_PROMPT_DOC), "utf8")
+    expect(description).toContain("言行和反应符合人物的性格、经历与处境；即使处于被动，也保留人物自己的判断")
+    expect(guide).toContain("与相关人物材料和已确认事实核对性格、背景与状态")
     expect(guide).toContain("结合设定核对人物状态、称谓")
     expect(guide).not.toContain("characterOperations")
     const draftSkill = readFileSync(resolve(packageRoot, "resources/skills/outline-to-draft/SKILL.md"), "utf8")
     expect(draftSkill).toContain("核对人物称谓、关系、伤势与资源")
-    expect(draftSkill).toContain("即使处在被动局面，也要有符合其性格的判断和反应")
+    expect(draftSkill).toContain("正文写法遵循系统提示词《06 写作描写》")
     expect(draftSkill).not.toContain("characterOperations")
     expect(extraction).toContain("姓名")
     expect(extraction).toContain("性别")

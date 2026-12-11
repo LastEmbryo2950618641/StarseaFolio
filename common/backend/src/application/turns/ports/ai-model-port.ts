@@ -221,7 +221,7 @@ export interface PromptResourcePort {
   loadSettingsRevisionGuide(): Promise<PromptResource>
   loadDiscussCreationDeskWorkflow(): Promise<PromptResource>
   loadTurnSystemRules(input?: Readonly<{ phase?: AIPhase; workflow?: string; includeProseRules?: boolean }>): Promise<PromptResource>
-  loadSynopsisDiscussSystemRules(input?: Readonly<{ includeProseRules?: boolean }>): Promise<PromptResource>
+  loadSynopsisDiscussSystemRules(input?: Readonly<{ includeProseRules?: boolean; includeWritingDescription?: boolean }>): Promise<PromptResource>
   loadPhase(phase: AIPhase, stage?: "ingestion" | "compose"): Promise<PromptResource>
   /** Editable business-stage instructions, selected by the host's action rather than the model subphase. */
   loadNewChapterDiscussion?(): Promise<PromptResource>
@@ -267,6 +267,8 @@ export type TurnPhaseInput = Readonly<{
   sourceUnitIds: readonly string[]
   phaseRunIds: readonly string[]
   readEvidence: readonly TurnReadEvidence[]
+  /** Immutable mandatory presentation reads from this turn; not inherited or requested by the model. */
+  activePresentationReadIds?: readonly string[]
   resurfacedReadIds?: readonly string[]
   retrievalGaps: readonly TurnRetrievalGap[]
   verificationProbeExecutions?: readonly VerificationProbeExecution[]

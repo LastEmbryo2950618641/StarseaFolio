@@ -87,7 +87,12 @@ export function userPromptTypes(category: PromptCategory): readonly string[] {
 }
 
 /** 文件标签：系统 / 消息前 / 消息后 / xx阶段。 */
+export function isWorkDescriptionPromptPath(path: string): boolean {
+  return /^表现输出\/本作品描写\/[^/]+\.md$/u.test(normalizeWorkspacePath(path))
+}
+
 export function promptTag(path: string): PromptTag | undefined {
+  if (isWorkDescriptionPromptPath(path)) return "系统"
   const normalized = normalizeWorkspacePath(path)
   if (!normalized.startsWith(`${PROMPT_DIRECTORY}/`)) return undefined
   const [scope, category, ...rest] = segments(normalized)
@@ -136,7 +141,13 @@ export type WorkspaceDirectoryBadge = Readonly<{
 /** 文件夹侧徽标：标明该目录内提示词/规则在何范围生效或于何阶段注入。 */
 export function workspaceDirectoryBadge(path: string): WorkspaceDirectoryBadge | undefined {
   const normalized = normalizeWorkspacePath(path)
-  if (normalized === "表现输出/描写规则" || normalized === "表现输出/笔风规则") {
+  if (normalized === "表现输出/笔风规则") {
+    return {
+      label: "可选系统提示词",
+      tooltip: "在写作设置中单选笔风，仅当前选中的 Markdown 作为正文系统提示词；文件仍为所有作品共享。",
+    }
+  }
+  if (normalized === "表现输出/描写规则") {
     return {
       label: "共享",
       tooltip: "所有作品共享，修改会对所有作品生效",
@@ -144,8 +155,8 @@ export function workspaceDirectoryBadge(path: string): WorkspaceDirectoryBadge |
   }
   if (normalized === "表现输出/本作品描写") {
     return {
-      label: "构思阶段",
-      tooltip: "本文件夹内提示词在构思阶段全部注入讨论与生成",
+      label: "系统提示词",
+      tooltip: "本目录的 Markdown 全部作为本书的正文系统提示词，适用于写作、续写和改稿。仅当前作品生效。",
     }
   }
   return undefined

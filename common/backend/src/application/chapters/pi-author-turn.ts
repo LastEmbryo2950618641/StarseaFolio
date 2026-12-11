@@ -152,6 +152,9 @@ function collectPiFoldGroups(messages: readonly Message[], ids: WeakMap<Message,
 type ChapterTurnInput = Readonly<{
   projectId: string; sessionId: string; turnId: string; binding: AuthorModelBinding
   history: readonly ModelContextMessage[]; systemPrompt: string; materials: string
+  /** Writing rules projected only onto the provider request, never into conversation history. */
+  selectedProseStyleSystemPrompt?: string
+  workDescriptionSystemPrompt?: () => string
   entry: { source: "author"; text: string; brackets?: UserMessageBrackets } | { source: "host"; instruction: string }
   now: () => number; signal?: AbortSignal; deadlineAtMs?: number
   available: (name: DiscussProviderToolName) => boolean
@@ -398,8 +401,19 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
     async transformContext(messages, piSignal) {
       const operationSignal = piSignal ? AbortSignal.any([signal, piSignal]) : signal
       operationSignal.throwIfAborted()
-      const context = needsFollowUp() ? [...messages, { role: "system" as const, timestamp: now(),
-        content: "本轮已有创作工具回执。需要继续处理时，照常调用合适的工具。当前任务已完成或无法继续时，下一条响应必须单独调用 ask_question（purpose=follow_up），在 summary 中总结真实结果，在 options 中提供具体的下一步建议。作者限制的改稿和发布范围仍然有效。" }] : messages
+      const first = messages[0]
+      const workDescription = input.workDescriptionSystemPrompt?.()
+      // Pi's leading system message also carries the tool declarations. Preserve those and
+      // project the current rules anew, so neither tool continuations nor folds replay old rules.
+      const selectedProse = input.selectedProseStyleSystemPrompt
+      const projected = (selectedProse || workDescription) && first?.role === "system"
+        ? [{ ...first, sections: { ...first.sections,
+          ...(selectedProse ? { "selected-prose-style": selectedProse } : {}),
+          ...(workDescription ? { "work-description": workDescription } : {}),
+        } }, ...messages.slice(1)]
+        : messages
+      const context = needsFollowUp() ? [...projected, { role: "system" as const, timestamp: now(),
+        content: "本轮已有创作工具回执。需要继续处理时，照常调用合适的工具。当前任务已完成或无法继续时，下一条响应必须单独调用 ask_question（purpose=follow_up），在 summary 中总结真实结果，在 options 中提供具体的下一步建议。作者限制的改稿和发布范围仍然有效。" }] : projected
       return compact(context, operationSignal)
     },
     prepareRequest() { check() },

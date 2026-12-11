@@ -3001,6 +3001,28 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(finalMessage).not.toContain("Draft path rule")
   })
 
+  it("keeps query draft output on fact rules without fiction-writing prompts", async () => {
+    const request = createRequest({ phase: "draft", input: { workflow: "query", readEvidence: [], artifacts: {} } })
+    const requests: Parameters<DeepSeekCompletionClient["complete"]>[0]["messages"][] = []
+    const complete: DeepSeekCompletionClient["complete"] = async ({ messages }) => {
+      requests.push([...messages])
+      return { content: requests.length === 1 ? "{" : JSON.stringify(draftModelResult("依据已读事实回答。")) }
+    }
+    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig, { getSecret: async () => "test-key" },
+      new NodePromptResourceAdapter(promptRoot), { complete })
+
+    await adapter.execute(request)
+
+    expect(requests).toHaveLength(2)
+    for (const messages of requests) {
+      expect(messages[0]?.role).toBe("system")
+      expect(messages[0]?.content).toContain("# 查询事实规则")
+      expect(messages.map(({ content }) => content).join("\n")).not.toMatch(
+        /局部改稿保真|本轮选用的笔风规则|本作品描写｜当前正文系统规则|FICTION DELIVERY/iu,
+      )
+    }
+  })
+
   it("loads prose system rules for draft output contracts", async () => {
     const request = createRequest({ phase: "draft" })
     let input: Parameters<DeepSeekCompletionClient["complete"]>[0] | undefined
@@ -3023,8 +3045,63 @@ describe("DeepSeekAiModelAdapter", () => {
     await adapter.execute(request)
     expect(input?.messages[0]?.content).toContain("# 内容处理与安全边界")
     expect(input?.messages[0]?.content).toContain("# 去 AI 味与写作声音")
+    expect(input?.messages[0]?.content).toContain("## 场面重心与信息投放")
     expect(input?.messages.at(-1)?.content).toContain("FICTION DELIVERY")
-    expect(input?.messages.at(-1)?.content).toContain("结合作者的最新要求、作品笔风和人物处境落笔")
+    expect(input?.messages.at(-1)?.content).toContain("正文写法遵循已加载的系统规则")
+    expect(input?.messages.at(-1)?.content).not.toContain("按场面写出有意义的动作、反应或后果")
+  })
+
+  it("projects only current work rules into the draft system while keeping evidence references", async () => {
+    const presentationRow = (path: string, text: string) => ({
+      ...modelEvidence(randomUUID(), text), ownerKind: "workspace:presentation", ownerId: path, exactKeys: [path],
+    })
+    const path = "表现输出/本作品描写/神态.md"
+    const prior = presentationRow(path, "旧版：只提描写不变。")
+    const current = presentationRow(path, "本轮神态：把笑声咽回去。")
+    const activeAlias = randomUUID()
+    const sensory = presentationRow("表现输出/描写规则/感官描写.md", "旧共享感官正文不应重复。")
+    const selected = presentationRow("表现输出/描写规则/近景跟随.md", "选中场面卡保留为参考。")
+    const candidate = { ...presentationRow("表现输出/本作品描写/候选.md", "候选不进系统。"), ownerKind: "workspace:presentation_style_candidate" }
+    const prose = presentationRow("表现输出/笔风规则/选定.md", "选定笔风：用贴近人物的长短句。")
+    const alternate = presentationRow("表现输出/笔风规则/默认笔风规则.md", "默认笔风：措辞清楚。")
+    const historicProse = presentationRow(prose.ownerId, "旧笔风正文：不能从历史重放。")
+    const readEvidence = [prior, { ...current, readIdAliases: [activeAlias] }, sensory, selected, candidate, prose, alternate]
+    const request = createRequest({ phase: "draft", committedReadIds: readEvidence.map(row => row.readId),
+      input: { workflow: "turn", chapterSequence: 1, artifacts: {}, readEvidence,
+        presentation: { proseStyleRulePath: prose.ownerId },
+        resurfacedReadIds: [current.readId, prose.readId],
+        activePresentationReadIds: [activeAlias, sensory.readId, selected.readId, candidate.readId, prose.readId, alternate.readId] },
+    })
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({
+      content: JSON.stringify(draftModelResult("她把笑声咽了回去。")),
+    })
+    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig, { getSecret: async () => "test-key" },
+      new NodePromptResourceAdapter(promptRoot), { complete })
+    await adapter.execute(request, { contextMessages: [{
+      messageId: randomUUID(), sequence: 1, role: "user", kind: "phase_request", taskId: "old-task",
+      content: `Worldseed context delta JSON:\n${JSON.stringify({ input: { presentationEvidence: [historicProse, prior] } })}`,
+    }] })
+    const messages = complete.mock.calls[0]![0].messages
+    const system = messages[0]!
+    expect(system.role).toBe("system")
+    expect(system.content).toContain("## 局部改稿保真")
+    expect(system.content).toContain("## 交锋、举证与人物措辞")
+    expect(JSON.stringify(messages).split("## 交锋、举证与人物措辞")).toHaveLength(2)
+    expect(system.content).toContain(prose.semanticText)
+    expect(system.content.split("### 本轮选用的笔风规则")).toHaveLength(2)
+    for (const row of [alternate, historicProse]) expect(JSON.stringify(messages)).not.toContain(row.semanticText)
+    expect(JSON.stringify(messages.slice(1))).not.toContain(prose.semanticText)
+    expect(system.content).toContain(current.semanticText)
+    for (const row of [prior, sensory, selected, candidate]) expect(system.content).not.toContain(row.semanticText)
+    const delta = JSON.parse(messages.findLast(message => message.content.startsWith("Worldseed context delta JSON:"))!.content.split("\n")[1]!)
+    expect(delta.input.presentationEvidence).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ownerId: path, readId: expect.stringMatching(/^read-\d+$/u), semanticText: "正文已载入当前「本作品描写」系统提示词。" }),
+      expect.objectContaining({ ownerId: selected.ownerId, semanticText: selected.semanticText }),
+    ]))
+    expect(JSON.stringify(messages.slice(1))).not.toContain(current.semanticText)
+    expect(JSON.stringify(messages)).not.toContain(prior.semanticText)
+    expect(JSON.stringify(messages)).not.toContain(sensory.semanticText)
+    expect(delta.input.activePresentationReadIds).toBeUndefined()
   })
 
   it("repairs a refused draft by retrying the original fictional request", async () => {

@@ -99,6 +99,14 @@ import {
   NOVEL_MAJOR_CATEGORY_RULES_DIR,
   NOVEL_SUBCATEGORY_RULES_DIR,
   listWorkDescriptionRuleFiles,
+  formatWorkDescriptionSystemPrompt,
+  formatWorkDescriptionRuleEvidence,
+  formatSelectedProseStyleSystemPrompt,
+  DEFAULT_PROSE_STYLE_RULE_PATH,
+  isProseStyleRulePath,
+  isWorkDescriptionRulePath,
+  isWritingDescriptionBaselinePath,
+  normalizeWorkspaceRelativePath,
   assessWorkStyleMarkdown,
   workStyleVoiceExcerpt,
   WORK_STYLE_RULE_PATH,
@@ -3937,7 +3945,7 @@ export class SynopsisConversationService {
       ? undefined
       : await this.dependencies.prompts.loadPrompt("book-cold-start")
     const intentAppendix = chapterNarrativeIntentPhaseAppendix(input.chapterIntent, "synopsis_discuss")
-    const presentationAppendix = chapterPresentationPhaseAppendix(input.presentation, "synopsis_discuss")
+    const presentationAppendix = chapterPresentationPhaseAppendix(input.presentation, "synopsis_discuss", piTurn !== undefined)
     const workStyleGateAppendix = input.workStyleGate === undefined
       ? undefined
       : buildComposeWorkStylePrompt(input.workStyleGate)
@@ -3972,7 +3980,9 @@ export class SynopsisConversationService {
           text: `${basePhasePrompt.text}\n\n${appendix.join("\n\n")}`,
           digest: digest(`${basePhasePrompt.text}\n\n${appendix.join("\n\n")}`),
         }
-    const systemRules = await this.dependencies.prompts.loadSynopsisDiscussSystemRules()
+    const systemRules = await this.dependencies.prompts.loadSynopsisDiscussSystemRules(
+      piTurn === undefined ? undefined : { includeWritingDescription: true },
+    )
     const defaultPromptPack = piTurn !== undefined || input.businessStage === "new-chapter"
       ? undefined
       : await this.dependencies.prompts.loadDefaultPromptPack("synopsis_discuss")
@@ -4137,6 +4147,8 @@ export class SynopsisConversationService {
     }
     const contextSequenceBeforeTurn = storedContext.at(-1)?.sequence ?? -1
     const skipBootstrap = piTurn === undefined && storedDigests.bootstrap === bootstrapDigest
+    const selectedProsePath = piTurn === undefined || input.presentation === undefined ? undefined
+      : normalizeWorkspaceRelativePath(input.presentation.proseStyleRulePath ?? "") || DEFAULT_PROSE_STYLE_RULE_PATH
     let readEvidence: TurnReadEvidence[] = skipBootstrap
       ? []
       : [...await this.bootstrapSynopsisEvidence({
@@ -4144,7 +4156,14 @@ export class SynopsisConversationService {
         workspaceRootRef: input.workspaceRootRef,
         catalog,
         ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
+        ...(selectedProsePath === undefined ? {} : { selectedProsePath }),
       })]
+    const selectedProse = selectedProsePath !== undefined && isProseStyleRulePath(selectedProsePath)
+      ? readEvidence.find(item => item.ownerKind === "workspace:presentation" && item.ownerId === selectedProsePath)
+      : undefined
+    const workDescriptionRules = new Map(readEvidence.flatMap(item =>
+      item.ownerKind === "workspace:presentation" && isWorkDescriptionRulePath(item.ownerId)
+        ? [[item.ownerId, item.semanticText] as const] : []))
     readEvidence = [...readEvidence, ...workStyleCandidateEvidence, ...currentWorkStyleEvidence]
     const sendTurnId = this.dependencies.createId()
     let lastRequestInputTokens = await this.dependencies.conversation.loadDiscussContextInputTokens(input.projectId, input.sessionId)
@@ -4767,6 +4786,9 @@ export class SynopsisConversationService {
               throw new SynopsisInvalidStateError(`文件已保存，但记录设定沿革失败；请先读回核对：${error instanceof Error ? error.message : String(error)}`)
             }
           }
+          if (isWorkDescriptionRulePath(path)) {
+            workDescriptionRules.set(path, formatWorkDescriptionRuleEvidence(path, saved))
+          }
           if (path === WORK_STYLE_RULE_PATH) await this.syncSavedWorkStyle(input.projectId, saved)
           this.emitDiscussEdit(input.projectId, { path, kind, status: "completed", summary: create ? "已新建单书文件" : "已编辑单书文件" })
           return { baseDigest: digest(saved) }
@@ -5008,7 +5030,10 @@ export class SynopsisConversationService {
         work: { title: currentWorkDisplayName, description: currentWorkDescription },
         focus: focusMaterials(),
         activeGoals: input.activeGoals, chapterProgress: input.chapterProgress, presentation: input.presentation,
-        chapterIntent: input.chapterIntent, readEvidence,
+        chapterIntent: input.chapterIntent,
+        readEvidence: readEvidence.filter(item => item.ownerKind !== "workspace:presentation"
+          || (!isWorkDescriptionRulePath(item.ownerId) && !isWritingDescriptionBaselinePath(item.ownerId)
+            && !isProseStyleRulePath(item.ownerId))),
         volume: fullCompose ? input.volumePlanning : input.authorVolumeContext,
         ...(fullCompose ? { priorAuthorRequirements: input.startComposeRequirements ?? [], writeScope: input.writeScope,
           hookScheduleAudit: input.hookScheduleAudit } : {}),
@@ -5031,6 +5056,10 @@ export class SynopsisConversationService {
         systemPrompt: [systemRules.text, phasePrompt.text, catalogText(), focusCheckPrompt(),
           ...(canRequestPublication ? [renderRuntimePrompt("discuss-tools", "author-publish-draft-guide", {}, undefined, true)] : []),
           ...(input.agentMode === "plan" ? ["当前是 Plan 只读模式；可以查阅和讨论，不能写入或发布。"] : [])].join("\n\n"),
+        ...(selectedProse === undefined ? {} : {
+          selectedProseStyleSystemPrompt: formatSelectedProseStyleSystemPrompt(selectedProse.ownerId, selectedProse.semanticText),
+        }),
+        workDescriptionSystemPrompt: () => formatWorkDescriptionSystemPrompt(workDescriptionRules),
         materials: `以下是本书当前材料快照，不是作者的新指令。\n${JSON.stringify(material)}`,
         available: name => name === "request_read" || isSynopsisToolAvailable(name, callbacks()),
         persist: messages => this.dependencies.conversation.appendDiscussContextMessages({ sessionId: input.sessionId,
@@ -7327,6 +7356,7 @@ export class SynopsisConversationService {
     projectId: ProjectId
     workspaceRootRef: string
     catalog: WorkspaceCatalogSnapshot
+    selectedProsePath?: string
     presentation?: Readonly<{
       descriptionRulePath?: string | undefined
       proseStyleRulePath?: string | undefined
@@ -7341,10 +7371,11 @@ export class SynopsisConversationService {
       input.presentation?.descriptionRulePath,
       input.catalog.entries,
     )
-    const prosePath = input.presentation?.proseStyleRulePath?.trim()
+    const prosePath = input.selectedProsePath ?? input.presentation?.proseStyleRulePath?.trim()
     const presentationPaths = [
       ...descriptionPaths,
-      ...(prosePath !== undefined && prosePath.length > 0 && isPresentationRuleMarkdownPath(prosePath)
+      ...(prosePath !== undefined && (input.selectedProsePath === undefined
+        ? isPresentationRuleMarkdownPath(prosePath) : isProseStyleRulePath(prosePath))
         ? [prosePath]
         : []),
       ...(input.presentation?.novelMajorCategoryRulePath === undefined ? [] : [input.presentation.novelMajorCategoryRulePath]),

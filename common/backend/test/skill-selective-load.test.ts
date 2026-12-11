@@ -26,6 +26,7 @@ const explicitSkills = [
   ["user-to-synopsis", "# 梗概写作与编辑"],
   ["synopsis-to-outline", "# 细纲写作与编辑"],
   ["outline-to-draft", "# 草稿写作与编辑"],
+  ["setting-logic-review", "# 设定与现实逻辑审核"],
   ["draft-style-review", "# 去 AI 味审核"],
 ] as const
 
@@ -49,22 +50,32 @@ describe("skill selective loading", () => {
       expect(text).not.toContain("# 去 AI 味（deslop）")
       expect(text).not.toContain("# 设定集默认查询规则")
       expect(text).not.toContain("《去 AI 味与写作声音》")
+      expect(text).not.toContain("# 06 写作描写")
     }
     const draft = await adapter.loadTurnSystemRules({ phase: "draft" })
-    expect(draft.text).toContain("去 AI 味的通用措辞和描写规则集中在当轮《去AI味.md》")
+    expect(draft.text).toContain("## 局部改稿保真")
     expect(draft.text).not.toContain("# 去 AI 味（deslop）")
     expect(draft.text).toContain("图的局部组织与查询路径")
     expect(draft.text).not.toContain("作者承担创作责任")
     const proseDiscuss = await adapter.loadSynopsisDiscussSystemRules({ includeProseRules: true })
-    for (const { text } of [draft, proseDiscuss]) {
-      expect(text).toContain("不强迫每句话承担战术")
-      expect(text).not.toContain("# 对话与台词（dialogue）")
-    }
     expect(proseDiscuss.text).not.toContain("图的局部组织与查询路径")
+    for (const { text } of [draft, proseDiscuss, await adapter.loadSynopsisDiscussSystemRules({ includeWritingDescription: true })]) {
+      expect(text.split("## 正文基本要求")).toHaveLength(2)
+      expect(text).toMatch(/## 正文基本要求[\s\S]*先把事情写通[\s\S]*让人物说他在这个场合会说的话[\s\S]*用顺口、准确的中文[\s\S]*## 场面重心与信息投放/u)
+      expect(text).toContain("不另加签字、请示、表态或新发现")
+      expect(text).toContain("保留有用的停顿、读者得知关键信息的先后")
+      expect(text).toContain("## 自动场景调度")
+      expect(text).toContain("## 局部改稿保真")
+      expect(text.split("## 场面重心与信息投放")).toHaveLength(2)
+      expect(text.split("## 交锋、举证与人物措辞")).toHaveLength(2)
+      expect(text.split("不强迫每句话承担战术")).toHaveLength(2)
+      expect(text).not.toMatch(/# 对话与台词（dialogue）|战术话轮与高密度台词专项|\*\*信息随对话展开\*\*/u)
+    }
     expect(proseDiscuss.text).not.toContain("# 批量推演规划（卷粒度）")
     expect(proseDiscuss.text).not.toContain("Stage 6：文风档案生成与单独重建")
     const query = await adapter.loadTurnSystemRules({ phase: "draft", workflow: "query" })
     expect(query.text).toContain("# 查询事实规则")
+    expect(query.text).not.toContain("# 06 写作描写")
     expect(query.text).not.toContain("# 去 AI 味（deslop）")
     expect(query.text).not.toContain("图的局部组织与查询路径")
     const commitReview = await adapter.loadTurnSystemRules({ phase: "commit_review" })
@@ -74,7 +85,7 @@ describe("skill selective loading", () => {
       .toContain("# 修订审核规则")
   })
 
-  it("lists and explicitly loads only the four composition skills", async () => {
+  it("lists and explicitly loads only the three composition writing skills and two review skills", async () => {
     const adapter = new NodePromptResourceAdapter(packageRoot)
     expect((await adapter.listSkills()).map(({ id }) => id)).toEqual(explicitSkills.map(([id]) => id))
     for (const id of [...fixedRuleIds, ...passivePromptIds, "edit-draft"]) {
@@ -92,12 +103,12 @@ describe("skill selective loading", () => {
     expect(draftSkill.text).toContain("回读新旧接缝")
     expect(draftSkill.text).toContain("普通 `edit_file` 或专用 `edit_draft`")
     expect(draftSkill.text).toContain("普通 `write_file` 或专用 `write_draft`")
-    expect(draftSkill.text).toContain("段末是否重述刚写过的动作或反应")
+    expect(draftSkill.text).toContain("按《06 写作描写》回读当前场面与替换接缝")
     const references = await adapter.loadSkill("outline-to-draft", { includeReferences: true })
-    for (const heading of ["# 对话与台词（dialogue）", "命名、称谓、术语与可识别性一致性专项", "战术话轮与高密度台词专项"]) {
-      expect(draftSkill.text).not.toContain(heading)
-      expect(references.text).toContain(heading)
-    }
+    const naming = "命名、称谓、术语与可识别性一致性专项"
+    expect(draftSkill.text).not.toContain(naming)
+    expect(references.text).toContain(naming)
+    expect(references.text).not.toMatch(/## 场面重心与信息投放|## 交锋、举证与人物措辞|# 对话与台词（dialogue）|战术话轮与高密度台词专项/u)
     expect(draftSkill.text).toContain("铜铃只响一次")
     const review = await adapter.loadSkill("draft-style-review")
     expect(review.text).toContain('{"verdict":"pass","issues":[],"ops":[]}')
@@ -221,21 +232,22 @@ describe("skill selective loading", () => {
         expect(prompt.text).not.toContain(heading)
       }
     }
-    expect(phase.text).not.toContain("<review-draft-style/>")
-    expect(phase.text).not.toContain("完整构思材料齐备后")
+    expect(phase.text).not.toContain("## 完整构思")
     expect(phase.text).not.toContain("只读写本轮任务所需的材料")
     expect(review.text).not.toContain("load_skill")
     for (const [id, heading] of explicitSkills) {
       expect(review.text).not.toContain(id)
       expect(review.text).not.toContain(heading)
     }
-    expect(full.text).toContain("完整构思材料齐备后")
-    expect(full.text).toContain("完整构思的交稿与去 AI 味审核")
-    expect(full.text).toContain("<review-draft-style/>")
+    expect(full.text).toContain("## 完整构思")
+    expect(full.text).toContain("调用 `composition_review`")
+    expect(full.text).toContain("两审都通过，才保存最终草稿版本")
+    expect(full.text).toContain("<composition-review-result>")
     expect(edit.text).toContain("只读写本轮任务所需的材料")
-    expect(edit.text).not.toContain("<review-draft-style/>")
-    expect(review.text).not.toContain("<review-draft-style/>")
-    expect((await adapter.loadDefaultPromptPack("draft")).text).not.toContain("<review-draft-style/>")
+    const formalDraft = await adapter.loadDefaultPromptPack("draft")
+    for (const { text } of [phase, edit, review, formalDraft]) {
+      expect(text).not.toMatch(/<composition-review-result>|调用 `composition_review`/u)
+    }
     expect(review.text).toContain("只给结论与建议")
     expect(review.text).not.toContain("只读写本轮任务所需的材料")
   })

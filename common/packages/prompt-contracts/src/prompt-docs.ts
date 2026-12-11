@@ -7,6 +7,7 @@ export const SYSTEM_PROMPT_DOCS = Object.freeze([
   "resources/v1/prompt-docs/system/03-writing-voice.md",
   "resources/v1/prompt-docs/system/04-query-facts.md",
   "resources/v1/prompt-docs/system/05-revision-audit.md",
+  "resources/v1/prompt-docs/system/06-writing-description.md",
 ] as const)
 
 export const AFTER_USER_MESSAGE_PROMPT_DOC = "resources/v1/prompt-docs/dynamic/02-after-user-message.md" as const

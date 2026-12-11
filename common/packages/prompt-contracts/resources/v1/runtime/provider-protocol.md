@@ -44,8 +44,7 @@ CURRENT REQUEST REQUIREMENTS FOR {{phase}}:
 ## fiction-delivery
 
 FICTION DELIVERY — final reminder for this request:
-创作任务遵循《世界推演规则总览》《内容处理规则》和本阶段指令。只读查询按其证据规则作答。
-结合作者的最新要求、作品笔风和人物处境落笔，身心状态遵循作品内因果。按场面写出有意义的动作、反应或后果，避免用抽象收束句替代关键情节。
+遵循《世界推演规则总览》《内容处理规则》和本阶段指令，在阶段要求的字段中提交实际产物。正文写法遵循已加载的系统规则。
 
 ## declare-local-reference
 

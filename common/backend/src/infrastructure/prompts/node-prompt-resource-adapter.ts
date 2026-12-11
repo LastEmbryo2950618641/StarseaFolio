@@ -15,6 +15,7 @@ import {
   WEBNOVEL_PROSE_LOGIC_RESOURCE,
   WORLD_RULES_OVERVIEW_RESOURCE,
   WRITING_VOICE_PROMPT_DOC,
+  WRITING_DESCRIPTION_PROMPT_DOC,
   PLATFORM_BASE_RULE_RESOURCES,
   PROSE_RULE_RESOURCES,
   QUERY_FACTS_PROMPT_DOC,
@@ -99,7 +100,8 @@ export class NodePromptResourceAdapter implements PromptResourcePort {
   public async loadSynopsisDiscussSystemRules(input?: Parameters<PromptResourcePort["loadSynopsisDiscussSystemRules"]>[0]): Promise<PromptResource> {
     return this.loadComposite("synopsis-discuss-system-rules", [
       ...SYNOPSIS_DISCUSS_BASE_RULE_RESOURCES,
-      ...(input?.includeProseRules === true ? PROSE_RULE_RESOURCES : []),
+      ...(input?.includeProseRules === true ? PROSE_RULE_RESOURCES
+        : input?.includeWritingDescription === true ? [WRITING_DESCRIPTION_PROMPT_DOC] : []),
     ])
   }
 

@@ -44,9 +44,8 @@ export const PLATFORM_SKILLS: readonly SkillDefinition[] = Object.freeze([
     summary: "新写、续写、重写或局部修订草稿，核对前文与设定。",
     primaryResource: "resources/skills/outline-to-draft/SKILL.md",
     referenceResources: [
-      "resources/vendor/chinese-webnovel-skills/skills/dialogue.md",
+      // Dialogue guidance belongs to the 06 system prefix, not a second skill payload.
       "resources/vendor/webnovel-handbook/docs/core-writing/106-naming-address-terminology-recognition-consistency.md",
-      "resources/vendor/webnovel-handbook/docs/advanced-craft/75-dialogue-subtext-tactical-conversation.md",
     ],
     treeVisibility: "primary",
   },

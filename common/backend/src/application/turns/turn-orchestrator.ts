@@ -69,6 +69,8 @@ import {
   formatWorkDescriptionRuleEvidence,
   isAutoDescriptionSelection,
   isDescriptionRuleMarkdownPath,
+  isProseStyleRulePath,
+  normalizeWorkspaceRelativePath,
   applyWorkStyleRevision,
   hasWorkStyleBodySource,
   isWorkDescriptionRulePath,
@@ -3170,6 +3172,10 @@ export class TurnOrchestrator {
         sourceUnitIds: input.sourceUnitIds,
         phaseRunIds: input.phaseRunIds,
         readEvidence: currentVisibleEvidence,
+        ...(input.phase !== "draft" || input.input.workflow === "query" ? {} : {
+          activePresentationReadIds: currentContext.segments.filter(segment => segment.kind === "presentation_rules")
+            .flatMap(segment => segment.ownerIds),
+        }),
         ...(resurfacedReadIds.length === 0 ? {} : { resurfacedReadIds }),
         retrievalGaps: currentRetrievalGaps,
         ...((input.phase === "semantic_review" || input.phase === "graph_governance_review") && currentVerificationProbeExecutions.length > 0
@@ -5839,9 +5845,9 @@ function resolveSelectedPresentationPaths(
   catalogEntries: readonly WorkspaceCatalogEntry[],
 ): readonly string[] {
   if (presentation === undefined) return []
-  if (presentation.proseStyleRulePath !== undefined
-    && !presentation.proseStyleRulePath.startsWith("表现输出/笔风规则/")) {
-    throw new Error(`Prose style rule must be inside 表现输出/笔风规则: ${presentation.proseStyleRulePath}`)
+  const prosePath = normalizeWorkspaceRelativePath(presentation.proseStyleRulePath ?? "") || DEFAULT_PROSE_STYLE_RULE_PATH
+  if (!isProseStyleRulePath(prosePath)) {
+    throw new Error(`Prose style rule must be a Markdown file directly inside 表现输出/笔风规则: ${prosePath}`)
   }
   if (presentation.novelMajorCategoryRulePath !== undefined
     && !presentation.novelMajorCategoryRulePath.startsWith("表现输出/小说大类规则/")) {
@@ -5853,7 +5859,7 @@ function resolveSelectedPresentationPaths(
   }
   return [
     ...resolveDescriptionRulePaths(presentation.descriptionRulePath, catalogEntries),
-    presentation.proseStyleRulePath ?? DEFAULT_PROSE_STYLE_RULE_PATH,
+    prosePath,
     ...(presentation.novelMajorCategoryRulePath === undefined ? [] : [presentation.novelMajorCategoryRulePath]),
     ...(presentation.novelSubcategoryRulePath === undefined ? [] : [presentation.novelSubcategoryRulePath]),
   ]

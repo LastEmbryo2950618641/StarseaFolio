@@ -61,6 +61,14 @@ export function isWorkDescriptionRulePath(path: string): boolean {
   return WORK_DESCRIPTION_FILE_PATTERN.test(normalizeWorkspaceRelativePath(path))
 }
 
+export function isProseStyleRulePath(path: string): boolean {
+  return /^表现输出\/笔风规则\/[^/]+\.md$/u.test(normalizeWorkspaceRelativePath(path))
+}
+
+export function formatSelectedProseStyleSystemPrompt(path: string, content: string): string {
+  return renderRuntimePrompt("presentation-evidence", "prose-style-system", { path, content }, undefined, true)
+}
+
 export function isDescriptionRuleMarkdownPath(path: string): boolean {
   return DESCRIPTION_RULE_FILE_PATTERN.test(normalizeWorkspaceRelativePath(path))
 }
@@ -180,6 +188,19 @@ export function formatDescriptionRuleEvidence(
     return renderRuntimePrompt("presentation-evidence", "scene-card", { path, content })
   }
   return renderRuntimePrompt("presentation-evidence", "selected", { content })
+}
+
+/** Shared cards whose default guidance now lives in 06-写作描写. Keep the files for explicit reads and legacy workflows. */
+export function isWritingDescriptionBaselinePath(path: string): boolean {
+  return path === AUTO_DESCRIPTION_RULE_PATH || (ALWAYS_ON_DESCRIPTION_BASELINES as readonly string[]).includes(path)
+}
+
+export function formatWorkDescriptionSystemPrompt(rules: ReadonlyMap<string, string>): string {
+  if (rules.size === 0) return ""
+  return renderRuntimePrompt("presentation-evidence", "work-system", {
+    rules: JSON.stringify([...rules].sort(([left], [right]) => left.localeCompare(right, "zh-CN"))
+      .map(([path, content]) => ({ path, content })), null, 2),
+  }, undefined, true)
 }
 
 export function assertWorkDescriptionCharLimit(relativePath: string, content: string): void {

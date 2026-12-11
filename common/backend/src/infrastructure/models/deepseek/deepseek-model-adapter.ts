@@ -35,13 +35,22 @@ import type {
   PromptResourcePort,
 } from "../../../application/index.js"
 import { draftStyleEditSkillIds, prepareIngestionPhase } from "../../../application/turns/ports/ai-model-port.js"
-import { ModelContextAppender, type UserMessageBrackets } from "../../../application/index.js"
+import { MODEL_CONTEXT_DELTA_HEADER, ModelContextAppender, type UserMessageBrackets } from "../../../application/index.js"
 import {
   DISCUSS_PROVIDER_TOOLS,
   isDiscussProviderToolName,
   parseDiscussNativeToolCall,
 } from "../../../application/chapters/discuss-provider-tools.js"
 import { renderRuntimePrompt } from "../../../core/runtime-prompt.js"
+import {
+  DEFAULT_PROSE_STYLE_RULE_PATH,
+  formatSelectedProseStyleSystemPrompt,
+  formatWorkDescriptionSystemPrompt,
+  isProseStyleRulePath,
+  isWorkDescriptionRulePath,
+  isWritingDescriptionBaselinePath,
+  normalizeWorkspaceRelativePath,
+} from "../../../core/workspace/work-description-rules.js"
 import {
   assembleModelPhaseResult,
   phaseModelResultJsonSchema,
@@ -54,6 +63,12 @@ import { errorDetails, runtimeLog } from "../../diagnostics/index.js"
 const OPENAI_COMPATIBLE_USER_AGENT = "StarseaFolio/0.1"
 // The context store also uses this marker to recognize persisted output reminders.
 const OUTPUT_CONTRACT_PREFIX = "MANDATORY OUTPUT CONTRACT"
+const WORK_DESCRIPTION_SYSTEM_REFERENCE = "正文已载入当前「本作品描写」系统提示词。"
+const OTHER_WORK_DESCRIPTION_REFERENCE = "非当前作品规则；以本轮系统提示词为准。"
+const SELECTED_PROSE_SYSTEM_REFERENCE = "正文已载入本轮选用的笔风系统提示词。"
+const OTHER_PROSE_REFERENCE = "不是本轮选用的笔风。"
+const BASELINE_SYSTEM_REFERENCE = "通用描写规则见系统提示词《06 写作描写》。"
+const HISTORICAL_WRITING_REFERENCE = "历史记录；本轮正文写法以当前系统提示词为准。"
 
 export type SecretProvider = Readonly<{
   getSecret(reference: string): Promise<string>
@@ -348,6 +363,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     })
     const input = asRecord(request.input)
     const workflow = readString(input.workflow)
+    const fictionDelivery = workflow !== "query" && isFictionDeliveryPhase(request.phase)
     const textOutput = options?.outputMode === "text"
     const isIngestion = !textOutput && workflow === "revision"
     const ingestion = isIngestion && options?.phasePrompt === undefined
@@ -374,12 +390,47 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       phase: request.phase,
       ...(typeof input.workflow === "string" ? { workflow: input.workflow } : {}),
     })
-    const modelRequest = this.contextAppender.createDelta(request, referenceView.request, options?.contextMessages ?? [], currentAuthor)
+    const activePresentationIds = new Set(Array.isArray(input.activePresentationReadIds) ? input.activePresentationReadIds : [])
+    const workDescriptionRules = new Map<string, string>()
+    const projectedPresentation = new Map<string, string>()
+    const writingDraft = request.phase === "draft" && workflow !== "query"
+    const selectedProsePath = normalizeWorkspaceRelativePath(readString(asRecord(input.presentation).proseStyleRulePath) ?? "") || DEFAULT_PROSE_STYLE_RULE_PATH
+    let selectedProsePrompt = ""
+    if (writingDraft && Array.isArray(input.readEvidence)) {
+      for (const value of input.readEvidence) {
+        const row = asRecord(value)
+        if (row.ownerKind !== "workspace:presentation" || row.visibility !== "committed" || typeof row.readId !== "string"
+          || typeof row.ownerId !== "string" || typeof row.semanticText !== "string") continue
+        const active = activePresentationIds.has(row.readId)
+          || (Array.isArray(row.readIdAliases) && row.readIdAliases.some(id => activePresentationIds.has(id)))
+        if (isWorkDescriptionRulePath(row.ownerId)) {
+          if (active) workDescriptionRules.set(row.ownerId, referenceView.toModelText(row.semanticText))
+          projectedPresentation.set(referenceView.toModelText(row.readId), active
+            ? WORK_DESCRIPTION_SYSTEM_REFERENCE : OTHER_WORK_DESCRIPTION_REFERENCE)
+        } else if (isProseStyleRulePath(row.ownerId)) {
+          const selected = active && row.ownerId === selectedProsePath
+          if (selected && !selectedProsePrompt) {
+            selectedProsePrompt = formatSelectedProseStyleSystemPrompt(row.ownerId, referenceView.toModelText(row.semanticText))
+          }
+          projectedPresentation.set(referenceView.toModelText(row.readId), selected
+            ? SELECTED_PROSE_SYSTEM_REFERENCE : OTHER_PROSE_REFERENCE)
+        } else if (isWritingDescriptionBaselinePath(row.ownerId)) {
+          projectedPresentation.set(referenceView.toModelText(row.readId), BASELINE_SYSTEM_REFERENCE)
+        }
+      }
+    }
+    const workDescriptionPrompt = formatWorkDescriptionSystemPrompt(workDescriptionRules)
+    const modelRequest = this.contextAppender.createDelta(request, referenceView.request, options?.contextMessages ?? [], currentAuthor,
+      projectedPresentation.size === 0 ? undefined : evidence => {
+        const row = asRecord(evidence)
+        const replacement = typeof row.readId === "string" ? projectedPresentation.get(row.readId) : undefined
+        return replacement === undefined ? evidence : { ...row, semanticText: replacement }
+      })
     const modelRequestText = this.contextAppender.formatDelta(modelRequest)
     const outputContractPrefix = textOutput ? undefined : buildOutputContractPrefix(request)
     const outputReminder = textOutput
       ? "按本轮阶段提示使用普通文本及指定标签。需要资料时，使用当前提供的原生读取工具。"
-      : buildOutputReminder(request, referenceView)
+      : buildOutputReminder(request, referenceView, fictionDelivery)
     const scope = { taskId: request.taskId, turnId: request.turnId, phase: request.phase }
     const authorMessages = currentAuthor === undefined ? [] : bracketUserMessage(currentAuthor, brackets)
     // 工具续轮沿用原位置的作者消息，不把它追加为回执后的新命令。
@@ -396,9 +447,9 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     ] as const
     const exchange = requestMessages.map(({ kind, content }) => ({ ...scope, role: "user" as const, kind, content })) satisfies ModelContextMessageDraft[]
     const messages: DeepSeekMessage[] = [
-      { role: "system", content: baseRules.text },
+      { role: "system", content: [baseRules.text, selectedProsePrompt, workDescriptionPrompt].filter(Boolean).join("\n\n") },
       ...normalizeContextMessages(options?.contextMessages ?? [], request.turnId, currentAuthor !== undefined,
-        priorAuthor === undefined ? undefined : { messageId: priorAuthor.messageId, brackets }),
+        priorAuthor === undefined ? undefined : { messageId: priorAuthor.messageId, brackets }, writingDraft),
       ...exchange.map(({ role, content }) => ({ role, content })),
     ]
     if (ingestionSkill?.receipt !== undefined) {
@@ -808,7 +859,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         if (dedicatedGraphReferenceRepair) graphReferenceRepairUsed = true
         const validationText = formatValidationError(error)
         const modelValidationText = referenceView.toModelText(validationText)
-        const repairReason = error instanceof FictionDeliveryError
+        const repairReason = fictionDelivery && error instanceof FictionDeliveryError
           ? "fiction-delivery-failure"
           : toolJsonBroken
             ? "truncated-tool-arguments"
@@ -826,7 +877,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
             renderRuntimePrompt("provider-repair", "validation-error", { error: modelValidationText }),
             textToolJsonRepair
               ? renderRuntimePrompt("provider-repair", "write-draft-chunk-hint")
-              : buildRepairReminder(request, error, modelValidationText, referenceView),
+              : buildRepairReminder(request, error, modelValidationText, referenceView, fictionDelivery),
           ].join("\n"),
         }
         messages.push(repairMessage)
@@ -1222,6 +1273,7 @@ function normalizeContextMessages(
   currentTurnId: string,
   reattachingAuthor: boolean,
   originalAuthor?: Readonly<{ messageId: string; brackets: UserMessageBrackets | undefined }>,
+  projectWritingHistory = false,
 ): DeepSeekMessage[] {
   return contextMessages.flatMap((message, index): readonly DeepSeekMessage[] => {
     if (originalAuthor !== undefined && message.messageId === originalAuthor.messageId) {
@@ -1236,8 +1288,34 @@ function normalizeContextMessages(
     if (message.kind === "phase_instruction" && message.phase !== undefined) return []
     if (message.kind === "phase_request" && message.content.startsWith(OUTPUT_CONTRACT_PREFIX)) return []
     if (reattachingAuthor && message.turnId === currentTurnId && message.kind === "author_message") return []
-    return [{ role: message.role === "system" ? "user" : message.role, content: message.content }]
+    const content = projectWritingHistory && message.kind === "phase_request"
+      ? projectHistoricalWritingRules(message.content) : message.content
+    return [{ role: message.role === "system" ? "user" : message.role, content }]
   })
+}
+
+/** Preserve evidence references and stored exchanges, but do not resend old prompt prose alongside the current system rules. */
+function projectHistoricalWritingRules(content: string): string {
+  const header = `${MODEL_CONTEXT_DELTA_HEADER}\n`
+  if (!content.startsWith(header)) return content
+  try {
+    const delta = asRecord(JSON.parse(content.slice(header.length)))
+    const input = asRecord(delta.input)
+    if (!Array.isArray(input.presentationEvidence)) return content
+    let changed = false
+    const presentationEvidence = input.presentationEvidence.map(value => {
+      const row = asRecord(value)
+      if (row.ownerKind !== "workspace:presentation" || typeof row.ownerId !== "string"
+        || row.semanticText === HISTORICAL_WRITING_REFERENCE
+        || !(isProseStyleRulePath(row.ownerId) || isWorkDescriptionRulePath(row.ownerId)
+          || isWritingDescriptionBaselinePath(row.ownerId))) return value
+      changed = true
+      return { ...row, semanticText: HISTORICAL_WRITING_REFERENCE }
+    })
+    return changed ? header + JSON.stringify({ ...delta, input: { ...input, presentationEvidence } }) : content
+  } catch {
+    return content
+  }
 }
 
 function mergeExecutionSignals(executionSignal: AbortSignal | undefined, timeoutSignal: AbortSignal): AbortSignal {
@@ -1512,14 +1590,14 @@ function buildOutputContractPrefix(request: PhaseRequestEnvelope): string {
   })
 }
 
-function buildOutputReminder(request: PhaseRequestEnvelope, referenceView: ModelReferenceView): string {
+function buildOutputReminder(request: PhaseRequestEnvelope, referenceView: ModelReferenceView, fictionDelivery: boolean): string {
   return [
     renderRuntimePrompt("provider-protocol", "output-reminder", {
       contractPrefix: OUTPUT_CONTRACT_PREFIX,
       phase: request.phase,
       rules: buildModelResultRules(request, referenceView),
     }),
-    ...(isFictionDeliveryPhase(request.phase) ? [renderRuntimePrompt("provider-protocol", "fiction-delivery")] : []),
+    ...(fictionDelivery ? [renderRuntimePrompt("provider-protocol", "fiction-delivery")] : []),
   ].join("\n")
 }
 
@@ -1528,6 +1606,7 @@ function buildRepairReminder(
   error: unknown,
   validationText: string,
   referenceView: ModelReferenceView,
+  fictionDelivery: boolean,
 ): string {
   const promptFile = "provider-repair"
   const input = asRecord(request.input)
@@ -1539,7 +1618,7 @@ function buildRepairReminder(
     : validationText.includes("Source unit settlement records")
       ? renderRuntimePrompt(promptFile, "source-settlement-coverage", { lastSourceIndex })
       : undefined
-  const errorHint = error instanceof FictionDeliveryError
+  const errorHint = fictionDelivery && error instanceof FictionDeliveryError
     ? renderRuntimePrompt(promptFile, "fiction-delivery-hint")
     : error instanceof UnreadableCitationError
       ? renderRuntimePrompt(promptFile, "citation-hint", {
@@ -1557,7 +1636,7 @@ function buildRepairReminder(
     errorHint,
     coverageHint,
     renderRuntimePrompt(promptFile, "original-phase", { phase }),
-    ...(isFictionDeliveryPhase(phase) ? [renderRuntimePrompt("provider-protocol", "fiction-delivery")] : []),
+    ...(fictionDelivery ? [renderRuntimePrompt("provider-protocol", "fiction-delivery")] : []),
     renderRuntimePrompt(promptFile, "close-result"),
   ].filter((part) => part !== undefined).join("\n")
 }

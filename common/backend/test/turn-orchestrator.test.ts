@@ -246,19 +246,22 @@ describe("TurnOrchestrator", () => {
       .toContain("【描写·去AI味参考】")
   })
 
-  it("injects this-work description overlay after selected presentation rules", async () => {
+  it("registers the mandatory work rules for the draft system without changing interpretation evidence", async () => {
     const fixture = await createFixture()
+    const path = "表现输出/本作品描写/压抑氛围.md"
     await fixture.workspace.saveUserMarkdown(
       fixture.workspaceRoot,
-      "表现输出/本作品描写/压抑氛围.md",
+      path,
       "# 压抑氛围\n\n整部作品保持持续的压抑空气。\n",
     )
     const fake = new FakeAiModelAdapter(randomUUID)
     let interpretInput: TurnPhaseInput | undefined
+    let draftInput: TurnPhaseInput | undefined
     const model: AIModelPort = {
       info: { ...fake.info, contextWindowTokens: 1_000_000 },
       execute: (request) => {
         if (request.phase === "interpret") interpretInput = request.input as TurnPhaseInput
+        if (request.phase === "draft") draftInput = request.input as TurnPhaseInput
         return fake.execute(request)
       },
     }
@@ -292,6 +295,10 @@ describe("TurnOrchestrator", () => {
     const overlayIndex = ownerIds.indexOf("表现输出/本作品描写/压抑氛围.md")
     expect(dropdownIndex).toBeGreaterThanOrEqual(0)
     expect(overlayIndex).toBeGreaterThan(dropdownIndex)
+    expect(interpretInput?.activePresentationReadIds).toBeUndefined()
+    const draftRule = draftInput?.readEvidence.find(evidence => evidence.ownerId === path)
+    expect(draftRule?.semanticText).toContain("整部作品保持持续的压抑空气")
+    expect(draftInput?.activePresentationReadIds).toEqual(expect.arrayContaining([draftRule?.readId]))
   })
 
   it("fails visibly when this-work description overlay exceeds the file cap", async () => {
@@ -1973,10 +1980,12 @@ describe("TurnOrchestrator", () => {
     const fake = new FakeAiModelAdapter(randomUUID)
     const observedPhases: string[] = []
     let queryInput: TurnPhaseInput | undefined
+    let queryDraftPrompt: string | undefined
     const model: AIModelPort = {
       info: fake.info,
-      execute: async (request) => {
+      execute: async (request, options) => {
         observedPhases.push(request.phase)
+        if (request.phase === "draft") queryDraftPrompt = options?.phasePrompt?.text
         const execution = await fake.execute(request)
         if (request.phase !== "source_retrieval") return execution
         queryInput = request.input as TurnPhaseInput
@@ -2019,6 +2028,8 @@ describe("TurnOrchestrator", () => {
     expect(queryInput?.workflow).toBe("query")
     expect(queryInput?.allowWorkspaceChapterReads).toBe(false)
     expect(queryInput?.readEvidence.some((evidence) => evidence.ownerKind === "workspace:chapters")).toBe(false)
+    expect(queryDraftPrompt).toContain("此时你是事实查询回答者")
+    expect(queryDraftPrompt).not.toMatch(/【prompt:formal-draft-writing】|使用本轮实际读取资料、已批准出现计划/u)
     expect(await fixture.database.selectFrom("nodes").select("id").execute()).toEqual([])
     expect((await fixture.database.selectFrom("artifact_scopes").select("visibility").executeTakeFirstOrThrow()).visibility).toBe("retired")
     expect((await fixture.database.selectFrom("tasks").select(["kind", "status"]).executeTakeFirstOrThrow())).toMatchObject({

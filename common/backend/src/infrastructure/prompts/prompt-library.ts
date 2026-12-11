@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { dirname, join, resolve } from "node:path"
-import { CHAPTER_INGESTION_PROMPT_DOC, INGESTION_STAGE_PROMPT_DOCS } from "@starseafolio/prompt-contracts"
+import { CHAPTER_INGESTION_PROMPT_DOC, INGESTION_STAGE_PROMPT_DOCS, WRITING_DESCRIPTION_PROMPT_DOC } from "@starseafolio/prompt-contracts"
 
 /**
  * 全局提示词库。
@@ -148,6 +148,7 @@ export function createPromptLibraryEntries(promptPackageRoot: string): readonly 
     { resourcePath: "resources/v1/prompt-docs/system/03-writing-voice.md", libraryPath: "基础规则/系统提示词/03-去AI味与写作声音.md", workspaceMirrors: [] },
     { resourcePath: "resources/v1/prompt-docs/system/04-query-facts.md", libraryPath: "基础规则/系统提示词/04-查询事实规则.md", workspaceMirrors: [] },
     { resourcePath: "resources/v1/prompt-docs/system/05-revision-audit.md", libraryPath: "基础规则/系统提示词/05-修订审核规则.md", workspaceMirrors: [] },
+    { resourcePath: WRITING_DESCRIPTION_PROMPT_DOC, libraryPath: "基础规则/系统提示词/06-写作描写.md", workspaceMirrors: [] },
     { resourcePath: "resources/v1/prompt-docs/dynamic/01-before-user-message.md", libraryPath: "基础规则/消息前后/01-用户消息前.md", legacyLibraryPath: "基础规则/消息前后/用户消息前/01-用户消息前.md", workspaceMirrors: [] },
     { resourcePath: "resources/v1/prompt-docs/dynamic/02-after-user-message.md", libraryPath: "基础规则/消息前后/02-用户消息后.md", legacyLibraryPath: "基础规则/消息前后/用户消息后/02-用户消息后.md", workspaceMirrors: [] },
     { resourcePath: "resources/v1/prompt-docs/stages/01-new-chapter.md", libraryPath: "基础规则/阶段提示词/01-新章节阶段.md", workspaceMirrors: [] },
