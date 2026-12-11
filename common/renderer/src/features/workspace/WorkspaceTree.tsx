@@ -262,6 +262,7 @@ function TreeRow({
     <div
       className="tree-row tree-row-directory"
       style={{ paddingLeft: 8 + depth * 10 }}
+      data-tree-path={node.path}
       onContextMenu={(event) => { onRowContextMenu(event, node.path) }}
     >
       <button
@@ -269,8 +270,8 @@ function TreeRow({
         className="tree-row-main"
         aria-expanded={expanded}
         aria-label={lockKind === "chapter_workflow"
-          ? `${node.name}（${lockTooltip(lockKind)}）`
-          : node.name}
+          ? `${displayName}（${lockTooltip(lockKind)}）`
+          : displayName}
         onClick={() => { setExpanded((value) => !value); }}
       >
         <span className="tree-row-icon tree-row-folder-icon" aria-hidden="true">
@@ -278,7 +279,7 @@ function TreeRow({
             ? <FolderOpen size={14} strokeWidth={1.5} />
             : <Folder size={14} strokeWidth={1.5} />}
         </span>
-        <span className="tree-row-label">{node.name}</span>
+        <span className="tree-row-label" title={displayNameTitle}>{displayName}</span>
       </button>
       {directoryBadge === undefined
         ? null

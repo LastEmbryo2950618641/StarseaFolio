@@ -41,6 +41,7 @@ import {
   isRetiredChapterBodyMarkdownPath,
   isSharedPresentationPath,
   isWorkDescriptionRulePath,
+  authorBookMarkdownDirectory,
   assertWorkDescriptionWriteBatch,
   WORK_DESCRIPTION_RULES_DIR,
   isChapterPlanningMarkdownPath,
@@ -395,22 +396,27 @@ export class NodeWorkspaceAdapter implements WorkspacePort {
         throw error
       }
     }
-    if (!isWorkDescriptionRulePath(normalized)) {
-      if (expectedDigest !== undefined) throw new Error("此路径不支持单书规则版本检查")
+    const overlay = isWorkDescriptionRulePath(normalized)
+    const bookFile = authorBookMarkdownDirectory(normalized) !== undefined
+    if (!overlay && !bookFile) {
+      if (expectedDigest !== undefined) throw new Error("此路径不支持单书资料版本检查")
       return isChapterPlanningMarkdownPath(normalized) ? withMarkdownWrite(path, save) : save()
     }
-    const key = resolve(root, WORK_DESCRIPTION_RULES_DIR)
+    const key = overlay ? resolve(root, WORK_DESCRIPTION_RULES_DIR) : path
     return withMarkdownWrite(key, async () => {
-      // Manual editor saves use the same lock as agent edits. A stale tool read cannot overwrite them.
-      if (createOnly || expectedDigest !== undefined) {
+      // Manual saves share the lock; overlays also serialize their directory slot count.
+      if (expectedDigest !== undefined) {
+        const current = await resolveExistingInside(root, normalized).then(file => readFile(file, "utf8")).catch((error: unknown) => {
+          if (!isNotFoundError(error)) throw error
+          return undefined
+        })
+        const currentDigest = current === undefined ? null : digest(current)
+        if (currentDigest !== expectedDigest) throw new WorkspaceVersionConflictError(normalized, currentDigest)
+      }
+      if (overlay && (createOnly || expectedDigest !== undefined)) {
         const entries = await readdir(key, { withFileTypes: true })
         assertWorkDescriptionWriteBatch({ existingPaths: entries.filter(e => e.isFile()).map(e => `${WORK_DESCRIPTION_RULES_DIR}/${e.name}`),
           writes: [{ relativePath: normalized, markdown: content }] })
-      }
-      if (expectedDigest !== undefined) {
-        const current = await readFile(await resolveExistingInside(root, normalized), "utf8")
-        const currentDigest = digest(current)
-        if (currentDigest !== expectedDigest) throw new WorkspaceVersionConflictError(normalized, currentDigest)
       }
       await save()
     })

@@ -78,24 +78,24 @@ export class SqliteGraphRepository implements GraphRepository {
   }
 
   public async getNeighborhood(input: NeighborhoodRead): Promise<GraphSlice> {
-    const visibleLinks = await listVisibleLinks(this.database, input.scope)
-    const visitedNodeIds = new Set<string>()
+    const anchors = [...new Set(input.anchorIds)]
+    let frontier = anchors.slice(0, input.maxNodes)
+    const visitedNodeIds = new Set(frontier)
     const collectedLinks = new Map<string, GraphLink>()
-    let frontier = [...new Set(input.anchorIds)]
-    let truncated = false
-
-    for (const anchorId of frontier) {
-      if (visitedNodeIds.size >= input.maxNodes) {
-        truncated = true
-        break
-      }
-      visitedNodeIds.add(anchorId)
-    }
+    let truncated = frontier.length < anchors.length
+    // Pending reads retain the existing overlay/retirement behavior. Committed
+    // reads use indexed endpoint lookups rather than materializing the whole graph.
+    const visibleLinks = input.scope.pendingScopeId !== undefined && input.maxDepth > 0 && frontier.length > 0
+      ? await listVisibleLinks(this.database, input.scope) : undefined
 
     for (let depth = 0; depth < input.maxDepth && frontier.length > 0; depth += 1) {
       const frontierSet = new Set(frontier)
       const nextFrontier: string[] = []
-      for (const link of visibleLinks) {
+      const remainingLinks = input.maxLinks - collectedLinks.size
+      const links = visibleLinks ?? await listCommittedAdjacentLinks(
+        this.database, input.scope.projectId, frontier, input.direction, [...collectedLinks.keys()], remainingLinks + 1,
+      )
+      for (const link of links) {
         if (collectedLinks.has(link.id)) {
           continue
         }
@@ -218,6 +218,24 @@ export class SqliteGraphRepository implements GraphRepository {
         .sort((left, right) => Math.max(right.inDegree, right.outDegree) - Math.max(left.inDegree, left.outDegree)
           || left.nodeId.localeCompare(right.nodeId)),
     }
+  }
+
+  public async readCommittedRevisions(projectId: ProjectId, revisionIds: readonly string[]) {
+    if (revisionIds.length === 0) return []
+    const rows = await this.database.selectFrom("graph_revisions as revision")
+      .innerJoin("artifact_scopes as scope", "scope.id", "revision.scope_id")
+      .innerJoin("active_scope_refs as active", (join) => join
+        .onRef("active.scope_id", "=", "revision.scope_id")
+        .onRef("active.project_id", "=", "revision.project_id"))
+      .select(["revision.id", "revision.target_kind", "revision.target_id", "revision.after_json", "scope.committed_sequence"])
+      .where("revision.project_id", "=", projectId)
+      .where("scope.visibility", "=", "committed")
+      .where("revision.id", "in", [...new Set(revisionIds)])
+      .execute()
+    return rows.flatMap(row => row.after_json === null || row.committed_sequence === null ? [] : [{
+      ownerKind: row.target_kind, ownerId: row.target_id, ownerRevisionId: row.id,
+      committedSequence: row.committed_sequence, value: decodeJson(row.after_json) as GraphNode | GraphLink,
+    }])
   }
 
   public async listRevisions(
@@ -422,6 +440,27 @@ async function resolveLinkHead(
     .where("scope_key", "=", "committed")
     .where("link_id", "=", linkId)
     .executeTakeFirst()
+}
+
+async function listCommittedAdjacentLinks(
+  database: Kysely<ProjectDatabase>, projectId: ProjectId, frontier: string[],
+  direction: NeighborhoodRead["direction"], excludedIds: string[], limit: number,
+): Promise<readonly GraphLink[]> {
+  let query = database.selectFrom("links as link")
+    .innerJoin("link_heads as head", (join) => join
+      .onRef("head.project_id", "=", "link.project_id")
+      .onRef("head.link_id", "=", "link.id")
+      .onRef("head.revision_id", "=", "link.revision_id"))
+    .selectAll("link")
+    .where("link.project_id", "=", projectId)
+    .where("head.scope_key", "=", "committed")
+    .where("head.visibility", "=", "committed")
+    .where(eb => eb.or([
+      ...(direction === "in" ? [] : [eb("link.from_node_id", "in", frontier)]),
+      ...(direction === "out" ? [] : [eb("link.to_node_id", "in", frontier)]),
+    ]))
+  if (excludedIds.length > 0) query = query.where("link.id", "not in", excludedIds)
+  return (await query.orderBy("link.id").limit(limit).execute()).map(mapLink)
 }
 
 async function listVisibleLinks(database: Kysely<ProjectDatabase>, scope: GraphReadScope): Promise<readonly GraphLink[]> {

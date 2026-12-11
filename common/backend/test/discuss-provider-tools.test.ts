@@ -20,6 +20,12 @@ describe("discuss provider tools", () => {
       } else if (["read_file", "write_file", "edit_file"].includes(tool.function.name)) {
         expect(parameters.properties.path).toEqual(expect.objectContaining({ type: "string" }))
         expect(parameters.required ?? []).not.toContain("action")
+      } else if (tool.function.name === "graph_search") {
+        expect(parameters.required).not.toContain("action")
+        expect(parameters.properties).toMatchObject({
+          query: { maxLength: 500 }, exactKeys: { minItems: 1, maxItems: 12 }, anchorIds: { minItems: 1, maxItems: 12 },
+          maxDepth: { minimum: 0, maximum: 3 }, limit: { minimum: 1, maximum: 20 },
+        })
       } else {
         expect(parameters.required).toContain("action")
       }
@@ -58,6 +64,11 @@ describe("discuss provider tools", () => {
 })
 
 describe("parseDiscussNativeToolCall", () => {
+  it("packs graph lookup arguments without a describe round", () => {
+    const args = { exactKeys: ["柳渡旧站"], anchorIds: ["node-1"], direction: "out", maxDepth: 2, limit: 6 }
+    expect(parseDiscussNativeToolCall("graph_search", JSON.stringify(args))).toEqual({ action: "invoke", arguments: JSON.stringify(args) })
+    expect(() => parseDiscussNativeToolCall("graph_search", JSON.stringify({ action: "describe", ...args }))).toThrow()
+  })
   it.each([
     ["read_file", { path: "工作草稿/第1章.md" }],
     ["write_file", { path: "工作草稿/第1章.md", content: "雨停了。" }],

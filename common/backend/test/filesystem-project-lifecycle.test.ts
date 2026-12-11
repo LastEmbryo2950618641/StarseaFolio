@@ -178,6 +178,30 @@ describe("Node workspace adapter", () => {
     }
   })
 
+  it("serializes single-book edits and rejects a stale base digest", async () => {
+    const root = temporaryDirectory()
+    const workspaceRoot = join(root, "workspace")
+    const adapter = new NodeWorkspaceAdapter()
+    await adapter.createLayout(workspaceRoot, defaults)
+    const path = "设定集/地点/车站.md"
+    await adapter.saveUserMarkdown(workspaceRoot, path, "作者原稿")
+    const staleDigest = digest("作者原稿")
+    await adapter.saveUserMarkdown(workspaceRoot, path, "作者手动新稿")
+    await expect(adapter.saveUserMarkdown(workspaceRoot, path, "Pi 过期修改", false, staleDigest))
+      .rejects.toMatchObject({ path, currentDigest: digest("作者手动新稿") })
+    expect(await adapter.readMarkdown(workspaceRoot, path)).toBe("作者手动新稿")
+    const freshDigest = digest("作者手动新稿")
+    const candidates = ["并发修改甲", "并发修改乙"]
+    const results = await Promise.allSettled(candidates.map(content =>
+      new NodeWorkspaceAdapter().saveUserMarkdown(workspaceRoot, path, content, false, freshDigest)))
+    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1)
+    const saved = candidates[results.findIndex(result => result.status === "fulfilled")]
+    expect(await adapter.readMarkdown(workspaceRoot, path)).toBe(saved)
+    expect(results.find(result => result.status === "rejected")).toMatchObject({
+      reason: { path, currentDigest: digest(saved) },
+    })
+  })
+
   it("creates the fixed Markdown workspace and enforces actor permissions", async () => {
     const root = temporaryDirectory()
     const workspaceRoot = join(root, "workspace")
@@ -222,6 +246,7 @@ describe("Node workspace adapter", () => {
 
     await adapter.saveUserMarkdown(workspaceRoot, "设定集/局部/规则.md", "# 规则\n")
     expect(await adapter.readMarkdown(workspaceRoot, "设定集/局部/规则.md")).toBe("# 规则\n")
+
     await expect(adapter.saveUserMarkdown(
       workspaceRoot,
       "世界推演规则/基础规则/base-rules.md",

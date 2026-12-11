@@ -1446,6 +1446,60 @@ export class ProjectRuntime {
       chapterFileTools: this.chapterFileTools,
       creativeSetup: new SqliteCreativeSetupRepository(this.database),
       searchOriginalWork: async (input) => this.nikowenku.search(input.title, input.workspaceRootRef, input.signal),
+      searchGraph: (input) => this.database.transaction().execute(async (snapshot) => {
+        input.signal?.throwIfAborted()
+        const graph = new SqliteGraphRepository(snapshot)
+        const retrieval = new SqliteRetrievalRepository(snapshot)
+        const scope = { projectId: this.projectId }
+        const { limit, anchorIds = [], direction, maxDepth } = input
+        // The retrieval repository may pair a historical hit with its current head.
+        const candidateLimit = limit + 2
+        const matches = await Promise.all([
+          ...(input.exactKeys === undefined ? [] : [retrieval.searchExact(scope, input.exactKeys, candidateLimit)]),
+          ...(input.query === undefined ? [] : [retrieval.searchText(scope, input.query, candidateLimit)]),
+        ])
+        const candidates = matches.flat().filter(item => item.ownerKind === "node" || item.ownerKind === "link")
+        const neighborhood = anchorIds.length === 0 ? undefined : await graph.getNeighborhood({
+          scope, anchorIds, direction, maxDepth, maxNodes: limit, maxLinks: limit,
+        })
+        const heads = await graph.getCurrentOwnerRevisions(scope, [
+          ...candidates.map(item => item.ownerId),
+          ...(neighborhood?.nodes.map(node => node.id) ?? []),
+          ...(neighborhood?.links.map(link => link.id) ?? []),
+        ])
+        const headByOwner = new Map(heads.map(head => [`${head.ownerKind}:${head.ownerId}`, head]))
+        const currentIds = (kind: "node" | "link", ids: readonly string[]) => ids.flatMap(id => {
+          const head = headByOwner.get(`${kind}:${id}`)
+          return head?.status === "active" ? [head.revisionId] : []
+        })
+        const orderedIds = [...new Set([
+          ...currentIds("node", neighborhood?.nodes.filter(node => anchorIds.includes(node.id)).map(node => node.id) ?? []),
+          ...candidates.map(item => item.ownerRevisionId),
+          ...currentIds("link", neighborhood?.links.map(link => link.id) ?? []),
+          ...currentIds("node", neighborhood?.nodes.map(node => node.id) ?? []),
+        ])]
+        // Resolve content by revision ID, not by reading the latest node/link for a historical hit.
+        const revisions = await graph.readCommittedRevisions(scope.projectId, orderedIds)
+        const revisionById = new Map(revisions.map(revision => [revision.ownerRevisionId, revision]))
+        const visible = orderedIds.flatMap(id => {
+          const revision = revisionById.get(id)
+          return revision === undefined ? [] : [revision]
+        })
+        const results = visible.slice(0, limit).map(({ value, ...revision }) => {
+          const head = headByOwner.get(`${revision.ownerKind}:${revision.ownerId}`)
+          return {
+            ...revision,
+            stateRole: head?.revisionId === revision.ownerRevisionId && head.status === "active"
+              ? "current" as const : "historical" as const,
+            ...(value.content === undefined ? {} : { content: value.content }),
+            ...(value.sourceRefs === undefined ? {} : { sourceRefs: value.sourceRefs }),
+            ...("fromNodeId" in value ? { fromNodeId: value.fromNodeId, toNodeId: value.toNodeId } : {}),
+          }
+        })
+        input.signal?.throwIfAborted()
+        return { resultCount: results.length, results,
+          truncated: visible.length > limit || neighborhood?.truncated === true || matches.some(rows => rows.length === candidateLimit) }
+      }),
       downloadOriginalWork: async (input) => this.nikowenku.download({
         bookId: input.bookId,
         title: input.title,

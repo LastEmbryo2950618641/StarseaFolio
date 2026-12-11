@@ -1,6 +1,7 @@
 /** Provider-level function tools for discuss native tool calling. */
 export const DISCUSS_PROVIDER_TOOL_NAMES = [
   "request_read",
+  "graph_search",
   "character_update",
   "rename_chapter",
   "write_synopsis",
@@ -33,6 +34,7 @@ export function isDiscussProviderToolName(name: string): name is DiscussProvider
 
 const TOOL_SUMMARIES: Readonly<Record<DiscussProviderToolName, string>> = {
   request_read: "读取讨论所需资料；一次可提交多个读取请求",
+  graph_search: "直接只读检索本书已入库世界图。至少提供 query（关键词）、exactKeys（精确名称）或 anchorIds（已知节点 ID）之一；未传 action 时直接查询。",
   character_update: "人物字段读取或更新",
   rename_chapter: "重命名当前焦点章标题（梗概/细纲/正文同步）",
   write_synopsis: "写入当前焦点章完整梗概，或 mode=patch 局部修订",
@@ -55,7 +57,8 @@ const TOOL_SUMMARIES: Readonly<Record<DiscussProviderToolName, string>> = {
   original_work_download: "下载同人原作章节",
 }
 
-const FLAT_WRITE_TOOLS = new Set<DiscussProviderToolName>([
+const FLAT_TOOLS = new Set<DiscussProviderToolName>([
+  "graph_search",
   "write_synopsis",
   "write_outline",
   "write_draft",
@@ -217,6 +220,22 @@ const EDIT_DRAFT_SCHEMA = {
 } as const
 
 function schemaForTool(name: DiscussProviderToolName): Record<string, unknown> {
+  if (name === "graph_search") {
+    return {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["describe", "invoke"] },
+        query: { type: "string", minLength: 1, maxLength: 500, description: "实体、关系或世界事实的关键词" },
+        exactKeys: { type: "array", minItems: 1, maxItems: 12, items: { type: "string", minLength: 1, maxLength: 200 } },
+        anchorIds: { type: "array", minItems: 1, maxItems: 12, items: { type: "string", minLength: 1, maxLength: 200 } },
+        direction: { type: "string", enum: ["out", "in", "both"] },
+        maxDepth: { type: "integer", minimum: 0, maximum: 3 },
+        limit: { type: "integer", minimum: 1, maximum: 20 },
+      },
+      required: [],
+      additionalProperties: false,
+    }
+  }
   if (name === "request_read") {
     return {
       type: "object",
@@ -335,7 +354,7 @@ export function parseDiscussNativeToolCall(
     return { action }
   }
 
-  if (FLAT_WRITE_TOOLS.has(toolName as DiscussProviderToolName) || hasFlatWriteFields(record)) {
+  if (FLAT_TOOLS.has(toolName as DiscussProviderToolName) || hasFlatWriteFields(record)) {
     const { action: _drop, ...rest } = record
     const keys = Object.keys(rest)
     if (action === "describe") {

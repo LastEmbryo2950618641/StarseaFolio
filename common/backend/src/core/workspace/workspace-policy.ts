@@ -17,6 +17,7 @@ import {
   validateVolumeFolderName,
 } from "../chapters/chapter-volume.js"
 import { fixedTopLevelDirectories, fixedWorkspaceEntries } from "./project-manifest.js"
+import { WORK_DESCRIPTION_RULES_DIR } from "./work-description-rules.js"
 
 export type WorkspaceInventoryEntry = Readonly<{
   path: string
@@ -224,6 +225,34 @@ export function assertUserCanCreateMarkdown(path: string): string {
     throw new WorkspacePolicyError(`不能覆盖固定脚手架文件：${normalized}`)
   }
   return assertWorkspaceMutationAllowed(normalized, "file", "user")
+}
+
+/** Book-local Markdown exposed to the ordinary author agent, not a general workspace write grant. */
+export const AUTHOR_BOOK_MARKDOWN_DIRECTORIES = Object.freeze([
+  { path: "设定集", directChildrenOnly: false, purpose: "已确认的作品设定" },
+  { path: "暂存区", directChildrenOnly: true, purpose: "讨论笔记、候选设定与待确认材料，不是正式设定" },
+  { path: "参考文件", directChildrenOnly: false, purpose: "外部参考、摘录与考据，不等于本书事实" },
+  { path: WORK_DESCRIPTION_RULES_DIR, directChildrenOnly: true, purpose: "只对本书生效的描写与笔风规则" },
+] as const)
+
+export function authorBookMarkdownDirectory(path: string, create = false): typeof AUTHOR_BOOK_MARKDOWN_DIRECTORIES[number] | undefined {
+  // Use only canonical relative paths. Refuse Windows aliases/streams on every platform.
+  const segments = path.split("/")
+  if (segments.some(segment => !segment || segment === "." || segment === ".." || segment !== segment.trim()
+    || /[<>:"\\|?*\p{Cc}]/u.test(segment) || segment.endsWith(".")
+    || /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/iu.test(segment))) return undefined
+  if (isWorkIntroductionPath(path)) return undefined // Metadata uses its own author entry point.
+  const directory = AUTHOR_BOOK_MARKDOWN_DIRECTORIES.find(({ path: root, directChildrenOnly }) =>
+    path.startsWith(`${root}/`) && (!directChildrenOnly || !path.slice(root.length + 1).includes("/")))
+  if (directory === undefined) return undefined
+  try {
+    if (create) assertUserCanCreateMarkdown(path)
+    else assertUserCanEditContent(path)
+    return directory
+  } catch (error) {
+    if (!(error instanceof WorkspacePolicyError)) throw error
+    return undefined
+  }
 }
 
 /** User may create a new directory at this path (not a fixed scaffold directory). */

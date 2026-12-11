@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest"
 
 import {
+  assertStagingMarkdownEdit,
   evictStagingEntries,
   mergeStagingPatches,
   parseStagingEntries,
   serializeStagingEntries,
+  STAGING_FILE_KEYS,
 } from "../src/application/chapters/staging-entries.js"
 
 describe("staging entries", () => {
@@ -21,6 +23,23 @@ describe("staging entries", () => {
     expect(parsed[0]?.entryId).toBe("e1")
     expect(parsed[0]?.title).toBe("清冷求道")
     expect(parsed[0]?.body).toContain("基调已确认")
+  })
+
+  it.each(Object.values(STAGING_FILE_KEYS))("preserves managed entry metadata in %s", (path) => {
+    const before = serializeStagingEntries("暂存资料", [{
+      entryId: "entry-1", title: "旧标题", body: "旧正文", status: "pending_promote",
+      updatedAtMs: 100, sourceMessageId: "message-1", promoteTargetPath: "设定集/线索.md",
+    }]).replaceAll("\n", "\r\n")
+    const edited = before.replaceAll("旧标题", "新标题").replace("旧正文", "新正文")
+    expect(() => assertStagingMarkdownEdit(path, before, edited)).not.toThrow()
+    for (const changed of [
+      before.replace("entry-1", "entry-2"),
+      before.replace("pending_promote", "settled"),
+      before.replace("message-1", "message-2"),
+      before.replace("设定集/线索.md", "设定集/新线索.md"),
+      "# 移除全部条目",
+      `${before}\r\n## entry:added\r\n`,
+    ]) expect(() => assertStagingMarkdownEdit(path, before, changed)).toThrow("暂存条目只能修改标题或内容")
   })
 
   it("merges patches without downgrading settled", () => {

@@ -156,6 +156,18 @@ describe("workspace locks", () => {
     expect(dialog).toMatch(/data-testid="workspace-name-confirm" disabled/)
   })
 
+  it("shows 卷大纲 while retaining the original workspace path", () => {
+    const html = renderToStaticMarkup(React.createElement(WorkspaceTree, {
+      entries: [{ path: "大纲", kind: "directory" }, { path: "大纲/第一卷.梗概.md", kind: "file" }],
+      selectedPath: undefined,
+      onSelect: () => {}, onSelectLineage: () => {}, onRefresh: () => {},
+    }))
+    expect(html).toContain('data-tree-path="大纲"')
+    expect(html).toContain('aria-label="卷大纲"')
+    expect(html).toContain(">卷大纲</span>")
+    expect(html).not.toContain('data-tree-path="卷大纲"')
+  })
+
   it("orders 提示词 right after 世界推演规则", () => {
     const tree = buildTree([
       { path: "设定集", kind: "directory" },

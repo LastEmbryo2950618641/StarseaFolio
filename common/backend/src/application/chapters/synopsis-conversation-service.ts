@@ -92,6 +92,7 @@ import {
   validateSynopsisMarkdownPath,
   validateVolumeFolderName,
   assertWorkspaceMutationAllowed,
+  authorBookMarkdownDirectory,
   assertWorkDescriptionWriteBatch,
   resolveDescriptionRulePaths,
   listDescriptionRuleFiles,
@@ -240,6 +241,7 @@ import {
   STAGING_FILE_KEYS,
   volumeOutlinePlanPath,
   evictStagingEntries,
+  assertStagingMarkdownEdit,
   mergeStagingPatches,
   parseStagingEntries,
   serializeStagingEntries,
@@ -1519,6 +1521,7 @@ export class SynopsisConversationService {
         agentMode,
         ...(writePermissionMode === undefined ? {} : { writePermissionMode }),
         ...(managedConfirmation ? { confirmationMode, confirmStage: confirmChange } : {}),
+        ...(authorTurn && writePermissionMode === "settings_write_confirm" ? { confirmSettingsWrite: confirmChange } : {}),
         ...(confirmWrite === undefined ? {} : { confirmWrite }),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
         ...(input.chapterIntent === undefined ? {} : { chapterIntent: input.chapterIntent }),
@@ -3824,6 +3827,7 @@ export class SynopsisConversationService {
     writePermissionMode?: import("@starseafolio/contracts").DiscussWritePermissionMode
     confirmationMode?: import("@starseafolio/contracts").DiscussConfirmationMode
     confirmStage?: DiscussConfirmationCheckpoint
+    confirmSettingsWrite?: DiscussConfirmationCheckpoint
     confirmWrite?: DiscussConfirmationCheckpoint
     signal?: AbortSignal
     /** Hard budget for bounded internal operations only. */
@@ -4395,7 +4399,9 @@ export class SynopsisConversationService {
     }
     const observedPlanning = { synopsis: input.synopsisMarkdown, outline: input.outlineMarkdown }
     const observedExists = { synopsis: piTurn?.synopsisExists, outline: piTurn?.outlineExists }
-    // Only content delivered by read_file or by a successful write constitutes a known book-file revision.
+    // Keep using the live catalog after imports; also expose files created within this tool batch.
+    const createdBookPaths = new Set<string>()
+    // A book edit must use the revision of the content actually delivered by read_file.
     const observedBookDigests = new Map<string, string>()
     const currentSynopsisMarkdown = () => pendingWrites?.synopsisBody ?? observedPlanning.synopsis
     const currentOutlineMarkdown = () => pendingWrites?.outlineBody ?? observedPlanning.outline
@@ -4468,6 +4474,7 @@ export class SynopsisConversationService {
         notices: ["已修订本轮临时稿，尚未保存为草稿版本。"] }
     }
     const workflowCallbacks: SynopsisWorkflowToolCallbacks = {
+          ...(this.dependencies.searchGraph === undefined ? {} : { searchGraph: this.dependencies.searchGraph }),
           ...(this.dependencies.updateCharacter === undefined ? {} : { updateCharacter: this.dependencies.updateCharacter }),
           renameChapter: (request) => this.executeRenameChapterTool(request),
           ...(this.dependencies.revisions === undefined ? {} : { editDraft }),
@@ -4746,16 +4753,31 @@ export class SynopsisConversationService {
         const save = async (path: string, content: string, create: boolean, signal?: AbortSignal, baseDigest?: string) => {
           signal?.throwIfAborted()
           await this.dependencies.workspace.saveUserMarkdown(root, path, content, create, baseDigest)
+          if (create) createdBookPaths.add(path)
+          observedBookDigests.delete(path)
           const saved = await this.dependencies.workspace.readMarkdown(root, path)
           if (saved !== content) throw new SynopsisInvalidStateError(`写入后文件已变化：${path}，请重新读取。`)
+          const kind = path.startsWith("设定集/") ? "settings" : path.startsWith("参考文件/") ? "references"
+            : path.startsWith("暂存区/") ? "staging" : "presentation"
+          if (kind === "settings") {
+            try {
+              await this.dependencies.settingsLineage.recordUpsert({ relativePath: path, markdown: saved,
+                sourceKind: "workspace_save", sourceRef: sendTurnId, summary: create ? "创作台新建设定" : "创作台编辑设定" })
+            } catch (error) {
+              throw new SynopsisInvalidStateError(`文件已保存，但记录设定沿革失败；请先读回核对：${error instanceof Error ? error.message : String(error)}`)
+            }
+          }
           if (path === WORK_STYLE_RULE_PATH) await this.syncSavedWorkStyle(input.projectId, saved)
-          this.emitDiscussEdit(input.projectId, { path, kind: "presentation", status: "completed", summary: create ? "已新建单书文件" : "已编辑单书文件" })
-          const savedDigest = digest(saved)
-          observedBookDigests.set(path, savedDigest)
-          return { baseDigest: savedDigest }
+          this.emitDiscussEdit(input.projectId, { path, kind, status: "completed", summary: create ? "已新建单书文件" : "已编辑单书文件" })
+          return { baseDigest: digest(saved) }
         }
         callbacks = { ...callbacks, bookFiles: {
-          paths: listWorkDescriptionRuleFiles(catalog.entries).map(entry => entry.relativePath), read,
+          paths: [...new Set([
+            ...catalog.entries.filter(entry => entry.entryKind === "file"
+              && authorBookMarkdownDirectory(entry.relativePath) !== undefined).map(entry => entry.relativePath),
+            ...createdBookPaths,
+          ])],
+          read,
           create: async (path, content, signal) => save(path, await this.dependencies.chapterFileTools.write(content, signal), true, signal),
           edit: async (path, baseDigest, ops, signal) => {
             const base = await this.readMarkdownSnapshot(root, path)
@@ -4764,6 +4786,7 @@ export class SynopsisConversationService {
               throw new WorkspaceVersionConflictError(path, current)
             }
             const next = await applyPlanningToolPatch(base, ops, baseDigest, path, this.dependencies.chapterFileTools, signal)
+            assertStagingMarkdownEdit(path, base, next)
             return save(path, next, false, signal, baseDigest)
           },
         } }
@@ -5093,8 +5116,14 @@ export class SynopsisConversationService {
               ...(focusedChapterIntent ? { chapterIntent: focusedChapterIntent } : {}), ...(input.presentation ? { presentation: input.presentation } : {}) },
             authorizeInvoke: async operation => {
               if (input.agentMode === "plan") return false
-              const stage = operation.name === "restage_chapter" || (operation.name === "character_update" && input.writePermissionMode === "settings_write_confirm")
-              const confirm = stage ? input.confirmStage : input.confirmWrite
+              const targetPath = operation.name === "write_file" || operation.name === "edit_file"
+                ? parseToolFilePath(operation.arguments) : undefined
+              const settingsWrite = operation.name === "character_update"
+                || (targetPath !== undefined && authorBookMarkdownDirectory(targetPath)?.path === "设定集")
+              const confirmSettings = settingsWrite && input.writePermissionMode === "settings_write_confirm"
+              const stage = operation.name === "restage_chapter" || confirmSettings
+              const confirm = confirmSettings ? input.confirmSettingsWrite ?? input.confirmStage
+                : stage ? input.confirmStage : input.confirmWrite
               if (!confirm) return !stage
               const approved = await confirm(`执行工具 ${operation.name}：${operation.arguments ?? "{}"}`, signal)
               signal.throwIfAborted()
@@ -9206,6 +9235,10 @@ function summarizeSynopsisToolRunResult(result: Record<string, unknown>): string
     return message.length === 0 ? "tool_failed" : truncateToolRunSummary(message)
   }
   if (status === "described") return "described"
+  if (status === "graph_search_completed") {
+    const resultData = result.result as { resultCount: number; truncated: boolean }
+    return `世界图检索：返回 ${resultData.resultCount} 条证据${resultData.truncated ? "（达到检索上限）" : ""}`
+  }
   if (status === "publication_discussion" || status === "publication_submitted") {
     const confirmation = result.confirmation as { answer: SynopsisAuthorAnswer; draft: { draftLabel: string } } | undefined
     const publication = result.result as { summary?: string } | undefined

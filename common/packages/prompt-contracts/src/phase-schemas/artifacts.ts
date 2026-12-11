@@ -690,6 +690,7 @@ export const synopsisDiscussArtifactSchema = z.object({
       "memory_write",
       "load_skill",
       "conversation_archive",
+      "graph_search",
       "original_work_search",
       "original_work_download",
       "character_update",

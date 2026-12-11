@@ -477,8 +477,15 @@ describe("precise chapter progression", () => {
     const model = createPreciseModel({
       author: (context, ...args) => {
         const prompt = getCurrentSystemPrompt(context.messages), last = piReceipts(context).at(-1)
-        switch (++round) {
+        const step = ++round
+        if (step === 1) {
+          expect(prompt).toContain("需要核对已入库的世界实体、关系或历史状态时")
+          expect(getCurrentTools(context.messages).map(t => t.name)).toContain("graph_search")
+          return piCall("graph_search", { query: "旧站台" })
+        }
+        switch (step - 1) {
           case 1:
+            expect(last).toMatchObject({ status: "graph_search_completed", result: { results: [] } })
             expect(prompt).toContain(JSON.stringify({ kind: "synopsis", path: synopsisPath, access: "write" }))
             expect(prompt).toContain(JSON.stringify({ kind: "draft", path: draftPath, access: "write" }))
             expect(getCurrentTools(context.messages).map(t => t.name)).toEqual(expect.arrayContaining([
@@ -528,7 +535,7 @@ describe("precise chapter progression", () => {
       synopsisPath = await clearChapterPlanningMaterials(harness)
       outlinePath = synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")
       const sent = await send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
-      expect(round).toBe(13)
+      expect(round).toBe(14)
       expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, synopsisPath)).toBe(composeSynopsis.replace("留下的线索", "留下的字条"))
       expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toBe(composeOutline)
       const savedDraft = await invoke<RevisionDraftVersion>(harness, "chapter.revision.draftVersion.read", {

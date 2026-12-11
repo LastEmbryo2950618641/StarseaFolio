@@ -141,6 +141,25 @@ function setup() {
 }
 
 describe("synopsis workflow progressive disclosure", () => {
+  it("executes a bounded graph read directly without asking for write permission", async () => {
+    const searchGraph = vi.fn(async () => ({ resultCount: 0, truncated: false, results: [] }))
+    const authorizeInvoke = vi.fn(async () => false)
+    const callbacks = { searchGraph } satisfies SynopsisWorkflowToolCallbacks
+    const execute = (args: object) => executeSynopsisTool({
+      request: { name: "graph_search", action: "invoke", arguments: JSON.stringify(args) },
+      context, callbacks, visibleMessages: [], listDrafts: async () => [], authorizeInvoke, allowPublish: false,
+    })
+    expect(synopsisToolCatalog(callbacks, undefined, true)).toContain('"name":"graph_search"')
+    expect(await execute({ exactKeys: [" 柳渡 ", "柳渡"] })).toMatchObject({ status: "graph_search_completed", result: { results: [] } })
+    expect(searchGraph).toHaveBeenCalledWith({ ...context, exactKeys: ["柳渡"], direction: "both", maxDepth: 1, limit: 8 })
+    for (const invalid of [{}, { query: " " }, { query: "长".repeat(501) }, { exactKeys: [] },
+      { anchorIds: Array(13).fill("a") }, { anchorIds: ["a".repeat(201)] }, { query: "柳渡", limit: 21 },
+      { anchorIds: ["a"], maxDepth: 4 }, { anchorIds: ["a"], direction: "invalid" }, { query: "柳渡", projectId: randomUUID() }]) {
+      expect(await execute(invalid)).toMatchObject({ status: "error" })
+    }
+    expect(searchGraph).toHaveBeenCalledTimes(1)
+    expect(authorizeInvoke).not.toHaveBeenCalled()
+  })
   it("advertises only tool definitions and scenarios, with no invocation parameters", () => {
     const { callbacks } = setup()
     const catalog = synopsisToolCatalog(callbacks)

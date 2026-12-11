@@ -219,6 +219,15 @@ export const STAGING_FILE_KEYS = {
   promoteIndex: "暂存区/待落盘清单.md",
 } as const
 
+/** The ordinary file tool may change entry prose, not the host-owned entry lifecycle. */
+export function assertStagingMarkdownEdit(path: string, before: string, after: string): void {
+  if (!Object.values(STAGING_FILE_KEYS).some(key => key.toLowerCase() === path.toLowerCase())) return
+  const metadata = (markdown: string) => parseStagingEntries(markdown).map(({ title: _title, body: _body, ...entry }) => entry)
+  if (JSON.stringify(metadata(before)) !== JSON.stringify(metadata(after))) {
+    throw new Error("暂存条目只能修改标题或内容；新增、移除条目或变更状态、来源和落盘目标须走暂存流程。也可另建独立的暂存笔记。")
+  }
+}
+
 /** Arc outline file — staging-adjacent, not entry-list managed. */
 export const ARC_PLAN_STAGING_PATH = "暂存区/弧线规划.md" as const
 

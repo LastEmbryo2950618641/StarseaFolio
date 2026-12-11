@@ -8,7 +8,12 @@ import Database from "better-sqlite3"
 import { afterEach, expect, it, vi } from "vitest"
 import { BackendContainer, BackendFacade } from "../src/index.js"
 import { openChapterHarness, prepareChapterPlanning, seedCommittedChapter, type ChapterHarness } from "./helpers/chapter-coordination-harness.js"
-import { piAuthorFixture, piCall } from "./helpers/pi-author-fixture.js"
+import { piAuthorFixture, piCall, piReceipts } from "./helpers/pi-author-fixture.js"
+import { SqliteGraphRepository } from "../src/infrastructure/sqlite/repositories/sqlite-graph-repository.js"
+import { SqliteRetrievalRepository } from "../src/infrastructure/sqlite/repositories/sqlite-retrieval-repository.js"
+import { SqliteScopeCommitRepository } from "../src/infrastructure/sqlite/repositories/sqlite-scope-commit-repository.js"
+import { SqliteTaskScopeRepository } from "../src/infrastructure/sqlite/repositories/sqlite-task-scope-repository.js"
+import type { GraphRevision } from "../src/core/index.js"
 import { bindPiAuthorModel } from "../src/infrastructure/models/pi-author-model.js"
 import { defaultDeepSeekRuntimeConfig } from "@starseafolio/config"
 import { SqliteSynopsisConversationRepository } from "../src/infrastructure/sqlite/repositories/sqlite-synopsis-conversation-repository.js"
@@ -61,6 +66,88 @@ const missing = (h: Scope, p: string) => expect(access(join(h.workspaceRootRef, 
 const question = { question: "第二章从哪里切入？", options: [{ label: "从修伞铺开始", description: "先写熟悉的街坊。" }] }
 const peekQuestion = (h: ChapterHarness, sessionId: string) => rpc<SynopsisConversationStreamSnapshot>(h.facade, h, "synopsis.conversation.streamPeek", { sessionId })
 const answerQuestion = (h: ChapterHarness, payload: object) => rpc<{ accepted: true }>(h.facade, h, "synopsis.conversation.answerQuestion", payload)
+
+it("gives Pi committed graph revisions and bounded relation walks without publishing or writing", async () => {
+  const from = randomUUID(), to = randomUUID(), link = randomUUID()
+  const old = randomUUID(), current = randomUUID(), destination = randomUUID(), relation = randomUUID(), pending = randomUUID()
+  const oldContent = { name: "夜渡旧站", fact: "修伞人保管铜钥匙" }
+  const currentContent = { name: "夜渡旧站", fact: "修伞人交还铜钥匙" }
+  let round = 0
+  const h = await book(context => {
+    const receipt = piReceipts(context).at(-1)
+    switch (++round) {
+      case 1:
+        expect(context.messages.some(message => message.role === "system" && message.toolsAdded?.some(tool => tool.name === "graph_search"))).toBe(true)
+        expect(providerSystemText(context)).toContain("查证已入库世界实体、关系或历史状态时")
+        return piCall("graph_search", { query: "保管铜钥匙" })
+      case 2:
+        expect(receipt).toMatchObject({ status: "graph_search_completed", result: { results: expect.arrayContaining([
+          { ownerKind: "node", ownerId: from, ownerRevisionId: old, stateRole: "historical", committedSequence: 1, content: oldContent },
+          { ownerKind: "node", ownerId: from, ownerRevisionId: current, stateRole: "current", committedSequence: 2, content: currentContent },
+        ]) } })
+        return piCall("graph_search", { exactKeys: ["渡船航线"], limit: 1 })
+      case 3:
+        expect(receipt).toMatchObject({ status: "graph_search_completed", result: { resultCount: 1, results: [
+          { ownerKind: "link", ownerId: link, ownerRevisionId: relation, stateRole: "current", fromNodeId: from, toNodeId: to },
+        ] } })
+        return piCall("graph_search", { anchorIds: [receipt.result.results[0].fromNodeId], direction: "out" })
+      case 4:
+        expect(receipt).toMatchObject({ status: "graph_search_completed", result: { resultCount: 3, results: [
+          { ownerId: from, ownerRevisionId: current }, { ownerId: link, fromNodeId: from, toNodeId: to },
+          { ownerId: to, ownerRevisionId: destination },
+        ] } })
+        return piCall("graph_search", { anchorIds: [from], direction: "in", maxDepth: 1 })
+      case 5:
+        expect(receipt).toMatchObject({ result: { resultCount: 1, results: [{ ownerId: from }] } })
+        return piCall("graph_search", { query: "未入库密令" })
+      default:
+        expect(round).toBe(6)
+        expect(receipt).toMatchObject({ status: "graph_search_completed", result: { resultCount: 0, results: [] } })
+        return fauxAssistantMessage("旧记录说钥匙由修伞人保管；当前记录说已交还。")
+    }
+  })
+  const database = await openProjectDatabase(join(h.applicationDataRoot, "projects", h.projectId, "project.sqlite"))
+  try {
+    const graph = new SqliteGraphRepository(database), retrieval = new SqliteRetrievalRepository(database)
+    const scopes = new SqliteTaskScopeRepository(database), commits = new SqliteScopeCommitRepository(database)
+    const seed = async (rows: readonly [string, GraphRevision["targetKind"], NonNullable<GraphRevision["after"]>, string, GraphRevision["before"]?][], commit: boolean) => {
+      const scopeId = randomUUID(), createdAtMs = Date.now()
+      await scopes.create({ projectId: h.projectId, taskId: randomUUID(), turnId: randomUUID(), scopeId, kind: "turn", status: "created",
+        reason: "Graph search fixture", configSnapshot: {}, promptSnapshot: {}, createdAtMs })
+      await graph.stageRevisions(h.projectId, scopeId, rows.map(([revisionId, targetKind, after, , before]) => ({
+        revisionId, scopeId, targetKind, targetId: after.id, operation: before === undefined ? "create" : "edit",
+        before: before ?? null, after, createdAtMs, reason: "Graph search fixture", selfReview: "Fixture", evidenceIds: [], archiveOutletIds: [],
+      })))
+      for (const [ownerRevisionId, ownerKind, after, exactKey] of rows) {
+        await retrieval.stageProjection({ projectionId: randomUUID(), projectId: h.projectId, scopeId, ownerKind, ownerId: after.id,
+          ownerRevisionId, exactKeys: [exactKey], semanticText: `${exactKey} ${JSON.stringify(after.content)}`, sourceRefs: [], digest: ownerRevisionId })
+      }
+      if (commit) await commits.commit(scopeId)
+    }
+    await seed([
+      [old, "node", { id: from, content: oldContent }, "夜渡旧站"],
+      [destination, "node", { id: to, content: { name: "南岸" } }, "南岸"],
+      [relation, "link", { id: link, fromNodeId: from, toNodeId: to, content: { name: "渡船航线" } }, "渡船航线"],
+    ], true)
+    await seed([[current, "node", { id: from, content: currentContent }, "夜渡旧站", { id: from, content: oldContent }]], true)
+    await seed([[pending, "node", { id: randomUUID(), content: "未入库密令" }, "未入库密令"]], false)
+    const snapshot = () => Promise.all([
+      database.selectFrom("graph_revisions").selectAll().orderBy("id").execute(),
+      database.selectFrom("artifact_scopes").selectAll().orderBy("id").execute(),
+      database.selectFrom("chapter_index").selectAll().execute(),
+      database.selectFrom("revision_draft_versions").selectAll().execute(),
+    ])
+    const before = await snapshot()
+    const { session } = await rpc(h.facade, h, "synopsis.conversation.list")
+    const response = await chat(h, "只查世界图，核对钥匙和渡船。", { agentMode: "plan" })
+    expect(response.session.chapterSequence).toBe(session.chapterSequence)
+    expect(response.appendedDraft).toBeUndefined()
+    expect(response.messages.at(-1)?.content).toContain("当前记录说已交还")
+    expect(nativeRows(h, session.sessionId).filter(message => message.role === "toolResult" && message.toolName === "graph_search")).toHaveLength(5)
+    expect(round).toBe(6)
+    expect(await snapshot()).toEqual(before)
+  } finally { await database.destroy() }
+})
 
 const focusPromptPrefix = "本轮宿主绑定的章节焦点（数据）："
 function readFocusPrompt(text: string | undefined) {
@@ -1147,6 +1234,106 @@ it("shows confirmation controls only while their owning callback is live; an unf
   expect(next.messages.find(m => m.messageId === card.messageId)?.choices).toEqual([legacyChoice])
   expect(nativeRows({ projectId: h.projectId, applicationDataRoot: app }, sessionId).filter(m => m.role === "toolResult")).toEqual([])
   expect(resumedCalls).toBe(1); await missing(target, path); await missing(h, path)
+})
+
+it("uses native file tools for all four book directories without changing chapter focus", async () => {
+  const paths = ["设定集/地点/车站.md", "暂存区/候选.md", "参考文件/考据/车票.md", path]
+  const revised = body.replace("电灯嗡了一声", "窗外响了一声")
+  const blocked = ["大纲/卷计划.md", "章节正文/第一卷/第一章.md", "设定集/作品简介.md", "设定集/人物/林棠.json",
+    "表现输出/笔风规则/共享.md", "暂存区/子目录/笔记.md", "表现输出/本作品描写/子目录/规则.md", "设定集/../大纲/越界.md"]
+  let round = 0
+  const h = await book(context => {
+    const receipts = piReceipts(context)
+    switch (++round) {
+      case 1:
+        return batch(fauxToolCall("write_file", { action: "describe" }), ...paths.map((p, index) => create(p, `create-${index}`)),
+          ...blocked.map((p, index) => create(p, `blocked-${index}`)))
+      case 2:
+        expect(receipts[0]).toMatchObject({ status: "described", book: { mode: "create", overwrite: false, createDirectories: [
+          { path: "设定集", directChildrenOnly: false }, { path: "暂存区", directChildrenOnly: true },
+          { path: "参考文件", directChildrenOnly: false }, { path: "表现输出/本作品描写", directChildrenOnly: true },
+        ] } })
+        expect(receipts.slice(1, 5).map(receipt => receipt.status)).toEqual(paths.map(() => "file_written"))
+        expect(receipts.slice(5).map(receipt => receipt.code)).toEqual(blocked.map(() => "file_not_allowed"))
+        return batch(fauxToolCall("read_file", { action: "describe" }), ...paths.map(p => fauxToolCall("read_file", { path: p })),
+          create(paths[0]!, "duplicate"), fauxToolCall("write_file", { path: paths[1], content: "覆盖" }))
+      case 3:
+        expect(receipts[13]).toMatchObject({ status: "described", book: { paths: expect.arrayContaining(paths) } })
+        expect(receipts.at(-2)).toMatchObject({ status: "error", message: expect.stringContaining("文件已存在") })
+        expect(receipts.at(-1)).toMatchObject({ code: "create_mode_required" })
+        return batch(...paths.map(p => {
+          const read = receipts.find(receipt => receipt.status === "file_read" && receipt.path === p)
+          expect(read?.result?.content).toBe(body)
+          return fauxToolCall("edit_file", { path: p, baseDigest: read.result.baseDigest,
+            ops: [{ oldText: "电灯嗡了一声", newText: "窗外响了一声" }] })
+        }))
+      default:
+        expect(round).toBe(4)
+        expect(receipts.slice(-4)).toMatchObject(paths.map(p => ({ status: "file_edited", path: p })))
+        return fauxAssistantMessage("已更新四类资料。")
+    }
+  })
+  const result = await chat(h, "新建并校订这四类资料，不改章节。")
+  expect(result.session.chapterSequence).toBe(1)
+  expect(result.appendedDraft).toBeUndefined()
+  for (const p of paths) expect(await readFile(join(h.workspaceRootRef, p), "utf8")).toBe(revised)
+  const lineage = await rpc<{ entries: { sourceKind: string }[] }>(h.facade, h, "settings.lineage.list", { relativePath: paths[0] })
+  expect(lineage.entries).toMatchObject([{ sourceKind: "workspace_save" }, { sourceKind: "workspace_save" }])
+  expect(await rpc(h.facade, h, "chapter.list")).toEqual([])
+})
+
+it("rejects stale book edits and preserves the staging entry lifecycle", async () => {
+  const setting = "设定集/港口.md", staging = "暂存区/本章讨论笔记.md"
+  const staged = "# 讨论笔记\n\n## entry:ticket\n<!-- status: pending_promote -->\n<!-- sourceMessageId: msg-1 -->\n\n### 车票\n\n旧线索\n"
+  let round = 0
+  const h = await book(async context => {
+    const receipts = piReceipts(context)
+    if (++round === 1) return batch(...[setting, staging].map(p => fauxToolCall("read_file", { path: p })))
+    if (round === 2) {
+      await h.workspace.saveUserMarkdown(h.workspaceRootRef, setting, "作者手动新稿")
+      const edit = (p: string, oldText: string, newText: string) => fauxToolCall("edit_file", { path: p,
+        baseDigest: receipts.find(receipt => receipt.path === p).result.baseDigest, ops: [{ oldText, newText }] })
+      return batch(edit(setting, body, "冲突覆盖"), edit(staging, "pending_promote", "settled"), edit(staging, "旧线索", "新线索"))
+    }
+    expect(round).toBe(3)
+    expect(receipts.slice(-3)).toMatchObject([
+      { code: "base_digest_mismatch", recovery: { read: { arguments: { path: setting } } } },
+      { status: "error", message: expect.stringContaining("暂存条目只能修改标题或内容") },
+      { status: "file_edited", path: staging },
+    ])
+    return fauxAssistantMessage("暂存文字已改，未改变条目状态；设定保留作者版本。")
+  })
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, setting, body)
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, staging, staged)
+  await chat(h, "更新设定和暂存笔记。")
+  expect(await readFile(join(h.workspaceRootRef, setting), "utf8")).toBe("作者手动新稿")
+  expect(await readFile(join(h.workspaceRootRef, staging), "utf8")).toBe(staged.replace("旧线索", "新线索"))
+})
+
+it.each(["approve", "reject"] as const)("confirms only settings writes in settings_write_confirm mode (%s)", async decision => {
+  const setting = "设定集/车站.md", note = "暂存区/看法.md"
+  let round = 0
+  const h = await book(context => {
+    if (++round === 1) return batch(create(note, "note"), create(setting, "setting"))
+    expect(round).toBe(2)
+    expect(piReceipts(context).slice(-2)).toMatchObject([{ status: "file_written", path: note }, { status: "file_written", path: setting }])
+    return fauxAssistantMessage("已保存。")
+  })
+  const waiting = await chat(h, "保存笔记和确认过的车站设定。", { writePermissionMode: "settings_write_confirm" })
+  expect(waiting.messages.at(-1)?.content).toContain(setting)
+  const confirmationId = waiting.messages.at(-1)?.choices?.find(c => c.action === "confirm_discuss_write")?.confirmationId
+  expect(confirmationId).toBeTruthy()
+  expect(await readFile(join(h.workspaceRootRef, note), "utf8")).toBe(body)
+  await missing(h, setting)
+  const completed = await chat(h, decision === "approve" ? "确认" : "取消", { discussWriteDecision: { confirmationId, decision } })
+  if (decision === "approve") {
+    expect(await readFile(join(h.workspaceRootRef, setting), "utf8")).toBe(body)
+    expect(round).toBe(2)
+  } else {
+    expect(completed.messages.at(-1)?.content).toContain("作者已取消")
+    await missing(h, setting)
+    expect(round).toBe(1)
+  }
 })
 
 it("does not execute a truncated call; Pi can retry with complete arguments and read the newly created file in the same batch", async () => {

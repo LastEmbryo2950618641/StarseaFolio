@@ -8,7 +8,7 @@ import type {
 } from "@starseafolio/contracts"
 import { characterUpdateSchema, conversationArchiveQuerySchema, type CharacterUpdate } from "@starseafolio/contracts"
 import { compositionReviewCandidateSchema, listPlatformSkills, resolveSkillDefinition, type CompositionReviewCandidate } from "@starseafolio/prompt-contracts"
-import { digest, isWorkDescriptionRulePath, WORK_DESCRIPTION_RULES_DIR } from "../../core/index.js"
+import { AUTHOR_BOOK_MARKDOWN_DIRECTORIES, authorBookMarkdownDirectory, digest } from "../../core/index.js"
 import { renderRuntimePrompt } from "../../core/runtime-prompt.js"
 import { ChapterPatchError, normalizeNewlines } from "./chapter-file-tools-port.js"
 import { WorkspaceVersionConflictError } from "../workspace/ports/workspace-port.js"
@@ -120,6 +120,29 @@ export type SynopsisLoadSkillResult = Readonly<{
   text: string
   digest: string
 }>
+export type SynopsisGraphSearchInput = SynopsisToolContext & Readonly<{
+  query?: string
+  exactKeys?: readonly string[]
+  anchorIds?: readonly string[]
+  direction: "out" | "in" | "both"
+  maxDepth: number
+  limit: number
+}>
+export type SynopsisGraphSearchResult = Readonly<{
+  resultCount: number
+  truncated: boolean
+  results: readonly Readonly<{
+    ownerKind: "node" | "link"
+    ownerId: string
+    ownerRevisionId: string
+    stateRole: "current" | "historical"
+    committedSequence: number
+    content?: unknown
+    fromNodeId?: string
+    toNodeId?: string
+    sourceRefs?: readonly unknown[]
+  }>[]
+}>
 export type SynopsisReferenceSearchInput = SynopsisToolContext & Readonly<{ title: string }>
 export type SynopsisReferenceDownloadInput = SynopsisToolContext & Readonly<{ bookId: string; title: string; chapterLimit?: number; startChapter?: number }>
 export type SynopsisReferenceCandidate = Readonly<{ bookId?: string; title: string; url: string; synopsis?: string; author?: string; originalTitle?: string; language?: string; source?: string }>
@@ -217,7 +240,7 @@ type SynopsisChapterFile = Readonly<{
 }>
 
 export type SynopsisWorkflowToolCallbacks = Readonly<{
-  /** Separate from the chapter paths: creation grants apply only to direct-child book Markdown. */
+  /** Book-local Markdown uses directory policy, separately from chapter workflow paths. */
   bookFiles?: Readonly<{
     paths: readonly string[]
     read: (path: string, signal?: AbortSignal) => Promise<{ content: string; baseDigest: string; exists: true }>
@@ -250,6 +273,7 @@ export type SynopsisWorkflowToolCallbacks = Readonly<{
   loadSkill?: (input: SynopsisLoadSkillInput) => Promise<SynopsisLoadSkillResult>
   searchOriginalWork?: (input: SynopsisReferenceSearchInput) => Promise<SynopsisReferenceResult>
   downloadOriginalWork?: (input: SynopsisReferenceDownloadInput) => Promise<SynopsisReferenceResult>
+  searchGraph?: (input: SynopsisGraphSearchInput) => Promise<SynopsisGraphSearchResult>
   readConversationArchive?: (input: SynopsisToolContext & ConversationArchiveQuery) => Promise<object | undefined>
 }>
 type SynopsisChapterFileToolName = "read_file" | "write_file" | "edit_file"
@@ -273,6 +297,7 @@ export type SynopsisToolName =
   | "original_work_search"
   | "original_work_download"
   | "conversation_archive"
+  | "graph_search"
 export type SynopsisToolRequest = Readonly<{
   name: SynopsisToolName
   action: "describe" | "invoke"
@@ -312,8 +337,19 @@ export type SynopsisDraftReference = Readonly<{
 
 const protocol = "synopsis-tools-v1"
 export const DESCRIBE_REQUIRED_MESSAGE = renderRuntimePrompt("discuss-tools", "describe-required")
-const chapterFilePathParameter = "使用该工具 files 或 book 中公开的路径。新建仅限公布的 createDirectory 下直接子级 .md。"
+const chapterFilePathParameter = "使用该工具 files 或 book 中公开的路径。新建 .md 须遵循 book.createDirectories 各目录的层级限制。"
 const descriptions = {
+  graph_search: {
+    parameters: {
+      query: "实体、关系或事实关键词，可选；与 exactKeys、anchorIds 至少提供一项",
+      exactKeys: "可选，精确实体/关系名称，最多 12 项",
+      anchorIds: "可选，已知节点 ID，最多 12 项；提供后可读取有限邻域",
+      direction: "邻域方向，默认 both",
+      maxDepth: "邻域深度 0–3，默认 1",
+      limit: "结果上限 1–20，默认 8",
+    },
+    writingGuide: "核对本书已入库实体、关系和历史状态时直接调用。回执含实体 ID、修订、内容及 current/historical 状态；用节点 ownerId 或关系 fromNodeId、toNodeId 追查有限邻域。不要猜 ID；查询不写图、不发布。",
+  },
   composition_review: {
     parameters: {
       synopsisDigest: "本轮最终梗概摘要",
@@ -328,23 +364,23 @@ const descriptions = {
   },
   read_file: {
     parameters: { path: chapterFilePathParameter },
-    writingGuide: "读取当前章文件。result 包含 content、exists 和可用时的 baseDigest。可直接调用。",
+    writingGuide: "读取获准的焦点章文件或单书资料。result 包含 content、exists 和可用时的 baseDigest。可直接调用。",
   },
   write_file: {
     parameters: {
       path: chapterFilePathParameter,
-      content: "必填。完整的梗概、细纲或草稿 Markdown，草稿分块时只提交当次新增正文。",
+      content: "必填。完整 Markdown；草稿分块时只提交当次新增正文。",
       mode: "章节默认 full。仅草稿支持 chunk 分块；单书目录只能用 create 新建。",
       chunkIndex: "仅 chunk 模式使用，从 0 开始依次递增。",
       done: "仅 chunk 模式使用，最后一块设为 true。",
     },
-    writingGuide: "完整替换允许写入的当前章文件。草稿写入沿用草稿校验并创建待确认版本。可直接调用。",
+    writingGuide: "按章节流程写入获准的当前章文件，或用 mode=create 新建单书资料。单书已有文件只能用 edit_file 编辑。可直接调用。",
   },
   edit_file: {
     parameters: {
       path: chapterFilePathParameter,
       ops: "必填。最多 20 条 {oldText,newText} 精确替换，按顺序应用，oldText 必须唯一匹配。",
-      baseDigest: "可选。使用 read_file 返回的 baseDigest，确保基于同一版本修改。",
+      baseDigest: "单书资料必填，使用本轮 read_file 返回的 baseDigest；章节文件按原有规则处理。",
     },
     writingGuide: renderRuntimePrompt("discuss-tools", "edit-file-guide", {}, undefined, true),
   },
@@ -504,6 +540,7 @@ function callbackForTool(
   if (name === "memory_write") return callbacks.writeMemory as ((input: never) => Promise<unknown>) | undefined
   if (name === "load_skill") return callbacks.loadSkill as ((input: never) => Promise<unknown>) | undefined
   if (name === "conversation_archive") return callbacks.readConversationArchive
+  if (name === "graph_search") return callbacks.searchGraph as ((input: never) => Promise<unknown>) | undefined
   if (name === "original_work_search") return callbacks.searchOriginalWork
   return callbacks.downloadOriginalWork
 }
@@ -515,26 +552,32 @@ export function isSynopsisToolAvailable(name: SynopsisToolName, callbacks: Synop
 }
 
 const chapterFileToolLabels = {
-  read_file: "读取章节文件",
-  write_file: "完整写入章节文件",
-  edit_file: "精确编辑章节文件",
+  read_file: "读取文件",
+  write_file: "写入或新建文件",
+  edit_file: "精确编辑文件",
 } as const
+
+function bookFilesForTool(name: SynopsisChapterFileToolName, book: SynopsisWorkflowToolCallbacks["bookFiles"]) {
+  if (book === undefined) return undefined
+  return name === "write_file"
+    ? { createDirectories: AUTHOR_BOOK_MARKDOWN_DIRECTORIES, mode: "create", extension: ".md", overwrite: false }
+    : { paths: book.paths, ...(name === "edit_file" ? { requiresBaseDigest: true } : {}) }
+}
 
 export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, archiveNotice?: string, nativeOnly = false): string {
   const chapterFileTools = (["read_file", "write_file", "edit_file"] as const).flatMap((name) => {
     const files = chapterFilesForTool(name, callbacks)
     if (files.length === 0 && callbacks.bookFiles === undefined) return []
     const { parameters, writingGuide } = descriptions[name]
+    const book = bookFilesForTool(name, callbacks.bookFiles)
     return [{ name, displayName: chapterFileToolLabels[name], definition: writingGuide, parameters, files,
-      ...(callbacks.bookFiles === undefined ? {} : { book: name === "write_file"
-        ? { createDirectory: WORK_DESCRIPTION_RULES_DIR, mode: "create", directChildExtension: ".md", overwrite: false }
-        : { paths: callbacks.bookFiles.paths, ...(name === "edit_file" ? { requiresBaseDigest: true } : {}) } }) }]
+      ...(book === undefined ? {} : { book }) }]
   })
   const instruction = renderRuntimePrompt("discuss-tools", nativeOnly ? "author-catalog" : "catalog-instruction")
   return JSON.stringify({
     protocol,
     instruction: chapterFileTools.length === 0 ? instruction
-      : `${instruction}\n当前章文件工具 ${chapterFileTools.map((tool) => tool.name).join("、")} 按目录中各工具的 files 授权，可直接 invoke。`,
+      : `${instruction}\n文件工具 ${chapterFileTools.map((tool) => tool.name).join("、")} 按各自的 files（焦点章）和 book（单书资料）授权，可直接 invoke。`,
     ...(callbacks.chapterFiles === undefined ? {} : { chapterFiles: callbacks.chapterFiles }),
     ...(callbacks.readConversationArchive !== undefined && archiveNotice !== undefined
       ? { notice: archiveNotice } : {}),
@@ -617,6 +660,11 @@ export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, ar
         definition: renderRuntimePrompt("discuss-tools", "load-skill-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "load-skill-scenario"),
       }]),
+      ...(callbacks.searchGraph === undefined ? [] : [{
+        name: "graph_search", displayName: "世界图只读检索",
+        definition: descriptions.graph_search.writingGuide,
+        parameters: descriptions.graph_search.parameters,
+      }]),
       ...(callbacks.readConversationArchive === undefined ? [] : [{
         name: "conversation_archive", displayName: "会话存档",
         definition: renderRuntimePrompt("discuss-tools", "conversation-archive-definition"),
@@ -663,6 +711,27 @@ function requiredText(args: Record<string, unknown>, key: string): string {
   const value = args[key]
   if (typeof value !== "string" || value.trim().length === 0) throw new Error(`${key} 必须为非空字符串`)
   return value.trim()
+}
+
+function boundedGraphText(value: unknown, label: string, maxLength: number): string {
+  if (typeof value !== "string" || value.trim().length === 0 || Array.from(value).length > maxLength) {
+    throw new Error(`${label} 必须是最多 ${maxLength} 字符的非空字符串`)
+  }
+  return value.trim()
+}
+
+function graphTextArray(value: unknown, label: string): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 12) {
+    throw new Error(`${label} 必须是 1–12 项的非空字符串数组`)
+  }
+  return [...new Set(value.map((item, index) => boundedGraphText(item, `${label}[${index}]`, 200)))]
+}
+
+function requiredBoundedInteger(value: unknown, label: string, minimum: number, maximum: number): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum || value > maximum) {
+    throw new Error(`${label} 必须为 ${String(minimum)}..${String(maximum)} 的整数`)
+  }
+  return value
 }
 
 /** Validate without altering draft bytes, including line endings and indentation. */
@@ -883,7 +952,8 @@ export async function executeSynopsisTool(input: Readonly<{
     }
     if (request.action === "describe") {
       return { ...envelope, status: "described", ...descriptions[request.name],
-        ...(isChapterFileTool(request.name) ? { files: chapterFilesForTool(request.name, callbacks) } : {}),
+        ...(isChapterFileTool(request.name) ? { files: chapterFilesForTool(request.name, callbacks),
+          ...(callbacks.bookFiles === undefined ? {} : { book: bookFilesForTool(request.name, callbacks.bookFiles) }) } : {}),
         ...(request.name === "load_skill" ? { skills: listPlatformSkills().map(({ id, name, summary }) => ({ id, name, summary })) } : {}),
         ...(request.name === "publish_draft" ? {
           drafts: await input.listDrafts(),
@@ -904,10 +974,13 @@ export async function executeSynopsisTool(input: Readonly<{
       if (typeof args.path !== "string" || args.path.trim().length === 0) throw new Error("path 必须为非空字符串")
       path = args.path
       const book = callbacks.bookFiles
-      if (book !== undefined && path === path.trim() && !path.includes("\\") && isWorkDescriptionRulePath(path)) {
+      if (book !== undefined && authorBookMarkdownDirectory(path) !== undefined) {
         if (request.name === "write_file") {
           if (args.mode !== "create" || args.chunkIndex !== undefined || args.done !== undefined) {
-            return { ...envelope, path, status: "error", code: "create_mode_required", message: "本作品描写仅用 mode=create 新建；已有文件请读取后用 edit_file 和 baseDigest 编辑。" }
+            return { ...envelope, path, status: "error", code: "create_mode_required", message: "单书资料仅用 mode=create 新建；已有文件请读取后用 edit_file 和 baseDigest 编辑。" }
+          }
+          if (authorBookMarkdownDirectory(path, true) === undefined) {
+            return { ...envelope, path, status: "error", code: "file_not_allowed", message: "该路径不能新建或覆盖；现有文件请按目录授权编辑。" }
           }
           const content = requiredRawBody(args, "content")
           if (!(await authorize())) return { ...refused, path }
@@ -928,12 +1001,29 @@ export async function executeSynopsisTool(input: Readonly<{
       context.signal?.throwIfAborted()
       return { ...envelope, path, ...outcome }
     }
-    // The prompt may ask for describe first. todo_write arguments are validated
-    // directly; a missing describe must not block the invocation.
-    if (request.name !== "todo_write" && !hasVisibleToolDescription(input.visibleMessages, request.name)) {
+    // Self-describing graph reads and todo updates validate parameters directly.
+    if (request.name !== "todo_write" && request.name !== "graph_search" && !hasVisibleToolDescription(input.visibleMessages, request.name)) {
       return { ...envelope, status: "error", code: "describe_required", message: DESCRIBE_REQUIRED_MESSAGE }
     }
     if (writeTool && !(await authorize())) return refused
+    if (request.name === "graph_search") {
+      const args = parseArguments(request.arguments, ["query", "exactKeys", "anchorIds", "direction", "maxDepth", "limit"])
+      const query = args.query === undefined ? undefined : boundedGraphText(args.query, "query", 500)
+      const exactKeys = args.exactKeys === undefined ? undefined : graphTextArray(args.exactKeys, "exactKeys")
+      const anchorIds = args.anchorIds === undefined ? undefined : graphTextArray(args.anchorIds, "anchorIds")
+      if (query === undefined && exactKeys === undefined && anchorIds === undefined) {
+        throw new Error("query、exactKeys、anchorIds 至少提供一项")
+      }
+      const direction = args.direction === undefined ? "both" : args.direction
+      if (direction !== "out" && direction !== "in" && direction !== "both") throw new Error("direction 非法")
+      const maxDepth = args.maxDepth === undefined ? 1 : requiredBoundedInteger(args.maxDepth, "maxDepth", 0, 3)
+      const limit = args.limit === undefined ? 8 : requiredBoundedInteger(args.limit, "limit", 1, 20)
+      const result = await callbacks.searchGraph!({ ...context, ...(query === undefined ? {} : { query }),
+        ...(exactKeys === undefined ? {} : { exactKeys }), ...(anchorIds === undefined ? {} : { anchorIds }),
+        direction, maxDepth, limit })
+      context.signal?.throwIfAborted()
+      return { ...envelope, status: "graph_search_completed", result }
+    }
     if (request.name === "character_update") {
       const update = characterUpdateSchema.parse(JSON.parse(request.arguments ?? "{}"))
       if (callbacks.updateCharacter === undefined) throw new Error("人物字段工具不可用")

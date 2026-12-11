@@ -177,6 +177,8 @@ export const synopsisConversationStreamEditKindSchema = z.enum([
   "staging",
   "arc_plan",
   "presentation",
+  "settings",
+  "references",
 ])
 export type SynopsisConversationStreamEditKind = z.infer<typeof synopsisConversationStreamEditKindSchema>
 

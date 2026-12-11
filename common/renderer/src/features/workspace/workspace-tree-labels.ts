@@ -24,5 +24,7 @@ function normalizeTreeLabelPath(path: string): string {
 
 /** 返回树中展示的名称；没有映射时保持真实文件名。 */
 export function workspaceTreeLabel(path: string, fileName: string): string {
-  return BASE_RULE_FILE_DISPLAY_NAMES[normalizeTreeLabelPath(path)] ?? fileName
+  const normalized = normalizeTreeLabelPath(path)
+  if (normalized === "大纲") return "卷大纲"
+  return BASE_RULE_FILE_DISPLAY_NAMES[normalized] ?? fileName
 }
