@@ -6,7 +6,10 @@ import { mkdir, writeFile } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium } from "playwright-core"
 
-// Start `corepack pnpm dev:android` first. This check never submits model work.
+// Start `corepack pnpm dev:android` first, or point WORLDSEED_ANDROID_APK_PREVIEW_URL
+// at a local android-apk mode session to check the native shell's discussion layout.
+// This check never submits model work.
+const apkPreviewUrl = process.env.WORLDSEED_ANDROID_APK_PREVIEW_URL
 const executablePath = [
   process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, chromium.executablePath(),
   "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
@@ -16,19 +19,37 @@ assert.ok(executablePath, "Chromium or Edge is required")
 const browser = await chromium.launch({ executablePath, headless: true })
 const output = resolve(process.env.WORLDSEED_MOBILE_TEST_OUTPUT ?? "output/mobile-workbench")
 await mkdir(output, { recursive: true })
-const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+const page = await browser.newPage({ viewport: { width: 390, height: 844 }, ...(apkPreviewUrl === undefined ? {} : { isMobile: true, hasTouch: true }) })
 const errors = []
 const forbiddenCalls = []
 let chapterDetailsChecked = false
+let useLongHistory = false
 page.on("pageerror", (error) => { errors.push(error.message) })
 page.on("console", (entry) => { if (entry.type() === "error") errors.push(entry.text()) })
-await page.route("**/api/rpc", async (route) => {
+await page.route(apkPreviewUrl === undefined ? "**/api/rpc" : "**/rpc", async (route) => {
   const { method } = route.request().postDataJSON()
   const allowed = /(?:\.get|\.read|\.list|\.resolve|\.resolveByPath|\.findActiveRevision|\.contextUsage|\.streamPeek|\.headMeta|\.paths|\.readAsOf|\.branches|\.neighborhood|\.search|\.open|\.readRevision)$/.test(method)
     || method === "synopsis.conversation.start"
   if (!allowed) {
     forbiddenCalls.push(method)
     await route.abort()
+    return
+  }
+  if (apkPreviewUrl !== undefined && method === "synopsis.conversation.list") {
+    const response = await route.fetch()
+    const result = await response.json()
+    if (result.ok) {
+      const { projectId } = route.request().postDataJSON().payload
+      result.data.messages = useLongHistory ? Array.from({ length: 20 }, (_, index) => ({
+        messageId: `layout-message-${index}`,
+        projectId,
+        sessionId: result.data.session?.sessionId ?? "layout-session",
+        role: index % 2 === 0 ? "user" : "assistant",
+        content: `布局测试消息 ${index + 1}：${"历史对话用于验证消息区独立滚动。".repeat(10)}`,
+        createdAtMs: index,
+      })) : []
+    }
+    await route.fulfill({ response, json: result })
     return
   }
   await route.continue()
@@ -127,7 +148,78 @@ async function settingsPages(width) {
     await composer.fill(previousText)
   }
 }
-try {
+async function openApkDiscussion() {
+  const cards = page.getByTestId("launcher-book-card")
+  const book = process.env.WORLDSEED_MOBILE_TEST_BOOK === undefined ? cards.first() : cards.filter({ hasText: process.env.WORLDSEED_MOBILE_TEST_BOOK }).first()
+  await book.click()
+  await page.getByRole("dialog", { name: "书籍操作", exact: true }).getByRole("button", { name: "打开", exact: true }).click()
+  await visible(page.getByTestId("synopsis-conversation"))
+  assert.equal(await nav("写作设置").count(), 0, "uses the APK's compact navigation")
+  assert.equal(await page.locator(".editor-area > .editor-tabs").count(), 0)
+}
+
+async function checkApkDiscussion() {
+  const thread = page.locator(".creation-desk-thread")
+  const footer = page.locator(".creation-desk-footer")
+  const composer = footer.locator("textarea")
+  const send = footer.getByTestId("creation-desk-send")
+  async function checkLayout() {
+    await insideViewport(composer)
+    await insideViewport(send)
+    const [panelBox, threadBox, footerBox, sendBox] = await Promise.all([
+      page.locator("#workbench-editor").boundingBox(), thread.boundingBox(), footer.boundingBox(), send.boundingBox(),
+    ])
+    assert.ok(threadBox.height >= 48, `discussion needs a usable message area: ${JSON.stringify(threadBox)}`)
+    assert.ok(threadBox.y >= panelBox.y - 1 && threadBox.y + threadBox.height <= footerBox.y + 1, "messages are between navigation and input")
+    assert.ok(Math.abs(footerBox.y + footerBox.height - panelBox.y - panelBox.height) <= 1, "input footer reaches the bottom of the discussion pane")
+    assert.ok(sendBox.y >= footerBox.y && sendBox.y + sendBox.height <= footerBox.y + footerBox.height, "send is not clipped")
+    assert.equal(await send.evaluate((button) => {
+      const box = button.getBoundingClientRect()
+      return button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))
+    }), true, "send button is in the visible hit-test area")
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+    return footerBox
+  }
+  await page.goto(apkPreviewUrl)
+  await openApkDiscussion()
+  await visible(thread.locator(".creation-desk-empty"))
+  await checkLayout()
+  await page.screenshot({ path: resolve(output, "android-discussion-empty.png") })
+
+  useLongHistory = true
+  await page.getByRole("button", { name: "返回书库", exact: true }).click()
+  await openApkDiscussion()
+  await visible(thread.locator(".creation-desk-message").first())
+  for (const [width, height] of [[320, 844], [390, 844], [840, 844], [390, 460]]) {
+    await page.setViewportSize({ width, height })
+    await composer.fill("这段测试文字不会发送。")
+    const before = await checkLayout()
+    const scrollDistance = await thread.evaluate((el) => {
+      el.scrollTop = 0
+      const start = el.scrollTop
+      el.scrollTop = el.scrollHeight
+      return el.scrollTop - start
+    })
+    assert.ok(scrollDistance > 0, "long history scrolls inside the message area")
+    assert.deepEqual(await checkLayout(), before, "scrolling history does not move the input footer")
+    assert.equal(await composer.inputValue(), "这段测试文字不会发送。")
+    if (height === 460) assert.equal(await footer.locator(".creation-desk-control-stack").isVisible(), false)
+    await page.screenshot({ path: resolve(output, `android-discussion-${width}x${height}.png`) })
+  }
+  await composer.blur()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await visible(footer.locator(".creation-desk-control-stack"))
+  await checkLayout()
+  await page.setViewportSize({ width: 1366, height: 900 })
+  await visible(page.locator(".editor-area > .editor-tabs"))
+  await insideViewport(send)
+  assert.equal(await page.getByRole("navigation", { name: "手机工作台" }).count(), 0)
+  assert.deepEqual(forbiddenCalls, [])
+  assert.deepEqual(errors, [])
+  console.log("Android APK discussion layout passed: empty and long history, independent scroll, and reduced viewport; no model work submitted.")
+}
+
+async function checkWebWorkbench() {
   await page.goto(process.env.WORLDSEED_MOBILE_PREVIEW_URL ?? "http://localhost:8081/")
   assert.match(await page.title(), /StarseaFolio/)
   const cards = page.getByTestId("launcher-book-card")
@@ -295,6 +387,11 @@ try {
   assert.deepEqual(errors, [])
   await writeFile(resolve(output, "result.json"), JSON.stringify({ passed: true, widths: [320, 390, 840, 1366], chapterDetailsChecked, forbiddenCalls, errors }, null, 2))
   console.log("Mobile workbench DOM checks passed at 320, 390, 840, 1366px; no model work submitted.")
+}
+
+try {
+  if (apkPreviewUrl === undefined) await checkWebWorkbench()
+  else await checkApkDiscussion()
 } catch (error) {
   await page.screenshot({ path: resolve(output, "failure.png") }).catch(() => undefined)
   await writeFile(resolve(output, "failure.json"), JSON.stringify({ error: error.message, errors, forbiddenCalls, text: await page.locator("body").innerText() }, null, 2))

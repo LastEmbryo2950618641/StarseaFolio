@@ -386,9 +386,10 @@ export function EditorArea(props: Props): React.JSX.Element {
   }
 
   const compactNavigation = props.useMobileNavigation === true
+  const showEditorTabs = !compactNavigation || mode !== "home"
 
-  return <section className="editor-area">
-    {compactNavigation && mode === "home" ? null : <div className="editor-tabs">
+  return <section className={`editor-area${showEditorTabs ? "" : " editor-area--without-tabs"}`}>
+    {!showEditorTabs ? null : <div className="editor-tabs">
       {compactNavigation ? null : <button type="button" className={mode === "home" ? "active" : ""} onClick={props.onHome}><BookOpenText size={15} /> 创作台</button>}
       {compactNavigation || props.onBrowseChapters === undefined
         ? null

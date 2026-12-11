@@ -88,6 +88,14 @@
   button, summary { touch-action: manipulation; }
 }
 
+/* On a keyboard-reduced Android viewport, prioritize the thread and the active input.
+   The writing controls reappear on blur without changing the saved footer mode. */
+@media (max-width: 900px) and (max-height: 520px) {
+  .editor-area--without-tabs .creation-desk-footer:has(.creation-desk-composer textarea:focus) .creation-desk-control-stack {
+    display: none;
+  }
+}
+
 @media (max-width: 400px) {
   .launcher-book-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .mobile-workbench-nav { gap: 0; padding-inline: 4px; }

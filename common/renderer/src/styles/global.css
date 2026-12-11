@@ -1229,6 +1229,7 @@ a.project-rail-download {
 .editor-area { display: grid; grid-template-rows: 44px minmax(0, 1fr); background: var(--surface); }
 .editor-area:has(.turn-composer:not(.turn-presentation-controls)) { grid-template-rows: 44px minmax(0, 1fr) 205px; }
 .editor-area:has(.creation-desk-workspace) { grid-template-rows: 44px minmax(0, 1fr); }
+.editor-area.editor-area--without-tabs { grid-template-rows: minmax(0, 1fr); }
 .editor-area:has(.creation-desk-workspace) .editor-document { min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
 .chapter-draft-versions-host,
 .chapter-draft-versions-inline {
