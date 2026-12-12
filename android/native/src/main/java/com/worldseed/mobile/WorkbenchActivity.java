@@ -148,7 +148,7 @@ public final class WorkbenchActivity extends Activity {
                             android.content.pm.PackageInfo info = pm.getPackageInfo(getPackageName(), 0);
                             result.confirm(new JSONObject()
                                 .put("version", info.versionName)
-                                .put("buildNumber", String.valueOf(info.longVersionCode))
+                                .put("buildNumber", String.valueOf(info.getLongVersionCode()))
                                 .toString());
                         } else if ("open".equals(action)) {
                             String downloadUrl = command.optString("downloadUrl");
