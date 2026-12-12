@@ -197,6 +197,20 @@ describe("synopsis workflow progressive disclosure", () => {
     expect(JSON.parse(synopsisToolCatalog({})).tools).toEqual([])
   })
 
+  it("keeps Todo optional in native catalog and description, without weakening the legacy guide", async () => {
+    const { callbacks } = setup()
+    const nativeCatalog = synopsisToolCatalog(callbacks, undefined, true)
+    expect(nativeCatalog).toContain("按需使用")
+    expect(nativeCatalog).not.toContain("用户每条可执行指令开始时必须先调用")
+    expect(synopsisToolCatalog(callbacks)).toContain("用户每条可执行指令开始时必须先调用")
+    const describe = (nativeAuthorTurn: boolean) => executeSynopsisTool({
+      request: { name: "todo_write", action: "describe" }, context, callbacks, visibleMessages: [],
+      listDrafts: async () => [], nativeAuthorTurn,
+    })
+    expect(await describe(true)).toMatchObject({ writingGuide: expect.stringContaining("按需") })
+    expect(await describe(false)).toMatchObject({ writingGuide: expect.stringContaining("可执行任务必须先写再动手") })
+  })
+
   it("describes and invokes write_synopsis / write_outline / write_draft", async () => {
     const { execute, callbacks, describeTool } = setup()
     await describeTool("write_synopsis")
