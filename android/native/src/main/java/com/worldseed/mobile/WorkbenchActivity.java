@@ -52,7 +52,7 @@ public final class WorkbenchActivity extends Activity {
     private JsPromptResult bookPrompt;
     private File transferFile;
     private String transferTicket;
-    private static native int runNode(String script, String dataDirectory, String token);
+    private static native int runNode(String script, String dataDirectory, String token, String manifestUrl);
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -95,7 +95,7 @@ public final class WorkbenchActivity extends Activity {
             File privateFiles = files.getCanonicalFile();
             booksRoot = new File(privateFiles, "workbench/books").getPath();
             System.loadLibrary("starsea_runtime");
-            int exitCode = runNode(new File(slot, "local-runtime.mjs").getPath(), privateFiles.getPath(), TOKEN);
+            int exitCode = runNode(new File(slot, "local-runtime.mjs").getPath(), privateFiles.getPath(), TOKEN, BuildConfig.UPDATE_MANIFEST_URL);
             failure = "本机后端已退出（" + exitCode + "）。请重新打开应用。";
         } catch (IOException | LinkageError | RuntimeException error) {
             android.util.Log.e("StarseaFolio", "Cannot start local runtime", error);
@@ -136,6 +136,35 @@ public final class WorkbenchActivity extends Activity {
         });
         workbench.setWebChromeClient(new WebChromeClient() {
             @Override public boolean onJsPrompt(WebView view, String url, String message, String payload, JsPromptResult result) {
+                if ("starsea:app-update".equals(message)) {
+                    // Only the trusted local frame may ask for app identity or open a download.
+                    if (!url.startsWith(ORIGIN + "/")) { result.cancel(); return true; }
+                    try {
+                        JSONObject command = new JSONObject(payload);
+                        if (!TOKEN.equals(command.optString("token"))) { result.cancel(); return true; }
+                        String action = command.optString("action");
+                        if ("identity".equals(action)) {
+                            android.content.pm.PackageManager pm = getPackageManager();
+                            android.content.pm.PackageInfo info = pm.getPackageInfo(getPackageName(), 0);
+                            result.confirm(new JSONObject()
+                                .put("version", info.versionName)
+                                .put("buildNumber", String.valueOf(info.longVersionCode))
+                                .toString());
+                        } else if ("open".equals(action)) {
+                            String downloadUrl = command.optString("downloadUrl");
+                            if (!isAllowedDownloadUrl(downloadUrl)) throw new IllegalArgumentException("下载地址无效");
+                            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl));
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(intent);
+                            result.confirm(new JSONObject().put("ok", true).toString());
+                        } else {
+                            throw new IllegalArgumentException("更新操作无效");
+                        }
+                    } catch (Exception e) {
+                        result.confirm(new JSONObject().put("error", e.getMessage() == null ? "更新操作失败" : e.getMessage()).toString());
+                    }
+                    return true;
+                }
                 if (!"starsea:book-document".equals(message)) return super.onJsPrompt(view, url, message, payload, result);
                 // Validate the requesting frame as well as the process-scoped bearer. Never expose a generic file bridge.
                 if (!url.startsWith(ORIGIN + "/") || bookPrompt != null) { result.cancel(); return true; }
@@ -215,6 +244,20 @@ public final class WorkbenchActivity extends Activity {
         } else if (code == FILE_PICKER && pendingFiles != null) {
             pendingFiles.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
             pendingFiles = null;
+        }
+    }
+
+    /** Only HTTPS GitHub release APK links may be handed to the browser. */
+    private static boolean isAllowedDownloadUrl(String value) {
+        try {
+            Uri uri = Uri.parse(value);
+            if (!"https".equals(uri.getScheme())) return false;
+            String host = uri.getHost();
+            if (host == null) return false;
+            boolean hostOk = "github.com".equals(host) || "objects.githubusercontent.com".equals(host);
+            return hostOk && uri.getPath() != null && uri.getPath().contains("/releases/");
+        } catch (Exception e) {
+            return false;
         }
     }
 

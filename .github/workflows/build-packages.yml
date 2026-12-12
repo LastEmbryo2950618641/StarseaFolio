@@ -145,10 +145,28 @@ jobs:
           STARSEAFOLIO_ANDROID_SIGNING_CERT_SHA256: ${{ vars.STARSEAFOLIO_ANDROID_SIGNING_CERT_SHA256 }}
           STARSEAFOLIO_ANDROID_VERSION_CODE: ${{ needs.version.outputs.buildNumber }}
         run: corepack pnpm package:apk
+      - name: Write Android update manifest
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          BUILD_NUMBER: ${{ needs.version.outputs.buildNumber }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const manifest = {
+              version: process.env.RELEASE_VERSION,
+              buildNumber: process.env.BUILD_NUMBER,
+              downloadUrl: `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/${process.env.RELEASE_TAG}/Starsea-Folio-${process.env.RELEASE_VERSION}-Android-migration.apk`,
+              productName: "星海余页 (StarseaFolio)",
+            };
+            fs.writeFileSync("android/mobile/release/latest-android.json", JSON.stringify(manifest, null, 2) + "\n");
+          '
       - uses: actions/upload-artifact@v4
         with:
           name: StarseaFolio-Android-migration-${{ needs.version.outputs.version }}
-          path: android/mobile/release/*-Android-migration.apk
+          path: |
+            android/mobile/release/*-Android-migration.apk
+            android/mobile/release/latest-android.json
           if-no-files-found: error
 
   publish:
@@ -182,6 +200,7 @@ jobs:
             release/windows/*.blockmap
             release/windows/latest.json
             release/android/*.apk
+            release/android/latest-android.json
       - name: Publish completed release as latest
         env:
           GH_TOKEN: ${{ github.token }}

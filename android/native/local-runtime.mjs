@@ -4,12 +4,17 @@ import { extname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { pipeline } from "node:stream/promises"
 
-const [, , filesDirectory, token] = process.argv
+const [, , filesDirectory, token, manifestUrl] = process.argv
 if (!filesDirectory || !/^[\w-]{43}$/u.test(token ?? "")) throw new Error("Missing local workbench startup parameters")
 const root = fileURLToPath(new URL(".", import.meta.url))
 const webRoot = join(root, "web")
 const host = "127.0.0.1"
 const port = 46387
+// The only remote URL the local updater proxy may fetch. Injected by the native
+// layer at build time; never accept a caller-supplied URL (no open proxy / SSRF).
+const UPDATE_MANIFEST_URL = typeof manifestUrl === "string" && manifestUrl.startsWith("https://")
+  ? manifestUrl
+  : ""
 // Android can expose the app-private directory through a system symlink.
 const appDataRoot = resolve(await realpath(filesDirectory), "workbench")
 process.env.WORLDSEED_PROMPT_ROOT = join(root, "prompt-contracts")
@@ -28,6 +33,38 @@ const contentTypes = new Map([
 
 async function serveWorkbench(req, res, url) {
   if (req.method !== "GET" && req.method !== "HEAD") return false
+  // Same-origin update manifest proxy: the WebView CSP is connect-src 'self',
+  // so JS cannot fetch GitHub directly. Node fetches the fixed release URL.
+  if (url.pathname === "/app-update/manifest") {
+    if (UPDATE_MANIFEST_URL.length === 0) {
+      res.writeHead(503, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ error: "更新清单地址未配置" }))
+      return true
+    }
+    try {
+      const response = await fetch(UPDATE_MANIFEST_URL, {
+        headers: { Accept: "application/json", "User-Agent": "StarseaFolio-Android-Updater", "Cache-Control": "no-cache" },
+        redirect: "follow",
+        signal: AbortSignal.timeout(20_000),
+      })
+      if (!response.ok) {
+        res.writeHead(502, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: `更新清单请求失败（HTTP ${String(response.status)}）` }))
+        return true
+      }
+      const body = await response.text()
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      })
+      res.end(body)
+    } catch (error) {
+      res.writeHead(502, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
+    }
+    return true
+  }
   // Vite emits flat hashed assets. Restrict all file serving to this allowlist.
   const path = url.pathname === "/" ? "index.html" : /^\/assets\/[\w.-]+$/u.test(url.pathname) ? url.pathname.slice(1) : undefined
   if (path === undefined) return false

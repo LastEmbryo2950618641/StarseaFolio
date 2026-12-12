@@ -28,7 +28,7 @@ let secondDraft
 
 async function withRuntime(test) {
   const token = randomBytes(32).toString("base64url")
-  const child = spawn(process.execPath, [join(payload, "local-runtime.mjs"), files, token], { stdio: ["ignore", "pipe", "pipe"] })
+  const child = spawn(process.execPath, [join(payload, "local-runtime.mjs"), files, token, "https://example.invalid/latest-android.json"], { stdio: ["ignore", "pipe", "pipe"] })
   const closed = once(child, "close")
   let logs = ""
   child.stdout.on("data", (data) => { logs += data })
@@ -65,6 +65,12 @@ async function withRuntime(test) {
 }
 
 await withRuntime(async ({ request, rpc, token }) => {
+  // Update-manifest proxy is mounted on the local origin; an unreachable test
+  // URL yields 502 (never a 404/static asset), proving the route is wired.
+  const manifestProbe = await fetch(`${base}/app-update/manifest`)
+  assert.equal(manifestProbe.status, 502)
+  const manifestError = JSON.parse(await manifestProbe.text())
+  assert.ok(typeof manifestError.error === "string" && manifestError.error.length > 0)
   const page = await fetch(base)
   assert.equal(page.status, 200)
   const script = (await page.text()).match(/src="(\/assets\/[^"]+\.js)"/u)?.[1]

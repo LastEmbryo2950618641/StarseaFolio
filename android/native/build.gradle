@@ -31,6 +31,8 @@ android {
         targetSdk 35
         versionCode providers.gradleProperty('starseaVersionCode').get().toInteger()
         versionName providers.gradleProperty('starseaVersion').get()
+        // Fixed release manifest URL for the in-app updater (same-origin proxy reads it).
+        buildConfigField "String", "UPDATE_MANIFEST_URL", "\"https://github.com/LastEmbryo2950618641/StarseaFolio/releases/latest/download/latest-android.json\""
         ndk { abiFilters.addAll(providers.gradleProperty('starseaAbis').get().split(',') as List) }
         externalNativeBuild {
             cmake {
@@ -44,6 +46,7 @@ android {
             version '3.22.1'
         }
     }
+    buildFeatures { buildConfig = true }
     sourceSets.main.assets.srcDir(providers.gradleProperty('starseaAssets').get())
     sourceSets.main.res.srcDir(providers.gradleProperty('starseaResources').get())
     androidResources { noCompress.add('zip') }

@@ -60,7 +60,7 @@ export function AppUpdateDialog(props: Props): React.JSX.Element {
     subtitle = remoteLabel ?? "有可用更新"
     body = (
       <>
-        <p>检测到新的安装包。确认后将在应用内下载，不会打开浏览器。</p>
+        <p>检测到新的安装包。确认后将下载更新，桌面版在应用内完成，Android 版会打开浏览器下载安装包。</p>
         <p className="app-update-dialog-meta">
           当前版本：{localLabel ?? "—"}
           <br />

@@ -18,6 +18,41 @@ import {
   modelCredentialScope,
   type WebSession,
 } from "./session.js"
+import {
+  checkUpdate,
+  type LocalIdentity,
+  type RemoteManifest,
+} from "./app-update-logic.js"
+
+const ANDROID_UPDATE_URL = "/app-update/manifest"
+
+/** Ask the native WebView for the installed APK identity (versionName / versionCode). */
+function androidAppIdentity(session: WebSession): LocalIdentity {
+  const value = window.prompt("starsea:app-update", JSON.stringify({ action: "identity", token: session.apiToken }))
+  if (value === null) throw new Error("无法读取应用版本，请重新打开应用。")
+  const result = JSON.parse(value) as { version?: string; buildNumber?: string; error?: string }
+  if (result.error || !result.version || !result.buildNumber) throw new Error(result.error || "应用版本信息无效")
+  return { productName: "星海余页 (StarseaFolio)", version: result.version, buildNumber: result.buildNumber }
+}
+
+/** Hand the download URL to the native layer, which opens it in the system browser. */
+function androidOpenDownload(session: WebSession, downloadUrl: string): void {
+  const value = window.prompt("starsea:app-update", JSON.stringify({ action: "open", token: session.apiToken, downloadUrl }))
+  if (value === null) throw new Error("已取消打开下载")
+  const result = JSON.parse(value) as { ok?: boolean; error?: string }
+  if (result.error || result.ok !== true) throw new Error(result.error || "无法打开下载链接")
+}
+
+async function androidCheckUpdate(session: WebSession): Promise<Awaited<ReturnType<typeof checkUpdate>>> {
+  const local = androidAppIdentity(session)
+  return checkUpdate(local, async () => {
+    const response = await fetch(ANDROID_UPDATE_URL, {
+      headers: { Accept: "application/json", "Cache-Control": "no-cache" },
+    })
+    if (!response.ok) throw new Error(`更新清单请求失败（HTTP ${String(response.status)}）`)
+    return response.json()
+  })
+}
 
 type DesktopModelProfile = Readonly<{
   id: string
@@ -259,6 +294,30 @@ export function installHttpWorldseedBridge(session: WebSession): WorldseedBridge
       throw new Error("Web 版不支持应用内更新")
     },
     onAppUpdateDownloadProgress: () => () => undefined,
+    // Android WebView: real update detection through the same-origin proxy, and
+    // download handoff to the system browser via the native prompt bridge.
+    ...(session.localAndroid === true ? {
+      getAppUpdateInfo: async () => ({
+        local: androidAppIdentity(session),
+        update: { updateUrl: ANDROID_UPDATE_URL, checkIntervalHours: 24 as const, compareMode: "any_change" as const },
+      }),
+      checkAppUpdate: async (input?: { force?: boolean; startup?: boolean }) => {
+        void input
+        const result = await androidCheckUpdate(session)
+        return {
+          checkedAtMs: result.checkedAtMs,
+          updateAvailable: result.updateAvailable,
+          local: result.local,
+          ...(result.remote === undefined ? {} : { remote: result.remote }),
+          ...(result.reason === undefined ? {} : { reason: result.reason }),
+        }
+      },
+      startAppUpdateDownload: async (input: { downloadUrl: string; version: string; buildNumber: string }) => {
+        androidOpenDownload(session, input.downloadUrl)
+        return { ok: true as const, installerPath: input.downloadUrl }
+      },
+      installAppUpdateAndQuit: async () => ({ ok: true as const }),
+    } : {}),
     allocateBookPath: async () => allocateBookWorkspaceRef(requireOwnedBooksRoot(session)),
     selectDirectory: async () => requireOwnedBooksRoot(session),
     selectMarkdownFiles: async () => [],
