@@ -204,7 +204,6 @@ import {
 import {
   advanceTodoNoProgressStreak,
   resolveDiscussNoProgressGuardLimit,
-  shouldAllowDiscussBudgetGrace,
   shouldIssueTodoLoopRepair,
   shouldStopTodoWriteLoop,
 } from "./synopsis-discuss-guards.js"
@@ -4175,6 +4174,9 @@ export class SynopsisConversationService {
     let turnModelCalls = input.callAdvisory?.initialCalls ?? 0
     let retrievalRounds = 0
     let budgetGraceUsed = false
+    // Call budget is advisory: emit each reminder once, never stop the loop on counts.
+    let budgetAdvisoryIssued = false
+    let attemptAdvisoryIssued = false
     let consecutiveTodoWrites = 0
     let todoNoProgressStreak = 0
     let todoLoopRepairIssued = false
@@ -5274,20 +5276,26 @@ export class SynopsisConversationService {
           "梗概讨论超时：检索与模型调用未在截止前完成（可在 项目设置 › 执行 › 讨论最长运行时间 调整，0 为无上限）",
         )
       }
-      if (hasExplicitCallLimit && attempt > maxModelCalls + maxRetrievalRounds + 8) {
-        return await stopDiscussLoop("本轮重复尝试过多，已暂停自动推进。已保存的结果与未完成任务均已保留，请检查当前阻塞原因后重试。")
+      // Model-call budget is advisory only: reaching it injects a reminder and keeps the
+      // loop running. This is not an author refusal and not a forced stop. The model is
+      // expected to review its materials and tool receipts, then either deliver or correct
+      // its approach. Real stopping conditions stay intact: wall-clock deadline above,
+      // cancellation/abort above and at call sites, permission gates, and the optional
+      // UI「空转停跑保护」for content-free idle loops.
+      if (hasExplicitCallLimit && attempt > maxModelCalls + maxRetrievalRounds + 8 && !attemptAdvisoryIssued) {
+        attemptAdvisoryIssued = true
+        repairHints.push(renderRuntimePrompt("discuss-repairs", "call-advisory", {
+          threshold: maxModelCalls + maxRetrievalRounds + 8,
+        }))
       }
       if (remainingCalls <= 0) {
-        if (focusedMaterialTurn || !shouldAllowDiscussBudgetGrace(remainingCalls, budgetGraceUsed)) {
-          return await stopDiscussLoop("本轮模型调用预算已耗尽，已暂停自动推进。")
+        if (!budgetAdvisoryIssued) {
+          budgetAdvisoryIssued = true
+          repairHints.push(renderRuntimePrompt("discuss-repairs", "call-advisory", { threshold: maxModelCalls }))
         }
-        budgetGraceUsed = true
+        // createAssistBudget floors at one call; keep the counter positive so downstream
+        // `remainingCalls > 0` evidence/repair branches still work on the continued loop.
         remainingCalls = 1
-        repairHints.push(
-          renderRuntimePrompt("discuss-repairs", "budget-grace"),
-        )
-      } else if (remainingCalls === 1) {
-        repairHints.push(renderRuntimePrompt("discuss-repairs", "last-call"))
       }
       const synopsisMarkdown = independentMaterials ? currentSynopsisMarkdown() : input.synopsisMarkdown
       const outlineMarkdown = independentMaterials ? currentOutlineMarkdown() : input.outlineMarkdown

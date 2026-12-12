@@ -2224,6 +2224,38 @@ describe("precise chapter progression", () => {
     }
   })
 
+  it("keeps a turn with an explicit call budget advisory-only and never reports budget exhaustion", async () => {
+    const prompts: string[] = []
+    let synopsisPath = ""
+    const model = piAuthorFixture(context => {
+      prompts.push(getCurrentSystemPrompt(context.messages))
+      if (prompts.length <= 5) return piCall("write_synopsis", { action: "describe" })
+      if (prompts.length === 6) return piCall("write_file", { path: synopsisPath, content: composeSynopsis })
+      expect(piReceipts(context).at(-1)).toMatchObject({ status: "synopsis_written", result: { persisted: true } })
+      return fauxAssistantMessage("已保存核对后的梗概。")
+    })
+    const harness = await openChapterHarness("Explicit budget advisory only", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      synopsisPath = await clearChapterPlanningMaterials(harness)
+      const sent = await send(harness, {
+        message: "开始构思", proceedMode: "precise", preciseAction: "start_compose", maxModelCalls: 2,
+        noProgressGuardEnabled: false,
+      })
+      expect(prompts.length).toBeGreaterThan(3)
+      // With an explicit limit, the only source of this advisory is the new
+      // advisory-only budget branch (the legacy branch either hard-stopped or
+      // emitted budget-grace/last-call instead).
+      expect(prompts.slice(1).some((prompt) => prompt.includes("已达到 2 次提醒阈值"))).toBe(true)
+      const content = sent.messages.at(-1)?.content ?? ""
+      expect(content).toContain("已保存核对后的梗概")
+      expect(content).not.toContain("预算已耗尽")
+      expect(content).not.toContain("已暂停自动推进")
+    } finally {
+      await closeHarness(harness)
+    }
+  })
+
   it("retains an unfinished draft chunk across the call reminder and saves the exact combined body", async () => {
     const first = "广播停了。林烬没有上车。\n\n"
     const second = "他把那张车票留在站台的长椅上。"
