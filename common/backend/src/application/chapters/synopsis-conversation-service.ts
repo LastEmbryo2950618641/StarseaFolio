@@ -15,6 +15,7 @@ import {
   type DiscussProceedProgress,
   type DiscussProceedStage,
   DISCUSS_PIPELINE_STAGE_LABELS,
+  VOLUME_LIFECYCLE_LABELS,
   buildVolumeLifecycle,
   resolveDiscussPipelineStage,
   resolveDiscussProceedMode,
@@ -5119,6 +5120,17 @@ export class SynopsisConversationService {
             return { name, status: "error", code: "focus_discussion_only", chapterSequence, message: "作者已选择仅讨论，本轮未授权改写或发布。" }
           }
           if (request.action === "invoke" && (targetsChapter || name === "publish_draft") && (publicationCompleted || !await activeFocus())) return staleChapterWrite
+          // Chapters may only be written once the volume itself has entered「开始编撰」(or revision).
+          // Volume-level material (设定集/暂存区/参考文件 and volume plan) stays writable so the
+          // model can finish preparing the volume and then write chapters on a later turn.
+          const volumePhase = input.authorVolumeContext?.phase
+          if (request.action === "invoke" && targetsChapter && authorTurn && volumePhase !== undefined
+            && volumePhase !== "writing" && volumePhase !== "revision") {
+            const phaseLabel = VOLUME_LIFECYCLE_LABELS[volumePhase]
+            const missing = input.authorVolumeContext?.missingPlanning ?? []
+            return { name, status: "error", code: "volume_chapter_writing_not_open", chapterSequence,
+              message: `当前卷处于「${phaseLabel}」阶段，尚未进入「开始编撰」，不能写入章节的梗概、细纲或草稿。这不是作者拒绝，而是卷阶段门禁：请先用卷级材料工具完成卷的准备（人物、设定、主线与支线、卷梗概、卷大纲与章节规划${missing.length ? `；当前仍缺：${missing.join("、")}` : ""}），把本卷推进到「开始编撰」阶段后，再落入章节。本次未写入任何章节文件，不必改用其他章节工具重试。` }
+          }
           const visible = await this.dependencies.conversation.listDiscussContextMessages(input.sessionId)
           if (name === "publish_draft" && request.action === "invoke" && publishDecision !== undefined) {
             return { name, status: "error", code: "publication_already_decided", message: "作者已回答本轮发布确认。请依据回执回复，不要重复发起发布。" }

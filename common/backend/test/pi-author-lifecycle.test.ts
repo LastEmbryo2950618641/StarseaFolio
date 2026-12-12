@@ -20,6 +20,8 @@ import { SqliteSynopsisConversationRepository } from "../src/infrastructure/sqli
 import { openProjectDatabase } from "../src/infrastructure/sqlite/sqlite-database.js"
 import { siblingPlanningMarkdownPath } from "../src/core/chapters/synopsis-path.js"
 import { parseVolumePlanningState, serializeVolumePlanningState } from "../src/application/chapters/volume-planning-gate.js"
+import { saveVolumeLifecycleState } from "../src/application/chapters/volume-lifecycle-state.js"
+import { DEFAULT_VOLUME_FOLDER_NAME } from "../src/core/chapters/chapter-volume.js"
 
 type Scope = Pick<ChapterHarness, "workspaceRootRef" | "projectId">
 const promptPackageRoot = fileURLToPath(new URL("../../packages/prompt-contracts/", import.meta.url))
@@ -1033,7 +1035,7 @@ it("stops after one text reply, even when both author and assistant quote plausi
   await missing(h, path)
 })
 
-it("writes and patches a versioned first chapter in an unprepared book, without advancing setup or publishing", async () => {
+it("writes and patches a versioned first chapter in the writing phase, without publishing", async () => {
   const draftPath = "工作草稿/第1章.md"
   const heading = "伞里的旧票"
   const initial = "林棠抬起眼。\n\n「是你父亲的伞。」客人说。\n\n她认出了车票上的日期。"
@@ -1041,7 +1043,7 @@ it("writes and patches a versioned first chapter in an unprepared book, without 
   const anchor = initial.slice(0, initial.indexOf("\n\n她认出"))
   let rounds = 0
   let synopsisPath: string, outlinePath: string
-  const h = await openChapterHarness("雨夜修伞铺", { workStyleGateReady: false, creativeSetupReady: false,
+  const h = await openChapterHarness("雨夜修伞铺", {
     model: piAuthorFixture(context => {
       const receipts = context.messages.filter(m => m.role === "toolResult")
       switch (++rounds) {
@@ -1087,11 +1089,17 @@ it("writes and patches a versioned first chapter in an unprepared book, without 
   const before = await rpc(h.facade, h, "synopsis.conversation.start")
   synopsisPath = before.session.synopsisPath
   outlinePath = synopsisPath.replace("[剧情梗概]", "[剧情细纲]")
-  expect(before.session.volumeLifecycle?.phase).toBe("volume_start")
+  expect(before.session.volumeLifecycle?.phase).toBe("conception")
+  // A volume must reach「开始编撰」before chapter files may be written.
+  await prepareChapterPlanning(h)
+  await saveVolumeLifecycleState(h.workspace, h.workspaceRootRef, {
+    volumeFolderName: DEFAULT_VOLUME_FOLDER_NAME, startedAtMs: Date.now(),
+  })
+  expect((await rpc(h.facade, h, "synopsis.conversation.list")).session.volumeLifecycle?.phase).toBe("writing")
   const options = { maxModelCalls: 1, presentation: { minimumWordCount: 1, maximumWordCount: 300 } }
   const first = await chat(h, "写第一章，梗概、细纲和草稿都保存。", options)
   expect(rounds).toBe(2)
-  expect(first).toMatchObject({ session: { chapterSequence: 1, volumeLifecycle: { phase: "volume_start", chapterCount: 0 } } })
+  expect(first).toMatchObject({ session: { chapterSequence: 1, volumeLifecycle: { phase: "writing", chapterCount: 0 } } })
   expect(first.awaitingSetupInput).toBeUndefined(); expect(first.autoContinue).toBeUndefined()
   expect(first.appendedDraft?.draftVersionId).toBeTruthy()
   expect(await readFile(join(h.workspaceRootRef, synopsisPath), "utf8")).toContain("雨夜来客送来破伞")
