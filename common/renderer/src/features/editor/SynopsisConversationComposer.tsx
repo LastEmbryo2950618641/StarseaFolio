@@ -296,11 +296,6 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
       : { action: "volume_end", label: "结束本卷" } as const)
     : lifecycle.phase === "writing" || lifecycle.phase === "revision" ? undefined
     : { action: "prepare_volume", label: "准备本卷" } as const
-  const composeChapter = !isRail && props.focusLocked !== true && interview === undefined
-    && lifecycle?.phase === "writing" && props.session?.status === "active"
-    && !(lifecycle.chapterLimit > 0 && lifecycle.chapterCount >= lifecycle.chapterLimit)
-    && !props.focusChapters?.some((chapter) => chapter.sequence === chapterSequence && chapter.bodyPath !== undefined)
-    ? chapterSequence : undefined
   const [interviewBusy, setInterviewBusy] = useState(false)
   const sendInterview = async (message: string, action: SetupInterviewAction): Promise<boolean> => {
     if (interviewBusy || props.busy || props.running) return false
@@ -771,12 +766,6 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
             explicitSubmit: { label: volumeControl.label, allowEmpty: true, run: (message: string) => sendMessage(message || volumeControl.label, {
               preciseAction: volumeControl.action, chapterSequence: props.session!.chapterSequence,
             }) },
-          } : composeChapter !== undefined ? {
-            explicitSubmit: {
-              label: "开始构思", allowEmpty: true, preserveDraft: true,
-              title: `构思第 ${composeChapter} 章：梗概、细纲、临时稿和双审。通过后保存草稿，不发布。新要求请先发送。`,
-              run: () => sendMessage("开始构思", { preciseAction: "start_compose", chapterSequence: composeChapter }),
-            },
           } : {})}
           projectId={props.projectId}
           workspaceRootRef={props.workspaceRootRef}
@@ -858,7 +847,7 @@ type ComposerInputProps = Readonly<{
   noProgressGuard: NoProgressGuardPrefs
   onNoProgressGuardChange(next: NoProgressGuardPrefs): void
   onSend(message: string): Promise<void>
-  explicitSubmit?: Readonly<{ label: string; title?: string; allowEmpty?: boolean; preserveDraft?: boolean; run(message: string): Promise<void> }>
+  explicitSubmit?: Readonly<{ label: string; allowEmpty?: boolean; run(message: string): Promise<void> }>
   onStop?(): Promise<void>
   onStartTurn(): void
   chapterWorkflowEnabled?: boolean
@@ -1158,11 +1147,10 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
     <div className="creation-desk-composer-actions">
       {props.explicitSubmit !== undefined && !props.waitingForAnswer && !props.showStop && !props.replyFinalizing && <button
         type="button" className="synopsis-open-file" data-testid="creation-desk-explicit-submit"
-        title={props.explicitSubmit.title}
         disabled={props.busy || props.running || (!props.explicitSubmit.allowEmpty && !draft?.trim())}
         onClick={() => {
           const message = draft?.trim() ?? ""
-          if (props.explicitSubmit?.preserveDraft !== true) composer.reset()
+          composer.reset()
           void props.explicitSubmit?.run(message)
         }}
       >{props.explicitSubmit.label}</button>}

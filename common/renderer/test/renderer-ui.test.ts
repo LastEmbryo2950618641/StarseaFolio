@@ -529,7 +529,7 @@ describe("renderer workbench UI contract", () => {
     expect(html).not.toMatch(/goal-proposals|creative-choices|内部目标数据|流式内部选项/u)
   })
 
-  it("offers a focus-bound compose action for an active writing chapter", () => {
+  it("leaves the next writing chapter to ordinary Agent conversation after publishing", () => {
     const sent: Array<{ message: string; options?: Readonly<Record<string, unknown>> }> = []
     const html = renderToStaticMarkup(React.createElement(SynopsisConversationComposer, {
       projectId: "11111111-1111-4111-8111-111111111111",
@@ -537,17 +537,17 @@ describe("renderer workbench UI contract", () => {
       session: {
         sessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         projectId: "11111111-1111-4111-8111-111111111111",
-        chapterSequence: 1,
-        synopsisPath: "章节正文/第一卷 待命名/第一章 雨夜来信 [剧情梗概].md",
-        title: "雨夜来信",
+        chapterSequence: 2,
+        synopsisPath: "章节正文/第一卷 待命名/第二章 [剧情梗概].md",
+        title: "第二章",
         focusKind: "chapter_body",
         status: "active",
         createdAtMs: 1,
-        updatedAtMs: 1,
+        updatedAtMs: 2,
         volumeLifecycle: {
           phase: "writing",
           stages: [{ phase: "writing", label: "开始编撰", status: "current" }],
-          chapterCount: 0,
+          chapterCount: 1,
           chapterLimit: 12,
           wordCount: 0,
           targetWordCount: 0,
@@ -557,7 +557,10 @@ describe("renderer workbench UI contract", () => {
           revision: false,
         },
       },
-      focusChapters: [{ sequence: 1, label: "第一章 雨夜来信" }],
+      focusChapters: [
+        { sequence: 1, label: "第一章 雨夜来信", bodyPath: "章节正文/第一卷 待命名/第一章 雨夜来信.md" },
+        { sequence: 2, label: "第二章" },
+      ],
       messages: [], busy: false, running: false,
       onSend: async (message, options) => { sent.push({ message, options }) },
       onRefreshChoices: async () => {}, onPromoteStaging: async () => {}, onStartTurn: () => {},
@@ -570,9 +573,8 @@ describe("renderer workbench UI contract", () => {
       onActiveModelIdChange: () => {}, onReasoningEffortChange: () => {},
     }))
 
-    expect(html).toContain('data-testid="creation-desk-explicit-submit"')
-    expect(html).toContain(">开始构思</button>")
-    expect(html).toContain("通过后保存草稿，不发布。")
+    expect(html).not.toContain('data-testid="creation-desk-explicit-submit"')
+    expect(html).not.toContain(">开始构思</button>")
     expect(html).toContain('data-testid="creation-desk-send"')
     expect(sent).toHaveLength(0)
   })
