@@ -84,6 +84,7 @@ import {
 import {
   isChapterBodyMarkdownPath,
   isChapterPlanningMarkdownPath,
+  extractVolumeFolderNameFromChapterPath,
   listDiscussFocusChapters,
   parseChapterSequenceFromPath,
   resolveChapterArtifactRelationsWithInventory,
@@ -454,10 +455,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
     const onDiskPaths = new Set(
       next.inventory.filter((entry) => entry.kind === "file" && !isWorkspaceSkillPath(entry.path)).map((entry) => entry.path),
     )
-    const filePaths = [
-      ...onDiskPaths,
-      ...drafts.flatMap((draft) => draft.publishPath === undefined ? [] : [draft.publishPath]),
-    ]
+    const filePaths = [...onDiskPaths]
     startTransition(() => {
       setWorkspaceFilePaths(filePaths)
     })
@@ -670,17 +668,34 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
 
   const discussFocusChapters = useMemo(() => {
     const listed = listDiscussFocusChapters(workspaceFilePaths)
-    const session = synopsisConversation.session
-    if (session === undefined) return listed
-    if (listed.some((item) => item.sequence === session.chapterSequence)) return listed
-    const fromSessionPath = listDiscussFocusChapters([session.synopsisPath])[0]
-    const injected = fromSessionPath ?? {
-      sequence: session.chapterSequence,
-      label: session.title,
-      synopsisPath: session.synopsisPath,
+    const bySequence = new Map(listed.map((chapter) => [chapter.sequence, chapter]))
+    for (const draft of unpublishedDrafts) {
+      const sequence = draft.chapterSequence
+        ?? (draft.publishPath === undefined ? undefined : parseChapterSequenceFromPath(draft.publishPath))
+      if (sequence === undefined || draft.publishPath === undefined) continue
+      const volumeFolderName = extractVolumeFolderNameFromChapterPath(draft.publishPath)
+      const current = bySequence.get(sequence)
+      if (current === undefined) {
+        bySequence.set(sequence, {
+          sequence,
+          label: draft.heading,
+          ...(volumeFolderName === undefined ? {} : { volumeFolderName }),
+        })
+      } else if (current.bodyPath === undefined && current.synopsisPath === undefined && current.outlinePath === undefined) {
+        bySequence.set(sequence, { ...current, label: draft.heading })
+      }
     }
-    return [...listed, injected].sort((left, right) => left.sequence - right.sequence)
-  }, [workspaceFilePaths, synopsisConversation.session])
+    const session = synopsisConversation.session
+    if (session !== undefined && !bySequence.has(session.chapterSequence)) {
+      const fromSessionPath = listDiscussFocusChapters([session.synopsisPath])[0]
+      bySequence.set(session.chapterSequence, fromSessionPath ?? {
+        sequence: session.chapterSequence,
+        label: session.title,
+        synopsisPath: session.synopsisPath,
+      })
+    }
+    return [...bySequence.values()].sort((left, right) => left.sequence - right.sequence)
+  }, [workspaceFilePaths, unpublishedDrafts, synopsisConversation.session])
 
   const publishingSequences = useMemo(() => {
     const bodySequences = new Set(
