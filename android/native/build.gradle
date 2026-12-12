@@ -11,11 +11,25 @@ android {
     compileSdk 35
     ndkVersion '26.1.10909125'
 
+    signingConfigs {
+        release {
+            def keystorePath = System.getenv('STARSEAFOLIO_ANDROID_KEYSTORE')
+            if (keystorePath) {
+                def keystorePassword = System.getenv('STARSEAFOLIO_ANDROID_KEYSTORE_PASSWORD')
+                storeFile file(keystorePath)
+                storeType System.getenv('STARSEAFOLIO_ANDROID_KEYSTORE_TYPE') ?: 'PKCS12'
+                storePassword keystorePassword
+                keyAlias System.getenv('STARSEAFOLIO_ANDROID_KEY_ALIAS')
+                keyPassword System.getenv('STARSEAFOLIO_ANDROID_KEY_PASSWORD') ?: keystorePassword
+            }
+        }
+    }
+
     defaultConfig {
-        applicationId 'com.worldseed.mobile'
+        applicationId providers.gradleProperty('starseaApplicationId').get()
         minSdk 30
         targetSdk 35
-        versionCode 2
+        versionCode providers.gradleProperty('starseaVersionCode').get().toInteger()
         versionName providers.gradleProperty('starseaVersion').get()
         ndk { abiFilters.addAll(providers.gradleProperty('starseaAbis').get().split(',') as List) }
         externalNativeBuild {
@@ -34,6 +48,6 @@ android {
     sourceSets.main.res.srcDir(providers.gradleProperty('starseaResources').get())
     androidResources { noCompress.add('zip') }
     buildTypes {
-        release { signingConfig signingConfigs.debug }
+        release { signingConfig signingConfigs.release }
     }
 }

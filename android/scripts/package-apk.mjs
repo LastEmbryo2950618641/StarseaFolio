@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { execFileSync } from "node:child_process"
 import { createReadStream, createWriteStream, existsSync } from "node:fs"
 import { copyFile, cp, mkdir, mkdtemp, readFile, rename } from "node:fs/promises"
 import { homedir } from "node:os"
@@ -13,8 +14,25 @@ const options = process.argv.slice(2)
 if (options.some((arg) => !["--debug", "--prepare-only", "--check", "--isolated"].includes(arg))) {
   throw new Error("Usage: pnpm package:apk [--debug] [--prepare-only] [--check] [--isolated]")
 }
+const debug = options.includes("--debug")
 const version = await assertProductVersion()
+const versionCode = Number(process.env.STARSEAFOLIO_ANDROID_VERSION_CODE ?? "177")
+if (!Number.isSafeInteger(versionCode) || versionCode < 1 || versionCode > 2_100_000_000) {
+  throw new Error("STARSEAFOLIO_ANDROID_VERSION_CODE must be a positive Android version code")
+}
+const applicationId = process.env.STARSEAFOLIO_ANDROID_APPLICATION_ID ?? "com.worldseed.starseafolio.migration"
+if (!/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/u.test(applicationId)) throw new Error("Invalid STARSEAFOLIO_ANDROID_APPLICATION_ID")
 const native = join(repository, "android/native")
+if (!debug && !options.includes("--prepare-only") && !options.includes("--check")) {
+  for (const name of ["STARSEAFOLIO_ANDROID_KEYSTORE", "STARSEAFOLIO_ANDROID_KEYSTORE_PASSWORD", "STARSEAFOLIO_ANDROID_KEY_ALIAS", "STARSEAFOLIO_ANDROID_SIGNING_CERT_SHA256"]) {
+    if (!process.env[name]) throw new Error(`${name} is required for migration APK builds`)
+  }
+  if (!existsSync(process.env.STARSEAFOLIO_ANDROID_KEYSTORE)) throw new Error("Android migration signing keystore does not exist")
+}
+const expectedFingerprint = process.env.STARSEAFOLIO_ANDROID_SIGNING_CERT_SHA256?.replaceAll(":", "").toLowerCase()
+if (!debug && !options.includes("--prepare-only") && !options.includes("--check") && !/^[0-9a-f]{64}$/u.test(expectedFingerprint)) {
+  throw new Error("Expected signing certificate SHA-256 must contain 64 hexadecimal characters")
+}
 const buildRoot = join(native, "build")
 const web = join(repository, "common/web")
 const env = { ...process.env, CI: "1", STARSEA_WEB_BASE: "/" }
@@ -102,21 +120,41 @@ await mkdir(launcherResources, { recursive: true })
 await copyFile(join(repository, "common/renderer/src/assets/app-brand-icon.png"), join(launcherResources, "starsea_launcher.png"))
 await run(jdk("jar"), ["xf", archive], { cwd: stage, env })
 const nodeRoot = join(stage, "libnode")
-const debug = options.includes("--debug")
 const variant = debug ? "debug" : "release"
 const gradleBuildRoot = options.includes("--isolated") ? join(stage, "gradle-build") : buildRoot
 await runGradle([
   debug ? ":assembleDebug" : ":assembleRelease", "--no-daemon", "--console=plain",
   ...(options.includes("--isolated") ? [`-PstarseaBuildRoot=${gradleBuildRoot}`] : []),
-  `-PstarseaVersion=${version}`, `-PstarseaAbis=${architectures}`, `-PnodeMobileRoot=${nodeRoot}`,
+  `-PstarseaVersion=${version}`, `-PstarseaVersionCode=${versionCode}`,
+  `-PstarseaApplicationId=${applicationId}`,
+  `-PstarseaAbis=${architectures}`, `-PnodeMobileRoot=${nodeRoot}`,
   `-PstarseaAssets=${assets}`, `-PstarseaResources=${resources}`,
 ])
 const output = options.includes("--isolated") ? join(stage, "release") : join(repository, "android/mobile/release")
 await mkdir(output, { recursive: true })
-const artifact = join(output, `Starsea-Folio-${version}-Android-${debug ? "debug" : "preview"}.apk`)
+const artifact = join(output, `Starsea-Folio-${version}-Android-${debug ? "debug" : "migration"}.apk`)
 const gradleOutput = join(gradleBuildRoot, "outputs", "apk", variant)
 const metadata = JSON.parse(await readFile(join(gradleOutput, "output-metadata.json"), "utf8"))
 const apk = metadata.elements?.[0]?.outputFile
 if (metadata.elements?.length !== 1 || typeof apk !== "string") throw new Error("Gradle did not produce a single APK")
-await copyFile(join(gradleOutput, apk), artifact)
+const unsignedArtifact = join(output, `.starsea-unsigned-${process.pid}.apk`)
+await copyFile(join(gradleOutput, apk), unsignedArtifact)
+const buildTools = join(env.ANDROID_HOME ?? join(homedir(), "AppData/Local/Android/Sdk"), "build-tools/35.0.0")
+const aapt = join(buildTools, windows ? "aapt.exe" : "aapt")
+const apksignerJar = join(buildTools, "lib", "apksigner.jar")
+if (!existsSync(aapt) || !existsSync(apksignerJar)) throw new Error(`Android Build Tools are incomplete: ${buildTools}`)
+const packageInfo = execFileSync(aapt, ["dump", "badging", unsignedArtifact], { encoding: "utf8" })
+const builtPackage = /^package: name='([^']+)' versionCode='([^']+)'/mu.exec(packageInfo)
+if (builtPackage?.[1] !== applicationId || Number(builtPackage[2]) !== versionCode) {
+  throw new Error(`Unexpected APK identity: ${builtPackage?.[0] ?? "missing package metadata"}`)
+}
+const signingOutput = execFileSync(jdk("java"), ["-jar", apksignerJar, "verify", "--print-certs", unsignedArtifact], { encoding: "utf8" })
+const actualFingerprint = /certificate SHA-256 digest: ([0-9a-f:]+)/iu.exec(signingOutput)?.[1]?.replaceAll(":", "").toLowerCase()
+if (!actualFingerprint || (!debug && actualFingerprint !== expectedFingerprint)) {
+  throw new Error(`APK signing certificate mismatch: expected ${expectedFingerprint ?? "debug build"}, got ${actualFingerprint ?? "unknown"}`)
+}
+await rename(unsignedArtifact, artifact)
+console.log(`APK package: ${applicationId}`)
+console.log(`APK versionCode: ${versionCode}`)
+console.log(`APK signer SHA-256: ${actualFingerprint}`)
 console.log(`APK: ${artifact}`)

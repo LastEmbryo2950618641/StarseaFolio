@@ -53,9 +53,11 @@ corepack pnpm package:apk
 
 脚本从 `android/native/` 打包共享工作台和本机后端。首次构建需要下载 Maven 依赖和锁定版本的 Android Node.js 库。可通过 `STARSEAFOLIO_ANDROID_NODE_ARCHIVE` 指定已下载的运行库 ZIP，构建时仍会校验 SHA-256。
 
-产物为 `android/mobile/release/Starsea-Folio-0.0.1-Android-preview.apk`，默认支持 Android 11 及以上的 ARM64 设备。可设置 `STARSEAFOLIO_ANDROID_ARCHITECTURES=arm64-v8a,x86_64` 增加模拟器架构。`--debug` 生成调试包，`--prepare-only` 仅生成内置资源包。
+产物为 `android/mobile/release/Starsea-Folio-0.0.1-Android-migration.apk`，默认支持 Android 11 及以上的 ARM64 设备。可设置 `STARSEAFOLIO_ANDROID_ARCHITECTURES=arm64-v8a,x86_64` 增加模拟器架构。`--debug` 生成使用本机调试证书的调试包，`--prepare-only` 仅生成内置资源包。调试包不是迁移版发布密钥签署的 APK，安装它前先确认手机上没有相同应用 ID 的另一版本。
 
-预览包使用调试签名。同应用 ID 的 APK 需要签名一致才能覆盖安装。旧版远端书库需要单独迁移。新书保存到手机应用私有目录，卸载应用会删除这份本机数据。
+迁移版 APK 使用独立应用 ID `com.worldseed.starseafolio.migration`，可与已有 `com.worldseed.mobile` 应用并存。先保留旧应用，在旧应用书架逐本「导出 ZIP」，再在迁移版主书架「从 ZIP 恢复书籍」；确认新版本中的作品、章节、草稿和设定均能打开后，再自行决定是否卸载旧版。不要先卸载旧版或清除数据：本机书库保存在应用私有目录，卸载会删除其中尚未导出的数据。迁移版后续更新必须使用同一固定发布密钥且版本号递增。
+
+发布 APK 使用固定 PKCS#12 密钥。打包前设置 `STARSEAFOLIO_ANDROID_KEYSTORE`（密钥文件路径）、`STARSEAFOLIO_ANDROID_KEYSTORE_PASSWORD`、`STARSEAFOLIO_ANDROID_KEY_ALIAS`；可用 `STARSEAFOLIO_ANDROID_KEY_PASSWORD` 指定独立私钥密码。打包通过 `STARSEAFOLIO_ANDROID_SIGNING_CERT_SHA256` 校验产物的 SHA-256 证书指纹，不匹配时拒绝交付。设置 `STARSEAFOLIO_ANDROID_VERSION_CODE` 为递增整数；首次迁移版从 `STARSEAFOLIO_ANDROID_VERSION_CODE=177` 开始；GitHub Actions 以发布流水线分配的单调递增 `buildNumber` 作为 APK 版本号。调试包仍使用本机调试签名，仅供开发，不可作为发布更新包。
 
 ## 目前的平台差异
 

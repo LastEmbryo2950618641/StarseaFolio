@@ -1,12 +1,12 @@
 {
   "expo": {
-    "name": "星海余页",
+    "name": "星海余页·迁移版",
     "slug": "starseafolio-mobile",
     "version": "0.0.1",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
     "android": {
-      "package": "com.worldseed.mobile",
+      "package": "com.worldseed.starseafolio.migration",
       "adaptiveIcon": {
         "backgroundColor": "#0f1419"
       }

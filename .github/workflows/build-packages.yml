@@ -130,12 +130,25 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
-      - name: Package APK
+      - name: Restore persistent migration signing key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.STARSEAFOLIO_ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$ANDROID_KEYSTORE_BASE64"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/starseafolio-migration.p12"
+          chmod 600 "$RUNNER_TEMP/starseafolio-migration.p12"
+      - name: Package and verify migration APK
+        env:
+          STARSEAFOLIO_ANDROID_KEYSTORE: ${{ runner.temp }}/starseafolio-migration.p12
+          STARSEAFOLIO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.STARSEAFOLIO_ANDROID_KEYSTORE_PASSWORD }}
+          STARSEAFOLIO_ANDROID_KEY_ALIAS: starseafolio-migration
+          STARSEAFOLIO_ANDROID_SIGNING_CERT_SHA256: ${{ vars.STARSEAFOLIO_ANDROID_SIGNING_CERT_SHA256 }}
+          STARSEAFOLIO_ANDROID_VERSION_CODE: ${{ needs.version.outputs.buildNumber }}
         run: corepack pnpm package:apk
       - uses: actions/upload-artifact@v4
         with:
-          name: StarseaFolio-Android-preview-${{ needs.version.outputs.version }}
-          path: android/mobile/release/*.apk
+          name: StarseaFolio-Android-migration-${{ needs.version.outputs.version }}
+          path: android/mobile/release/*-Android-migration.apk
           if-no-files-found: error
 
   publish:
@@ -151,7 +164,7 @@ jobs:
           path: release/windows
       - uses: actions/download-artifact@v4
         with:
-          name: StarseaFolio-Android-preview-${{ needs.version.outputs.version }}
+          name: StarseaFolio-Android-migration-${{ needs.version.outputs.version }}
           path: release/android
       # Upload everything to a draft; publish only when all assets exist.
       - name: Upload release assets
