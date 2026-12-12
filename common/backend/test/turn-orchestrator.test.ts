@@ -2021,6 +2021,8 @@ describe("TurnOrchestrator", () => {
       userInput: "查询早期事实。",
       chapterSequence: 1,
       allowWorkspaceChapterReads: false,
+      chapterIntent: { boundaryPace: "hold_without_resolution", causalityFocus: "action" },
+      presentation: { minimumWordCount: 2200, maximumWordCount: 2800 },
     })
 
     expect(result.kind).toBe("query")
@@ -2029,7 +2031,8 @@ describe("TurnOrchestrator", () => {
     expect(queryInput?.allowWorkspaceChapterReads).toBe(false)
     expect(queryInput?.readEvidence.some((evidence) => evidence.ownerKind === "workspace:chapters")).toBe(false)
     expect(queryDraftPrompt).toContain("此时你是事实查询回答者")
-    expect(queryDraftPrompt).not.toMatch(/【prompt:formal-draft-writing】|使用本轮实际读取资料、已批准出现计划/u)
+    expect(queryDraftPrompt).toContain("artifact.contentMarkdown")
+    expect(queryDraftPrompt).not.toMatch(/【prompt:formal-draft-writing】|推演发散程度|章节叙事意图|单章正文长度|撰写完整正文|交后续审计后方可发布/u)
     expect(await fixture.database.selectFrom("nodes").select("id").execute()).toEqual([])
     expect((await fixture.database.selectFrom("artifact_scopes").select("visibility").executeTakeFirstOrThrow()).visibility).toBe("retired")
     expect((await fixture.database.selectFrom("tasks").select(["kind", "status"]).executeTakeFirstOrThrow())).toMatchObject({

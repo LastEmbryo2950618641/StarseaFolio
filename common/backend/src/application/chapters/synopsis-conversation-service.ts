@@ -3927,7 +3927,10 @@ export class SynopsisConversationService {
     const authorLoopText = renderRuntimePrompt("discuss-tools", "author-loop")
     const piTurn = input.piTurn
     const authorTurn = piTurn !== undefined && piTurn.source !== "start_compose"
-    const basePhasePrompt = authorTurn
+    const workStyleText = input.workStyleGate !== undefined && input.creativeSetup === undefined
+    const basePhasePrompt = workStyleText
+      ? await this.dependencies.prompts.loadPrompt("book-cold-start")
+      : authorTurn
       ? { ref: "runtime:discuss-tools:author-loop", text: authorLoopText, digest: digest(authorLoopText), version: PROTOCOL_VERSION }
       : (input.businessStage === "new-chapter"
       ? await this.dependencies.prompts.loadNewChapterDiscussion?.()
@@ -3941,9 +3944,6 @@ export class SynopsisConversationService {
         : input.userMessage
     const independentMaterials = fullCompose || input.directMaterialEdit === true || authorTurn
     const focusedMaterialTurn = independentMaterials || input.readOnlyCompose === true
-    const coldStartPrompt = input.workStyleGate === undefined
-      ? undefined
-      : await this.dependencies.prompts.loadPrompt("book-cold-start")
     const intentAppendix = chapterNarrativeIntentPhaseAppendix(input.chapterIntent, "synopsis_discuss")
     const presentationAppendix = chapterPresentationPhaseAppendix(input.presentation, "synopsis_discuss", piTurn !== undefined)
     const workStyleGateAppendix = input.workStyleGate === undefined
@@ -3963,14 +3963,10 @@ export class SynopsisConversationService {
       : undefined
     const volumePlanningAppendix = buildVolumePlanningPromptAppendix(input.volumePlanning)
     const appendix = [
-      intentAppendix,
-      presentationAppendix,
-      modeAppendix,
-      writePermissionAppendix,
-      workStyleGateAppendix,
-      volumePlanningAppendix,
-      input.creativeSetup === undefined ? undefined : buildCreativeSetupPrompt(input.creativeSetup),
-      coldStartPrompt?.text,
+      ...(workStyleText
+        ? [workStyleGateAppendix]
+        : [intentAppendix, presentationAppendix, modeAppendix, writePermissionAppendix, volumePlanningAppendix,
+            input.creativeSetup === undefined ? undefined : buildCreativeSetupPrompt(input.creativeSetup)]),
     ]
       .filter((part): part is string => part !== undefined)
     const phasePrompt = appendix.length === 0
@@ -3983,7 +3979,7 @@ export class SynopsisConversationService {
     const systemRules = await this.dependencies.prompts.loadSynopsisDiscussSystemRules(
       piTurn === undefined ? undefined : { includeWritingDescription: true },
     )
-    const defaultPromptPack = piTurn !== undefined || input.businessStage === "new-chapter"
+    const defaultPromptPack = workStyleText || piTurn !== undefined || input.businessStage === "new-chapter"
       ? undefined
       : await this.dependencies.prompts.loadDefaultPromptPack("synopsis_discuss")
     let draftSkillLoaded = false
@@ -3993,7 +3989,6 @@ export class SynopsisConversationService {
     const discussTrigger = input.discussTrigger ?? "user"
     const creativeSetupText = input.creativeSetup !== undefined
     const firstVolumeText = input.volumePlanning?.ready === false && input.workStyleGate === undefined
-    const workStyleText = input.workStyleGate !== undefined
     const settings = this.dependencies.readProjectSettings === undefined
       ? undefined
       : await this.dependencies.readProjectSettings()
@@ -5137,7 +5132,7 @@ export class SynopsisConversationService {
           if (name === "publish_draft" && request.action === "invoke" && publishDecision !== undefined) {
             return { name, status: "error", code: "publication_already_decided", message: "作者已回答本轮发布确认。请依据回执回复，不要重复发起发布。" }
           }
-          const result = await executeSynopsisTool({ request, callbacks: callbacks(), allowPublish: canRequestPublication,
+          const result = await executeSynopsisTool({ request, callbacks: callbacks(), allowPublish: canRequestPublication, nativeAuthorTurn: true,
             visibleMessages: authorToolReceipts(visible, sendTurnId), contextSequenceBeforeTurn,
             listDrafts: name === "publish_draft" && canRequestPublication ? listPublishableDrafts : listToolDrafts,
             ...(canRequestPublication ? { confirmPublish: async (draft) => {
@@ -5455,13 +5450,13 @@ export class SynopsisConversationService {
             foldsApplied,
           }),
         },
-        {
+        ...(workStyleText ? [] : [{
           messageId: this.dependencies.createId(),
           sequence: storedContext.length,
           role: "system" as const,
           kind: "phase_instruction" as const,
           content: synopsisToolCatalog(visibleToolCallbacks, foldsApplied > 0 ? DISCUSS_ARCHIVE_NOTICE : undefined),
-        },
+        }]),
         ...archiveResults,
         ...(!hasExplicitCallLimit && turnModelCalls >= advisoryThreshold ? [{
           messageId: this.dependencies.createId(),
@@ -5592,7 +5587,7 @@ export class SynopsisConversationService {
           options: {
             authorMessage,
             includeProseRules: draftSkillLoaded,
-            discussToolNames: DISCUSS_PROVIDER_TOOL_NAMES.filter((name) => name === "request_read"
+            discussToolNames: workStyleText ? [] : DISCUSS_PROVIDER_TOOL_NAMES.filter((name) => name === "request_read"
               || isSynopsisToolAvailable(name, visibleToolCallbacks)),
             phasePrompt: (() => {
                const textToolFormat = [
@@ -5806,7 +5801,7 @@ export class SynopsisConversationService {
               ...(continueTurn ? { continueTurn: true } : {}),
               ...(outline?.content ? { arcPlan: { markdown: outline.content } } : {}),
             } } }
-          } else if (workStyleText && !creativeSetupText && !("toolRequest" in artifact)) {
+          } else if (workStyleText && !("toolRequest" in artifact)) {
             const parsed = composeWorkStyleArtifactFromText(rawText, {
               ...input.workStyleGate!,
               availableProseStylePaths,

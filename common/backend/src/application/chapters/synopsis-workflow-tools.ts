@@ -615,8 +615,7 @@ export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, ar
       }]),
       ...(callbacks.compositionReview === undefined ? [] : [{
         name: "composition_review", displayName: "构思双审结论",
-        definition: "只在完整构思末尾调用。提交两项审核最终结论，并绑定本轮当前梗概、细纲摘要及草稿版本。该回执只记录候选审核结果，不替代最终门禁。",
-        scenario: "两审必须都完成；如任一审核退回，先按梗概、细纲、草稿顺序返工并重新审核，再提交最终结果。",
+        definition: "记录绑定当前梗概、细纲和草稿快照的候选双审结论；不定版。",
       }]),
       ...(callbacks.executeWorkflowTool === undefined ? [] : [{
         name: "chapter_workflow",
@@ -646,7 +645,7 @@ export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, ar
         name: "todo_write",
         displayName: "Todo 清单",
         definition: renderRuntimePrompt("discuss-tools", "todo-write-definition"),
-        scenario: renderRuntimePrompt("discuss-tools", "todo-write-scenario"),
+        scenario: renderRuntimePrompt("discuss-tools", nativeOnly ? "author-todo-scenario" : "todo-write-scenario", {}, undefined, true),
       }]),
       ...(callbacks.writeMemory === undefined ? [] : [{
         name: "memory_write",
@@ -936,6 +935,7 @@ export async function executeSynopsisTool(input: Readonly<{
   listDrafts: () => Promise<readonly SynopsisDraftReference[]>
   /** False when this entry cannot publish. Interactive entries also require a live decision. */
   allowPublish?: boolean
+  nativeAuthorTurn?: boolean
   confirmPublish?: (draft: SynopsisDraftReference) => Promise<SynopsisAuthorAnswer>
   authorizeInvoke?: (request: SynopsisToolRequest) => Promise<boolean>
 }>): Promise<Record<string, unknown>> {
@@ -955,6 +955,8 @@ export async function executeSynopsisTool(input: Readonly<{
         ...(isChapterFileTool(request.name) ? { files: chapterFilesForTool(request.name, callbacks),
           ...(callbacks.bookFiles === undefined ? {} : { book: bookFilesForTool(request.name, callbacks.bookFiles) }) } : {}),
         ...(request.name === "load_skill" ? { skills: listPlatformSkills().map(({ id, name, summary }) => ({ id, name, summary })) } : {}),
+        ...(request.name === "todo_write" && input.nativeAuthorTurn
+          ? { writingGuide: renderRuntimePrompt("discuss-tools", "author-todo-guide", {}, undefined, true) } : {}),
         ...(request.name === "publish_draft" ? {
           drafts: await input.listDrafts(),
           ...(input.confirmPublish ? { writingGuide: renderRuntimePrompt("discuss-tools", "author-publish-draft-guide", {}, undefined, true) } : {}),

@@ -22,7 +22,7 @@ title: 构思阶段
 - 写改梗概用 `user-to-synopsis`。
 - 写改细纲用 `synopsis-to-outline`。
 - 新写、续写或修订草稿用 `outline-to-draft`。
-- 设定与现实逻辑审核用 `setting-logic-review`；去 AI 味审核用 `draft-style-review`。完整构思时，两项审核均由 Pi 在同一 Agent 回合内加载，并根据工具回执继续。
+- 设定与现实逻辑审核用 `setting-logic-review`；去 AI 味审核用 `draft-style-review`。
 
 <!-- /phase:compose-skills -->
 

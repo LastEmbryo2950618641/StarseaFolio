@@ -2,9 +2,10 @@
 
 | 位置 | 内容 |
 | --- | --- |
-| [总览](world-rules-overview.md)与[基础规则](base-rules.md) | 固定加载的创作、证据与连续性规则 |
-| [phases](phases/) | 各阶段指令，包括创作台和正式草稿 |
-| [草稿指南](outline-to-draft-guide.md) | 按阶段加载的写作指南、笔风与工具路由（skill 正文并入系统提示词，不再单独维护索引表） |
+| [系统规范](prompt-docs/system/) | 《01》是固定基础；查询用《04》，正式写稿加正文规则，其他入口按任务选择 |
+| [总览](world-rules-overview.md)与[旧基础规则](base-rules.md) | 工作区投影、显式查阅或兼容用，不等于每轮默认注入 |
+| [技术阶段](phases/)与[业务阶段](prompt-docs/stages/) | 宿主按入口和阶段装配；入库详细方法和创作台 Skill 按工具回执加载 |
+| [草稿指南](outline-to-draft-guide.md) | 正式写稿的默认被动资源，查询不加载；不同于创作台按需的 `outline-to-draft` Skill |
 | [runtime](runtime/) | 按请求选择的上下文、模式、供应商协议、工具说明与修复提示 |
 | [guides](guides/)与[workspace](workspace/) | 平台指南和工作区初始模板 |
 

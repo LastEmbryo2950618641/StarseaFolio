@@ -47,12 +47,21 @@ it("keeps prose voice rules concise and specialist references available on deman
   const voice = readResource("resources/v1/prompt-docs/system/03-writing-voice.md")
   const shared = sharedStageMarkdown(voice)
   const description = readResource("resources/v1/prompt-docs/system/06-writing-description.md")
-  expect(shared).toContain("人物的学养与专业性落在有根据的判断、证据和引用上")
-  expect(shared).toContain("不得无依据替人物添加知识、观点或口头禅")
+  const content = readResource("resources/v1/prompt-docs/system/02-content-and-safety.md")
+  expect(shared).toContain("原来的指称、意思和因果不变")
   expect(shared).toContain("《06 写作描写》")
-  expect(shared).not.toMatch(/# 对话与台词（dialogue）|# 去 AI 味（deslop）|战术话轮与高密度台词专项/u)
+  expect(shared).not.toMatch(/## 交锋、举证与人物措辞|核对出处与措辞|# 对话与台词（dialogue）|# 去 AI 味（deslop）|战术话轮与高密度台词专项/u)
   expect(voice.length).toBeLessThan(2500)
-  expect(description).toContain("不强迫每句话承担战术")
+  expect(description).toMatch(/都可以用，也都不必用[\s\S]*前提、限定、让步和推论连写更清楚，就不拆/u)
+  expect(description).toMatch(/读者缺一条信息就看不懂时，可以直接交代；已经读得出的意思不必再解释/u)
+  expect(description).toMatch(/读者需要多知道一点时，用当前视点能接触的可信来源；允许换视点时/u)
+  expect(shared).not.toContain("生造词或硬搭配")
+  expect(description).toContain("区分作者已明确的要求和作品材料里归纳出的写法偏好")
+  expect(description).toContain("引用原文核对出处与措辞")
+  expect(content).not.toMatch(/## 续写前后核对|## 正文写法/u)
+  expect(content).toContain("作者明确要求省略过程，或 T0–T2 在适用的内容规则内确实无法呈现时")
+  expect(content).toContain("已成立的死伤、失能与事后状态持续有效")
+  expect(content).toContain("按当前阶段支持的字段、暂存或结算流程记录")
   for (const resource of [
     "resources/vendor/chinese-webnovel-skills/skills/deslop.md",
     "resources/vendor/chinese-webnovel-skills/skills/dialogue.md",
@@ -118,11 +127,12 @@ describe("canonical compose stage", () => {
       "写改细纲用 `synopsis-to-outline`",
       "新写、续写或修订草稿用 `outline-to-draft`",
       "设定与现实逻辑审核用 `setting-logic-review`；去 AI 味审核用 `draft-style-review`",
-      "在同一 Agent 回合内加载",
       "已有材料足以交接时直接复用",
       "本轮已加载的技能不重复调用",
     ]) expect(skillSelection).toContain(text)
     expect(fullCompose).toContain("按实际缺口决定复用、补写或回修")
+    expect(fullCompose).toContain("两项审核各自必须加载对应 Skill")
+    expect(fullCompose).toContain("全部工具往返仍由当前 Pi Agent 回合自主调度")
     expect(fullCompose).toContain("`draftSnapshotId`")
     expect(fullCompose).toContain("不追加正式版本")
     for (const text of ["<composition-review-result>", "才保存最终草稿版本", "构思不发布正文"]) {

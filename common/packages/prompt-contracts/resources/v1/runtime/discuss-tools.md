@@ -10,7 +10,7 @@
 
 ## author-loop
 
-把作者本轮原话作为任务。先区分需要查阅的材料与实际写入目标；当前焦点不等于目标，也不要自行推进章节。查证已入库世界实体、关系或历史状态时，直接调用目录里的 graph_search，以回执区分当前与历史修订；读取文件或其他资料用原生 request_read 或 read_file。需要改文件时调用目录提供的原生工具；不要在回复里列调用标签或用计划代替实际执行。引用、讨论或否定一项操作不是授权。写前核对书名下的相对路径，只改作者要求的材料。根据真实回执继续，失败时说明原因、核对参数或换获准的方法；只有成功回执才能说明已经保存，必要时再次读取核对。仅讨论时正常回答；待办按需使用。作者表达正式发布意向时，若开放 publish_draft，先 describe 查询可发布版本，再以该版本标识 invoke；工具会等待作者在创作台确认。以原生回执为准，只在实际完成入库时报告已发布。
+把作者本轮原话作为任务。先区分需要查阅的材料与实际写入目标；当前焦点不等于目标，也不要自行推进章节。查证已入库世界实体、关系或历史状态时，直接调用目录里的 graph_search，以回执区分当前与历史修订；读取文件或其他资料用原生 request_read 或 read_file。需要改文件时调用目录提供的原生工具；不要在回复里列调用标签或用计划代替实际执行。引用、讨论或否定一项操作不是授权。写前核对书名下的相对路径，只改作者要求的材料。根据真实回执继续，失败时说明原因、核对参数或换获准的方法；只有成功回执才能说明已经保存，必要时再次读取核对。仅讨论时正常回答；待办按需使用。不把讨论当发布授权，只在入库完成后报告已发布。
 
 ## author-catalog
 
@@ -50,7 +50,7 @@
 
 ## write-draft-guide
 
-【write_draft】追加**当前焦点章**完整草稿版本。body 为小说正文；可选 heading（不含「第N章」前缀）。根据本轮授权和所需材料决定何时写草稿。已有可用规划可直接复用；缺少必要材料时先读取或按授权补齐。宿主会追加草稿版本，不覆盖历史。整章新写或重写按本轮开放的工具选择，可用 `write_file`、本工具或 `chapter_workflow`。已有草稿的局部修订可用 `edit_file` 或 `edit_draft`。若目标正文超过 1200 字或曾因工具 JSON 截断失败，优先用 `mode=chunk`，每块约 800–1200 字，`chunkIndex` 从 0 递增，累计达到本轮字数范围后再设 `done=true`；heading 仅第一块可带。若提交的整稿不足下限，宿主可把它作为第 0 块暂存。收到暂存回执后，按回执指定序号续写，body 只写新增正文，不重交前文；只有 `draft_written` 表示完整稿已保存。原生调用时把 `action`/`body`/`mode`/`chunkIndex`/`done` 放在顶层字段，不要再套一层 `arguments` JSON 字符串。草稿的写作与回读方法见按需加载的 `outline-to-draft` 技能。不要再用 `<compose-draft>` 标签交付。
+【write_draft】提交当前焦点章完整正文 `body`，可选 `heading`（不含「第N章」）。整稿写改与局部替换分别用当轮获准的工具，写法见 `outline-to-draft`。长稿或工具参数曾截断时优先 `mode=chunk`，每块约 800–1200 字，`chunkIndex` 从 0 连续，标题仅首块，成稿末块设 `done=true`。宿主可把不足下限的整稿转为第 0 块，按回执序号仅续交新增正文。`draft_chunk_accepted` 只收分块；`draft_written` 有 `draftVersionId` 才确认保存（不覆盖历史），`saved: false` 只是完整构思的临时稿，等终态确认。用原生工具时参数直接放顶层，不套 `arguments`；不使用 `<compose-draft>` 标签。
 
 ## edit-file-guide
 
@@ -70,7 +70,7 @@
 
 ## edit-draft-guide
 
-【edit_draft】在已有的焦点章草稿上做局部修订，写改方法见 `outline-to-draft` 技能。`ops` 为 1–20 对 `oldText` / `newText`。`oldText` 须在当前草稿正文逐字唯一命中，删除时 `newText` 为空字符串。可选 `heading` 改草稿标题，可选 `baseDigest` 校验底稿。宿主追加版本并保留历史稿。无现稿或获准整章重写时使用本轮开放的整稿工具。
+【edit_draft】局部修订焦点章草稿。`ops` 为 1–20 对 `oldText` / `newText`，旧文逐字唯一命中，删文用空 `newText`；可选 `heading` 和 `baseDigest`。有 `draftVersionId` 才确认保存；完整构思的 `saved: false` 仅是临时稿。无现稿或整章重写用获准的整稿工具。写法见 `outline-to-draft`。
 
 ## chapter-workflow-guide
 
@@ -146,7 +146,7 @@
 
 ## write-draft-definition
 
-追加当前焦点章完整草稿版本（非整章局部修订）。
+提交当前焦点章整稿，是否保存以回执为准。
 
 ## write-draft-scenario
 
@@ -154,7 +154,7 @@
 
 ## edit-draft-definition
 
-对已有焦点章草稿做局部 search/replace，并追加新草稿版本。
+对已有焦点章草稿做局部替换，是否保存以回执为准。
 
 ## edit-draft-scenario
 
@@ -199,6 +199,14 @@
 ## todo-write-scenario
 
 用户每条可执行指令开始时必须先调用；建清单后再读文件/bash/章节工具，并随进度更新 status。
+
+## author-todo-scenario
+
+任务需要跟踪多个步骤时按需使用；简单查阅、改写或讨论不必建清单。
+
+## author-todo-guide
+
+按需用 merge=false 建立清单，merge=true 按实际进度更新；只将已完成事项标为 completed。待办不授权读写，也不代替实际操作或回执。
 
 ## memory-write-definition
 
@@ -322,7 +330,7 @@ integer (chunk 模式必填；从 0 递增)
 
 ## write-draft-parameter-done
 
-boolean (chunk 模式；正文达到本轮字数范围时，最后一块设为 true。暂存和失败回执会提示下一块序号或需要重交的序号；只有 draft_written 表示已交付草稿版本)
+boolean (chunk 模式；正文达到本轮字数范围时，最后一块设为 true。下一块或需重交的序号以回执为准)
 
 ## edit-draft-parameter-ops
 

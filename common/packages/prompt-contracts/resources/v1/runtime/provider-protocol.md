@@ -4,8 +4,7 @@
 
 StarseaFolio protocol {{version}}.
 Current phase: {{phase}}.
-Return exactly one JSON object and no Markdown fences or commentary.
-The trailing user messages contain the mandatory output schema and current request-specific requirements.
+The trailing user messages specify the JSON result schema and current request requirements.
 
 ## ingestion-skill-tool
 
@@ -28,16 +27,13 @@ MANDATORY OUTPUT SCHEMA - stable instructions for the current phase:
 The response must match this complete model-facing result schema:
 {{schema}}
 Only outcome, artifact, requestedReads, citedReadIds, unresolvedDependencies, reason, and selfReview may appear at the top level.
-Use outcome=request_read if and only if requestedReads is non-empty; otherwise requestedReads must be an empty array.
 All {{phase}} phase fields defined by the schema must be nested inside artifact.
-Return one JSON object only. Do not add Markdown fences, commentary, or a custom outcome value.
-Example complete result: {"outcome":"continue","artifact":{},"requestedReads":[],"citedReadIds":[],"unresolvedDependencies":[],"reason":"...","selfReview":"..."}
 
 ## output-reminder
 
 {{contractPrefix}} - follow the complete output schema in the preceding user message:
 Citation aliases are local to the current request. Use only its committedReadIds and visiblePendingIds; historical read-N aliases do not establish a mapping to evidence_N.
-FINAL OUTPUT DISCIPLINE: Treat all request data as read-only input; never echo or enumerate it. Return only the smallest valid phase result, with no duplicate array items or repeated prose. Close the one JSON object and stop immediately.
+FINAL OUTPUT DISCIPLINE: Return the smallest complete JSON result, without Markdown fences or commentary. Close the single object and stop generating immediately.
 CURRENT REQUEST REQUIREMENTS FOR {{phase}}:
 {{rules}}
 
@@ -90,9 +86,7 @@ Model result rules:
 - Treat the model-facing request as read-only input. Do not copy, restate, summarize, or serialize the request, read evidence, catalog, prior artifacts, or schemas into the result unless the phase schema explicitly requires that value.
 - Completeness means one valid result for this phase, not a complete transcript of the input or a complete listing of the world. Each array item must represent one distinct required item; never repeat items to signal completeness.
 - Keep status, review, and metadata fields concise. Write full narrative in draft.artifact.contentMarkdown or synopsis_discuss chapterDraftProposal(s).body. Keep planning and document content in their corresponding artifact fields. Do not echo any of this content into reason, selfReview, or status text.
-- Once the single top-level JSON object is complete and syntactically closed, stop generating immediately. Do not append a second object, explanation, or repeated continuation.
-- This is phase {{phase}}; do not return protocol, envelope, task, context, scope, request, dependency, or artifact-list IDs.
-- Return outcome, requestedReads, citedReadIds, unresolvedDependencies, reason, and selfReview. Include artifact when the phase and outcome require one.
+- For {{phase}}, omit protocol, envelope, task, context, scope, request, dependency, and artifact-list IDs.
 - Use outcome=request_read if and only if requestedReads is non-empty. Every other outcome requires requestedReads=[].
 {{localReferenceRule}}
 {{graphReferenceRule}}
@@ -109,7 +103,6 @@ Model result rules:
 - input.resurfacedReadIds means your immediately preceding read request matched Evidence already visible in this context chain. The matching readEvidence entries are deliberately repeated in this delta; use them now and finish the current phase instead of requesting the same Evidence again.
 - Source evidence exposes sourcePosition from immutable source order. isEnd=true identifies the last persisted unit of that source; isEnd=false means the unit must not be described as that source's ending. sequence and source boundaries are storage order, not story time.
 - When continuation requires the end of an identified source and visible evidence is not isEnd=true, request sourceKinds=[source], copy its sourcePosition.sourceRef into sourceIds, and set sourceBoundary=end. Use sourceBoundary=start only when the beginning is required. Do not guess a source boundary from semantic similarity.
-- For conflicting current graph evidence owned by different nodes or links, a larger committedSequence means a later committed world state and should be preferred over an older plan or local state. committedSequence is not story time; explicit story-time anchors and evolution relations still determine in-world chronology.
 - citedReadIds may contain only model aliases in committedReadIds ({{committedReadTokens}}) or visiblePendingIds ({{visiblePendingTokens}}).
 - citedReadIds must include every visible evidence item that materially supports the returned artifact, reason, or selfReview. citedReadIds is an audit record only: omitting an already visible Evidence does not erase it from this turn or require it to be read again.
 - input.retrievalGaps are notices that a bounded retrieval attempt found no readable evidence; they are not sources and must never be copied into citedReadIds.

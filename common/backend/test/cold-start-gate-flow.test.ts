@@ -398,14 +398,35 @@ describe("cold-start style gate flow", () => {
     const delegate = new FakeAiModelAdapter(randomUUID)
     const modelRequests: PhaseRequestEnvelope[] = []
     const modelResponses: unknown[] = []
-    const discussOptions: Array<{ outputMode?: string; onSchemaRepair?: unknown; prompt?: string }> = []
+    const discussOptions: Array<{
+      outputMode: string | undefined
+      onSchemaRepair: unknown
+      prompt: string
+      tools: readonly string[] | undefined
+      context: string
+    }> = []
+    const expectStyleProtocol = (option: typeof discussOptions[number]) => {
+      expect(option.outputMode).toBe("text")
+      expect(option.onSchemaRepair).toBeUndefined()
+      expect(option.tools).toEqual([])
+      expect(option.prompt.match(/【prompt:book-cold-start】/gu)).toHaveLength(1)
+      expect(option.prompt.match(/唯一的标签块在最后/gu)).toHaveLength(1)
+      expect(`${option.prompt}\n${option.context}`).not.toMatch(/synopsis-tools-v1|<tool-request>|`graph_search`|`load_skill`|【prompt-pack:synopsis_discuss】|presentationWrites/u)
+    }
     const model: AIModelPort = {
       info: delegate.info,
       compressContext: delegate.compressContext.bind(delegate),
       execute: async (request, options) => {
         modelRequests.push(request)
         if (request.phase === "synopsis_discuss") {
-          discussOptions.push({ outputMode: options?.outputMode, onSchemaRepair: options?.onSchemaRepair, prompt: options?.phasePrompt?.text })
+          discussOptions.push({
+            outputMode: options?.outputMode,
+            onSchemaRepair: options?.onSchemaRepair,
+            prompt: options?.phasePrompt?.text ?? "",
+            tools: options?.discussToolNames,
+            context: (options?.contextMessages ?? []).filter((message) => message.role !== "assistant")
+              .map((message) => message.content).join("\n"),
+          })
         }
         const execution = await delegate.execute(request, options)
         modelResponses.push(execution.result.artifact)
@@ -456,7 +477,10 @@ describe("cold-start style gate flow", () => {
     expect(modelRequests.some((request) => request.phase === "synopsis_discuss")).toBe(true)
     expect(discussOptions.length).toBeGreaterThan(0)
     expect(discussOptions.every((option) => option.outputMode === "text" && option.onSchemaRepair === undefined)).toBe(true)
-    expect(discussOptions.some((option) => option.prompt?.includes("<compose-work-style-choices>"))).toBe(true)
+    const recommendation = discussOptions.at(-1)!
+    expectStyleProtocol(recommendation)
+    expect(recommendation.prompt).toContain("<compose-work-style-choices>")
+    expect(recommendation.prompt).not.toContain("<compose-work-style>")
     expect(modelRequests.some((request) => (
       request.phase === "synopsis_discuss"
       && (request.input as { readEvidence: Array<{ ownerKind: string; ownerId: string; semanticText: string }> })
@@ -487,7 +511,10 @@ describe("cold-start style gate flow", () => {
       message: "按你的推荐来定风格", preciseAction: "prepare_volume", chapterSequence: 1,
       batchProceed: true,
     })
-    expect(discussOptions.at(-1)?.prompt).toContain("<compose-work-style>")
+    const review = discussOptions.at(-1)!
+    expectStyleProtocol(review)
+    expect(review.prompt).toContain("<compose-work-style>")
+    expect(review.prompt).toContain("必须在作品风格块和推荐块中二选一")
     expect(selected.messages.slice(boundary.messages.length).find((message) => message.role === "assistant")?.content).toContain("审核")
     expect(modelRequests.at(-1)?.input).toMatchObject({
       synopsisDiscuss: { workStyleGate: { status: "style_selected" } },

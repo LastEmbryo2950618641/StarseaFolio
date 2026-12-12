@@ -637,7 +637,10 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(completionMessages[deltaIndex + 2]?.content).toBe("prepared phase instruction")
     expect(completionMessages[deltaIndex + 3]?.content).toContain("StarseaFolio protocol")
     expect(completionMessages[deltaIndex + 4]?.content).toContain("complete model-facing result schema")
-    expect(completionMessages[deltaIndex + 4]?.content).toContain('"outcome":"continue"')
+    const schemaMessage = completionMessages[deltaIndex + 4]?.content ?? ""
+    const responseSchema = JSON.parse(schemaMessage.split(/\r?\n/u).find((line) => line.startsWith("{")) ?? "")
+    expect(responseSchema.required).toContain("outcome")
+    expect(responseSchema.properties.outcome.enum).toContain("continue")
     const currentRequirements = completionMessages.at(-1)?.content ?? ""
     expect(currentRequirements).toContain("CURRENT REQUEST REQUIREMENTS")
     expect(currentRequirements).not.toContain("complete model-facing result schema")
@@ -911,7 +914,8 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(sentMessages).toContain("read-1")
     expect(sentMessages).toContain("node-1")
     expect(sentMessages).toContain('"committedSequence":7')
-    expect(sentMessages).toContain("larger committedSequence means a later committed world state")
+    expect(sentMessages).toContain("较大序号代表更晚提交的世界状态")
+    expect(sentMessages).toContain("它不是故事内时间")
     expect(execution.result.citedReadIds).toEqual([readId])
     expect(execution.result.requestedReads[0]?.query.anchorIds).toEqual([graphOwnerId])
   })
@@ -3044,8 +3048,9 @@ describe("DeepSeekAiModelAdapter", () => {
 
     await adapter.execute(request)
     expect(input?.messages[0]?.content).toContain("# 内容处理与安全边界")
-    expect(input?.messages[0]?.content).toContain("# 去 AI 味与写作声音")
+    expect(input?.messages[0]?.content).toContain("# 03 去AI味与写作声音")
     expect(input?.messages[0]?.content).toContain("## 场面重心与信息投放")
+    expect(input?.messages[0]?.content.split("把句子放回正文判断")).toHaveLength(2)
     expect(input?.messages.at(-1)?.content).toContain("FICTION DELIVERY")
     expect(input?.messages.at(-1)?.content).toContain("正文写法遵循已加载的系统规则")
     expect(input?.messages.at(-1)?.content).not.toContain("按场面写出有意义的动作、反应或后果")
@@ -4355,7 +4360,8 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(firstMessage).toContain("Completeness means one valid result for this phase")
     expect(firstMessage).toContain("stop generating immediately")
     expect(firstMessage).toContain("FINAL OUTPUT DISCIPLINE")
-    expect(firstMessage).toContain("This phase has no long-text field")
+    expect(firstMessage.match(/Treat the model-facing request as read-only input/gu)).toHaveLength(1)
+    expect(firstMessage.match(/Use outcome=request_read if and only if requestedReads is non-empty/gu)).toHaveLength(1)
     expect(firstMessage).toContain('"selectedWorkspacePaths":[]')
   })
 
@@ -4829,7 +4835,8 @@ describe("DeepSeekAiModelAdapter", () => {
     await adapter.execute(request)
 
     expect(finalMessage).toContain("Approved frontier count: 2")
-    expect(finalMessage).toContain("artifact.frontiers length must be exactly 2 and must not be empty")
+    expect(finalMessage).toContain("Use that exact length for artifact.frontiers")
+    expect(finalMessage).not.toContain("artifact.frontiers must be an empty array")
     expect(finalMessage).toContain('[0].frontierAnchorRef must be exactly "local:alpha"')
     expect(finalMessage).toContain('[1].frontierAnchorRef must be exactly "local:beta"')
     expect(finalMessage).toContain("Prior anchors for frontier local:alpha")

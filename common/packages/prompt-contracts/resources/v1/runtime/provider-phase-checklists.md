@@ -40,8 +40,6 @@
 - rule_assembly currently has {{readableWorkspacePathCount}} readable workspace path(s). The exact allowlist for selectedWorkspacePaths and selectionReasons is {{readableWorkspacePaths}}.
 - Catalog names and base-rule mirror paths outside this list are not read evidence. If a relevant catalog file still needs to be read, return request_read; otherwise omit it from the selection.
 - selectedWorkspacePaths must contain unique paths. selectionReasons must have exactly the same path keys, with one short sentence per selected path.
-- This phase has no long-text field. Never place file contents, rules, catalog entries, or repeated explanations inside any string field.
-- Do not copy file contents, catalog entries, evidence payloads, prior artifacts, schemas, or the request into artifact fields. Return the smallest complete JSON result.
 - If no additional workspace file is needed, return this compact artifact shape: {"selectedWorkspacePaths":[],"selectionReasons":{},"unresolvedRuleConflicts":[]}.
 
 ## semantic-review-no-probes
@@ -144,7 +142,7 @@ artifact.frontiers must be an empty array.
 
 ## frontier-length
 
-artifact.frontiers length must be exactly {{approvedFrontierCount}} and must not be empty.
+Use that exact length for artifact.frontiers.
 
 ## frontier-position
 
@@ -167,7 +165,7 @@ artifact.frontiers length must be exactly {{approvedFrontierCount}} and must not
 - frontier_settlement must settle each approved frontier exactly once. Exact frontier list: {{approvedFrontiers}}.
 - Approved frontier count: {{approvedFrontierCount}}. {{lengthRule}}
 {{approvedFrontierRequirements}}- A frontier is an independently resumable and discoverable local continuation boundary. It is not a mutation index and not a list of every node or link touched by graph governance; multiple mutations may belong to one frontier.
-- Do not manufacture one frontier per mutation or copy the same spacetime anchors into many frontier records. If the approved list is empty, return an empty frontiers array.
+- Do not manufacture one frontier per mutation or copy the same spacetime anchors into many frontier records.
 - For every non-archived approved frontier, return that frontier's own last scene, time, and location anchors plus a non-empty revisitCondition. Use graph or local references already established in this request; do not invent technical IDs.
 {{anchorRule}}{{priorFrontierStates}}
 

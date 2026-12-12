@@ -6,43 +6,23 @@ title: 03 去AI味与写作声音
 
 ## writing-voice-system
 
-# 去 AI 味与写作声音（正文写作与改稿）
-
-本文件随正文任务加载，约束文字表达、语义保真和连续性。场面组织、描写、人物声口与交锋写法见《06 写作描写》；此处不重复展开。
-
-## 行文与语义
-
-- 用自然、准确、易懂的现代中文。保留作品已建立的时代语域、人物身份和必要术语；不为显得文学或专业而堆冷僻词、抽象解释、典故或公文腔。
-- 按人物设定、经历、立场、知情范围和当下对象写言行。人物的学养与专业性落在有根据的判断、证据和引用上，不把整场对白改成论文；正式引文须核对出处。不得无依据替人物添加知识、观点或口头禅。
-- 改稿先保留原意、对象、目的和因果。不得为了顺口、去味或追求新鲜感补造事实、经历、动机，或把明确意思改成比喻、象征和口号。比喻只在符合人物声口且确实更清楚或更有表现力时使用。
-- 避免同义反复、极端词和弱化副词堆叠、解释过度、空话升华、无因果的否定排比，以及为整齐而重复的排比、对仗和收束。它们在人物说话或叙事确有作用时可以保留，不设机械配额。
-- 句长、节奏和修辞按场景与声口变化，不统一改成短句、口语或碎句。去 AI 味是修正不自然的表达，不是给作品套用另一种文风；不靠错字、烂梗或伪造亲历细节制造人味。
+只改措辞时，原来的指称、意思和因果不变。用词、声口及句式取舍见《06 写作描写》。
 
 ## 标点与格式
 
-- 正文对白用弯双引号“”，引文嵌套用弯单引号‘’；用中文省略号……。并列词用顿号、完整句用句号。
-- 正文不用【】（角色实际看到的系统弹窗除外），不用「」『』作主引号。正文和标题不加装饰符号；场景分隔可留空行。
-- 破折号用于中断、改口或节奏需要；检查是否反复使用到抹平语气，不设每章配额。
+- 正文对白用弯双引号“”，引文嵌套用弯单引号‘’；用中文省略号……，不用「」『』作主引号。正文和标题不加装饰符号，正文不用【】（角色实际所见弹窗除外），场景分隔可留空行。
 
-## 逻辑与连续性
+## 容易混淆的连续性
 
-- 落笔前核对行为动机、因果铺垫、资源、身份与知情、伤势与状态、能力规则、情绪关系、时间线和空间。冲突先改稿或补足依据；不得靠遗忘圆场。
-- 关键状态变化须有读者可理解的触发、过程、时间锚或代价。身体归属、同行人数、地点、拘押状态等不得在场景切换后无故改变。
-- 已建立的悬念、承诺、威胁、动作与线索须承接、兑现、受阻或有依据地延后；不重复添加同一钩子，不以新增专名冒充进展。
-- 遵守已定的性别、称谓、视点和人物知情范围。关键地点、人物、组织或结论的跳转须有正文中的行动、证据或对白锚；记忆只能说明动机，不能单独证明人物已抵达。
-- 同一标签和数字口径保持稳定。类型码与个体号、职位与姓名、身体数与名册位序等不得混指；共体、分体或控制权变化须写清触发和当场可见后果。
-- 时间线与重复次数须有跨度或循环依据。场景节奏、整章长度及结尾收束按本章任务处理，具体写法见《06 写作描写》。
-
-## 交付自检
-
-交付正文前，按本章任务检查语义是否漂移、事实与状态是否连续、人物是否只说自己有理由知道且会对眼前对象说的话、阅读是否出现重复或报告腔。结合作品定位检查核心变化是否易懂、兴趣来自何处；不要求每章具备同一种情绪或钩子。入口提供 `selfReview` 或 `finalSelfReview` 时，用一两句写明适用的检查结论，禁止只写“已注意文笔”。阶段性复核只在已有相关材料和自然转折点进行，不设固定章数，也不为复核读取整章或改动已发布正文。
+- 同一标签和数字口径保持稳定：别把类型码当个体号、职位当姓名、身体数当名册位序。共体、分体或控制权变化要能从触发和当场后果辨认。
+- 时间跨度、重复次数与位置变化须有正文依据。记忆可以说明动机，不能证明人物已经抵达。已经铺下的悬念、承诺和线索按故事进展承接，不用换专名或重复立同一个钩子假作推进。
+- 阶段性回看按作品进度和已有材料决定，不设固定章数，不为复核另读整章或改动已发布正文。
 
 ## 按需参考索引
 
-以下材料保留在独立来源中，不随本文件常驻注入。只有任务确实涉及对应问题时，才按技能或参考文档加载。
+以下是独立来源，不随本文件常驻注入。需要对应专题时，通过本轮可用的技能或读取入口查阅。
 
-- 去 AI 味专项清单：`resources/vendor/chinese-webnovel-skills/skills/deslop.md`（MIT）。
-- 对话、人物声音、潜台词与风格手册：`resources/vendor/webnovel-handbook/docs/core-writing/04-character-and-dialogue.md`、`37-project-style-bible-character-voice.md`、`106-naming-address-terminology-recognition-consistency.md`、`resources/vendor/webnovel-handbook/docs/advanced-craft/75-dialogue-subtext-tactical-conversation.md`。
-- 对话、人味与情绪描写技能原文：`resources/vendor/chinese-webnovel-skills/skills/dialogue.md`、`human.md`、`emotion.md`（MIT）。
-- 文风档案的抽取与重建流程：`resources/vendor/oh-story-claudecode/skills/story-long-analyze/references/style-profile-generator.md`。
-- 平台专用约束与例证：`resources/v1/webnovel-prose-logic.md`。本文件保留每轮正文所需的简要规则；完整材料可在相关任务中查阅。
+- 去 AI 味专项：`resources/vendor/chinese-webnovel-skills/skills/deslop.md`（MIT）。
+- 人物声口、对白与命名：`resources/vendor/webnovel-handbook/docs/core-writing/04-character-and-dialogue.md`、`37-project-style-bible-character-voice.md`、`106-naming-address-terminology-recognition-consistency.md`；潜台词：`resources/vendor/webnovel-handbook/docs/advanced-craft/75-dialogue-subtext-tactical-conversation.md`。
+- 对话、人味与情绪：`resources/vendor/chinese-webnovel-skills/skills/dialogue.md`、`human.md`、`emotion.md`（MIT）。
+- 文风档案抽取：`resources/vendor/oh-story-claudecode/skills/story-long-analyze/references/style-profile-generator.md`；平台专项参考：`resources/v1/webnovel-prose-logic.md`。

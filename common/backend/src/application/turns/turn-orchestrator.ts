@@ -3075,10 +3075,11 @@ export class TurnOrchestrator {
   private async executePhase(input: ExecutePhaseInput): Promise<ExecutePhaseResult> {
     throwIfExecutionCancelled(input.signal)
     const isIngestion = input.input.workflow === "revision"
+    const isQuery = input.input.workflow === "query"
     const ingestion = isIngestion ? await prepareIngestionPhase(this.dependencies.prompts, input.phase) : undefined
     const basePrompt = ingestion?.prompt ?? await this.dependencies.prompts.loadPhase(input.phase)
     // 只有构思以外的正式草稿仍使用宿主被动写作提示。设定抽取规则由当前入库 Skill 按需加载。
-    const defaultPromptPackPhase = !isIngestion && input.phase === "draft" && input.input.workflow !== "query"
+    const defaultPromptPackPhase = !isIngestion && input.phase === "draft" && !isQuery
       ? "draft"
       : undefined
     const promptPack = defaultPromptPackPhase === undefined
@@ -3093,12 +3094,12 @@ export class TurnOrchestrator {
     const conversation = this.dependencies.synopsisConversation
     const canReadArchive = input.phase === "draft" && archiveSessionId !== undefined && conversation !== undefined
     const appendices = [
-      worldDivergencePhaseAppendix(
+      isQuery ? undefined : worldDivergencePhaseAppendix(
         resolveWorldDivergenceMode(input.input.projectSettings),
         input.phase,
       ),
-      chapterNarrativeIntentPhaseAppendix(input.input.chapterIntent, input.phase),
-      chapterPresentationPhaseAppendix(input.input.presentation, input.phase),
+      isQuery ? undefined : chapterNarrativeIntentPhaseAppendix(input.input.chapterIntent, input.phase),
+      isQuery ? undefined : chapterPresentationPhaseAppendix(input.input.presentation, input.phase),
       workflowAppendix,
       promptPack?.text,
       canReadArchive ? renderRuntimePrompt("turn-context", "archive") : undefined,

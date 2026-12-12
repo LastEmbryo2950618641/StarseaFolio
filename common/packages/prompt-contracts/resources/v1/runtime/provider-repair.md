@@ -14,11 +14,11 @@ The previous response was truncated or syntactically incomplete. Regenerate the 
 
 ## truncated-tool-arguments
 
-上一轮工具调用的 JSON 参数不完整或转义失败（常见：Unterminated string）。不要把整章长文再塞进嵌套 `arguments` 字符串。请按所选工具的参数定义使用扁平字段。若草稿过长且本轮开放 `write_draft`，可用 `mode=chunk`，`chunkIndex` 从 0 递增，每块较短正文，最后一块 `done=true`。局部修订按本轮目录选择 `edit_file` 或对应的章节编辑工具。一次只调用一个工具。
+上一轮工具调用的 JSON 参数不完整或转义失败（常见：Unterminated string）。按本轮目录的参数重交一次有效调用。
 
 ## write-draft-chunk-hint
 
-- 长草稿：`write_draft` 用 `mode=chunk`，每块建议不超过约 800–1200 字；`chunkIndex` 连续；仅 `chunkIndex=0` 可带 `heading`；最后一块必须 `done=true`，宿主拼接后只追加一个草稿版本。
+- 长草稿：`write_draft` 用 `mode=chunk`，每块建议不超过约 800–1200 字；`chunkIndex` 连续；仅 `chunkIndex=0` 可带 `heading`；最后一块必须 `done=true`；宿主拼接后是否保存以回执为准。
 - 不要使用旧的 `{ "action","arguments":"<再套一层 JSON 字符串>" }` 包正文；`body`/`markdown` 直接作为顶层字段。
 - 已有草稿只改局部：按本轮授权选择 `edit_file` 或 `edit_draft`，提交小批量替换，不要重交整章。
 
