@@ -161,7 +161,8 @@ public final class WorkbenchActivity extends Activity {
                             throw new IllegalArgumentException("更新操作无效");
                         }
                     } catch (Exception e) {
-                        result.confirm(new JSONObject().put("error", e.getMessage() == null ? "更新操作失败" : e.getMessage()).toString());
+                        String error = e.getMessage() == null ? "更新操作失败" : e.getMessage();
+                        result.confirm("{\"error\":" + JSONObject.quote(error) + "}");
                     }
                     return true;
                 }

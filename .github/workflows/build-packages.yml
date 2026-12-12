@@ -153,13 +153,17 @@ jobs:
         run: |
           node -e '
             const fs = require("node:fs");
+            const releaseDir = "android/mobile/release";
+            const apks = fs.readdirSync(releaseDir, { withFileTypes: true })
+              .filter((entry) => entry.isFile() && entry.name.endsWith("-Android-migration.apk"));
+            if (apks.length !== 1) throw new Error(`Expected one migration APK, found ${apks.length}`);
             const manifest = {
               version: process.env.RELEASE_VERSION,
               buildNumber: process.env.BUILD_NUMBER,
-              downloadUrl: `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/${process.env.RELEASE_TAG}/Starsea-Folio-${process.env.RELEASE_VERSION}-Android-migration.apk`,
+              downloadUrl: `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/${process.env.RELEASE_TAG}/${encodeURIComponent(apks[0].name)}`,
               productName: "星海余页 (StarseaFolio)",
             };
-            fs.writeFileSync("android/mobile/release/latest-android.json", JSON.stringify(manifest, null, 2) + "\n");
+            fs.writeFileSync(`${releaseDir}/latest-android.json`, JSON.stringify(manifest, null, 2) + "\n");
           '
       - uses: actions/upload-artifact@v4
         with:
