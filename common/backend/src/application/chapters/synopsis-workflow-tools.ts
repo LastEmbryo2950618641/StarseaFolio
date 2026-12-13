@@ -1,12 +1,13 @@
 import type {
   ChapterNarrativeIntent,
   ConversationArchiveQuery,
+  GoalProposalPayload,
   ProjectId,
   SynopsisAuthorAnswer,
   SynopsisConversationTodo,
   VisibleModelContextMessage,
 } from "@starseafolio/contracts"
-import { characterUpdateSchema, conversationArchiveQuerySchema, type CharacterUpdate } from "@starseafolio/contracts"
+import { characterUpdateSchema, conversationArchiveQuerySchema, goalProposalPayloadSchema, type CharacterUpdate } from "@starseafolio/contracts"
 import { compositionReviewCandidateSchema, listPlatformSkills, resolveSkillDefinition, type CompositionReviewCandidate } from "@starseafolio/prompt-contracts"
 import { AUTHOR_BOOK_MARKDOWN_DIRECTORIES, authorBookMarkdownDirectory, digest } from "../../core/index.js"
 import { renderRuntimePrompt } from "../../core/runtime-prompt.js"
@@ -14,6 +15,11 @@ import { ChapterPatchError, normalizeNewlines } from "./chapter-file-tools-port.
 import { WorkspaceVersionConflictError } from "../workspace/ports/workspace-port.js"
 import type { AIModelPort } from "../turns/ports/ai-model-port.js"
 import type { SynopsisBashResult } from "./synopsis-host-bash.js"
+
+export type GoalProposalDraft = Readonly<{
+  payload: GoalProposalPayload
+  reason?: string
+}>
 
 export type SynopsisToolContext = Readonly<{
   projectId: ProjectId
@@ -275,6 +281,12 @@ export type SynopsisWorkflowToolCallbacks = Readonly<{
   downloadOriginalWork?: (input: SynopsisReferenceDownloadInput) => Promise<SynopsisReferenceResult>
   searchGraph?: (input: SynopsisGraphSearchInput) => Promise<SynopsisGraphSearchResult>
   readConversationArchive?: (input: SynopsisToolContext & ConversationArchiveQuery) => Promise<object | undefined>
+  writeGoalProgress?: (input: SynopsisToolContext & { proposals: readonly GoalProposalDraft[] }) => Promise<{
+    created: number
+    approved: number
+    pending: number
+    failed: number
+  }>
 }>
 type SynopsisChapterFileToolName = "read_file" | "write_file" | "edit_file"
 
@@ -298,6 +310,7 @@ export type SynopsisToolName =
   | "original_work_download"
   | "conversation_archive"
   | "graph_search"
+  | "goal_progress"
 export type SynopsisToolRequest = Readonly<{
   name: SynopsisToolName
   action: "describe" | "invoke"
@@ -480,6 +493,12 @@ const descriptions = {
     },
     writingGuide: renderRuntimePrompt("discuss-tools", "memory-write-guide"),
   },
+  goal_progress: {
+    parameters: {
+      proposals: renderRuntimePrompt("discuss-tools", "goal-progress-parameter-proposals"),
+    },
+    writingGuide: renderRuntimePrompt("discuss-tools", "goal-progress-guide"),
+  },
   load_skill: {
     parameters: {
       skillId: renderRuntimePrompt("discuss-tools", "load-skill-parameter-skill-id"),
@@ -542,6 +561,7 @@ function callbackForTool(
   if (name === "conversation_archive") return callbacks.readConversationArchive
   if (name === "graph_search") return callbacks.searchGraph as ((input: never) => Promise<unknown>) | undefined
   if (name === "original_work_search") return callbacks.searchOriginalWork
+  if (name === "goal_progress") return callbacks.writeGoalProgress as ((input: never) => Promise<unknown>) | undefined
   return callbacks.downloadOriginalWork
 }
 
@@ -652,6 +672,12 @@ export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, ar
         displayName: "Agent 记忆",
         definition: renderRuntimePrompt("discuss-tools", "memory-write-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "memory-write-scenario"),
+      }]),
+      ...(callbacks.writeGoalProgress === undefined ? [] : [{
+        name: "goal_progress",
+        displayName: "推演目标进展",
+        definition: renderRuntimePrompt("discuss-tools", "goal-progress-definition"),
+        scenario: renderRuntimePrompt("discuss-tools", "goal-progress-scenario"),
       }]),
       ...(callbacks.loadSkill === undefined ? [] : [{
         name: "load_skill",
@@ -843,6 +869,28 @@ function requiredTodos(raw: unknown): SynopsisConversationTodo[] {
   }
   if (inProgress > 1) throw new Error("同一时刻最多一个 in_progress todo")
   return todos
+}
+
+function requiredGoalProposals(raw: unknown): GoalProposalDraft[] {
+  if (!Array.isArray(raw) || raw.length === 0) throw new Error("proposals 必须为非空数组")
+  if (raw.length > 30) throw new Error("proposals 一次最多 30 条")
+  const result: GoalProposalDraft[] = []
+  for (const item of raw) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("proposals 每项必须为对象")
+    }
+    const record = item as Record<string, unknown>
+    const payload = goalProposalPayloadSchema.safeParse(record.payload)
+    if (!payload.success) {
+      throw new Error(`proposals.payload 非法：${payload.error.issues.map(issue => issue.path.join(".") || issue.message).join("；")}`)
+    }
+    if (record.reason !== undefined && typeof record.reason !== "string") {
+      throw new Error("proposals.reason 必须为字符串")
+    }
+    const reason = typeof record.reason === "string" ? record.reason.slice(0, 1_000) : undefined
+    result.push({ payload: payload.data, ...(reason === undefined ? {} : { reason }) })
+  }
+  return result
 }
 
 async function invokeChapterFileTool(
@@ -1166,6 +1214,14 @@ export async function executeSynopsisTool(input: Readonly<{
       })
       context.signal?.throwIfAborted()
       return { ...envelope, status: "memory_written", result }
+    }
+    if (request.name === "goal_progress") {
+      const args = parseArguments(request.arguments, ["proposals"])
+      const proposals = requiredGoalProposals(args.proposals)
+      if (callbacks.writeGoalProgress === undefined) throw new Error("推演目标工具不可用")
+      const result = await callbacks.writeGoalProgress({ ...context, proposals })
+      context.signal?.throwIfAborted()
+      return { ...envelope, status: "goal_progress_submitted", result }
     }
     if (request.name === "load_skill") {
       const args = parseArguments(request.arguments, ["skillId", "includeReferences"])

@@ -135,7 +135,7 @@ function editorDefaults(overrides: Partial<React.ComponentProps<typeof EditorAre
     onRun: vi.fn(),
     onEnsureRevision: vi.fn(async () => undefined),
     onUpdateRevision: vi.fn(async () => { throw new Error("updateRevision not mocked") }),
-    onReviewRevision: vi.fn(async () => { throw new Error("reviewRevision not mocked") }),
+    onPublishRevision: vi.fn(async () => false),
     onSubmitRevision: vi.fn(async () => { throw new Error("submitRevision not mocked") }),
     onRetireRevision: vi.fn(async () => { throw new Error("retireRevision not mocked") }),
     projectId: "project-test",
@@ -276,7 +276,8 @@ describe("renderer workbench UI contract", () => {
     expect(html).toContain("草稿 · v2 · 人工")
     expect(html).toContain("草稿 · v3 · 正文推演")
     for (const source of ["agent", "manual", "workflow"]) expect(html).toContain(`chapter-version-mark-${source}`)
-    expect(html).not.toContain('data-testid="chapter-document-committed"')
+    expect(html).toContain('data-testid="chapter-document-committed"')
+    expect(html).not.toContain('data-testid="chapter-document-pane-committed"')
     expect(html).not.toContain("当前正文")
     expect(html).not.toContain("proto-v0")
   })
@@ -360,7 +361,8 @@ describe("renderer workbench UI contract", () => {
     expect(html).toContain("暂无草稿")
     expect(html).not.toContain("当前正文")
     expect(html).not.toContain('role="option"')
-    expect(html).not.toContain('data-testid="chapter-document-committed"')
+    expect(html).toContain('data-testid="chapter-document-committed"')
+    expect(html).not.toContain('data-testid="chapter-document-pane-committed"')
   })
 
   it("keeps an intentionally empty persisted draft instead of using fallback body content", () => {
@@ -856,11 +858,11 @@ describe("renderer workbench UI contract", () => {
       selectedVersionId: "proto-v1",
       displayMode: "edit",
       busy: false,
-      showRevisionActions: true,
-      revisionStage: "idle",
-      draftChanged: true,
-      onReview: vi.fn(),
-      onReviewedSubmit: vi.fn(),
+      canSaveDraft: true,
+      canPublishDraft: true,
+      publishing: false,
+      onSaveDraft: vi.fn(),
+      onPublishDraft: vi.fn(),
       onSelectVersion: vi.fn(),
       onEnterDiff: vi.fn(),
       onReturnEdit: vi.fn(),
@@ -869,7 +871,9 @@ describe("renderer workbench UI contract", () => {
     }))
 
     expect(html).toContain("data-testid=\"chapter-revision-actions\"")
-    expect(html).toContain("aria-label=\"审核修订\"")
+    expect(html).toContain('aria-label="保存草稿"')
+    expect(html).toContain('aria-label="发布正文"')
+    expect(html).not.toContain('aria-label="审核修订"')
     expect(html).not.toContain("aria-label=\"直接提交\"")
     expect(html).not.toContain("放弃修订")
   })
@@ -1068,24 +1072,17 @@ describe("renderer workbench UI contract", () => {
     expect(html).not.toContain("data-testid=\"chapter-workspace-toolbar\"")
   })
 
-  it("disables review when draft matches committed body", () => {
+  it("leaves chapter write actions to the version bar, not the reading toolbar", () => {
     const html = renderToStaticMarkup(React.createElement(ChapterWorkspaceToolbar, {
       preferences: { fontFamily: "serif", fontSize: 16, lineHeight: "relaxed" },
       paneLabel: "草稿",
       wordCount: 4,
       onReadingChange: vi.fn(),
-      showActions: true,
-      statusHint: undefined,
-      stage: "idle",
-      changed: false,
-      busy: false,
-      error: undefined,
-      onReview: vi.fn(),
-      onReviewedSubmit: vi.fn(),
     }))
 
-    expect(html).toContain("修改草稿后可审核或提交")
-    expect(html).toMatch(/revision-secondary-command"[^>]*disabled/)
+    expect(html).toContain("阅读样式")
+    expect(html).not.toContain("审核修订")
+    expect(html).not.toContain("发布正文")
   })
 
   it("shows blocked revision hint in the default chapter toolbar", () => {
@@ -1094,14 +1091,7 @@ describe("renderer workbench UI contract", () => {
       paneLabel: "草稿",
       wordCount: 4,
       onReadingChange: vi.fn(),
-      showActions: false,
-      statusHint: "历史草稿仅可查看，请返回最新版本后再审核或提交",
-      stage: "idle",
-      changed: true,
-      busy: false,
-      error: undefined,
-      onReview: vi.fn(),
-      onReviewedSubmit: vi.fn(),
+      statusHint: "历史草稿仅可查看，请返回最新草稿后再保存或发布",
     }))
 
     expect(html).toContain("data-testid=\"chapter-revision-blocked-hint\"")
@@ -1265,7 +1255,10 @@ describe("renderer workbench UI contract", () => {
     expect(html).toContain("chapter-version-mark-covered")
     expect(html).toContain("此草稿已覆盖为当前正文")
     expect(html).toContain("data-version-kind=\"draft\"")
-    expect(html).not.toContain("data-testid=\"chapter-revision-actions\"")
+    expect(html).toMatch(/data-testid="chapter-draft-version-save"[^>]*disabled/)
+    expect(html).toMatch(/data-testid="chapter-draft-version-publish"[^>]*disabled/)
+    expect(html).toContain('data-testid="chapter-draft-version-create"')
+    expect(html).not.toMatch(/data-testid="chapter-draft-version-create"[^>]*disabled/)
     expect(shouldAutoEnsureChapterRevision({ status: "completed" })).toBe(false)
     expect(shouldAutoEnsureChapterRevision({ status: "editing" })).toBe(false)
     expect(shouldAutoEnsureChapterRevision(undefined)).toBe(true)
@@ -1387,6 +1380,7 @@ describe("renderer workbench UI contract", () => {
         hasApiKey: true,
         apiProtocol: "openai_chat_completions",
         contextWindowTokens: 1_000_000,
+        maxOutputTokens: 65_536,
         thinkingModeEnabled: true,
         reasoningEffort: "low",
         jsonModeEnabled: false,
@@ -1409,6 +1403,8 @@ describe("renderer workbench UI contract", () => {
     expect(html).toContain("思考强度")
     expect(html).toContain("value=\"low\"")
     expect(html).toContain("JSON Mode")
+    expect(html).toContain('data-testid="model-max-output-select"')
+    expect(html).toContain("单次输出上限")
   })
 })
 

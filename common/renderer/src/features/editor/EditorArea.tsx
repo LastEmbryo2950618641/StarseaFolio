@@ -35,7 +35,6 @@ import {
   isChapterRevisionWritable,
   shouldAutoEnsureChapterRevision,
   type ChapterDocumentPane,
-  type RevisionStage,
 } from "./chapter-workspace-types.js"
 import { UiTooltip } from "../../components/UiTooltip.js"
 import { MarkdownDocumentView } from "./MarkdownDocumentView.js"
@@ -149,10 +148,10 @@ type Props = Readonly<{
   persistedDraftVersions?: readonly RevisionDraftVersion[]
   onEnsureRevision(heading: string, body: string): Promise<ChapterRevision | undefined>
   onUpdateRevision(revisionTaskId: string, heading: string, body: string, draftVersionId?: string): Promise<ChapterRevision>
-  onReviewRevision(revisionTaskId: string): Promise<ChapterRevision>
+  onPublishRevision(revision: ChapterRevision, draftVersionId: string): Promise<boolean>
   onSubmitRevision(input: Readonly<{ revisionTaskId: string; mode: "direct" | "reviewed"; forced: boolean; reviewId?: string }>): Promise<ChapterRevision>
   onRetireRevision(revisionTaskId: string): Promise<ChapterRevision>
-  onAppendPersistedDraft?(input: Readonly<{ heading: string; body: string }>): Promise<RevisionDraftVersion | undefined>
+  onAppendPersistedDraft?(input: Readonly<{ revisionTaskId: string; heading: string; body: string }>): Promise<RevisionDraftVersion | undefined>
   onRestorePersistedDraft?(versionId: string): Promise<void>
   projectId: string | undefined
   workspaceRootRef: string | undefined
@@ -348,7 +347,7 @@ export function EditorArea(props: Props): React.JSX.Element {
     : mode === "synopsis"
       ? <MarkdownEditor key={props.selectedPath} content={props.content} readOnly={false} onContentChange={props.onContentChange} />
     : mode === "chapter" ? <ChapterRevisionEditor
-    key={props.selectedPath}
+    key={props.chapter?.chapterId ?? props.revision?.chapterId ?? props.selectedPath}
     path={props.selectedPath}
     content={props.content}
     body={props.chapterBody}
@@ -360,7 +359,7 @@ export function EditorArea(props: Props): React.JSX.Element {
     dockToolbar={dockChapterToolbar}
     onEnsureRevision={props.onEnsureRevision}
     onUpdateRevision={props.onUpdateRevision}
-    onReviewRevision={props.onReviewRevision}
+    onPublishRevision={props.onPublishRevision}
     onSubmitRevision={props.onSubmitRevision}
     onRetireRevision={props.onRetireRevision}
     onSaveReady={registerChapterSave}
@@ -616,12 +615,12 @@ function ChapterRevisionEditor(props: {
   dockToolbar: boolean
   onEnsureRevision(heading: string, body: string): Promise<ChapterRevision | undefined>
   onUpdateRevision(revisionTaskId: string, heading: string, body: string, draftVersionId?: string): Promise<ChapterRevision>
-  onReviewRevision(revisionTaskId: string): Promise<ChapterRevision>
+  onPublishRevision(revision: ChapterRevision, draftVersionId: string): Promise<boolean>
   onSubmitRevision(input: Readonly<{ revisionTaskId: string; mode: "direct" | "reviewed"; forced: boolean; reviewId?: string }>): Promise<ChapterRevision>
   onRetireRevision(revisionTaskId: string): Promise<ChapterRevision>
   onSaveReady?: (handler: (() => Promise<void>) | undefined, available: boolean) => void
   onBeforeLeaveReady?: (handler: (() => Promise<void>) | undefined) => void
-  onAppendPersistedDraft?(input: Readonly<{ heading: string; body: string }>): Promise<RevisionDraftVersion | undefined>
+  onAppendPersistedDraft?(input: Readonly<{ revisionTaskId: string; heading: string; body: string }>): Promise<RevisionDraftVersion | undefined>
   onRestorePersistedDraft?(versionId: string): Promise<void>
 }): React.JSX.Element {
   const latestPersistedDraft = props.persistedDraftVersions?.find((version) => version.isLatest && version.source !== "baseline")
@@ -642,8 +641,9 @@ function ChapterRevisionEditor(props: {
     !props.chapterIsUnpublished && isChapterGraphSyncBlocking(props.revision) ? "committed" : "draft"
   ))
   const [busy, setBusy] = useState(false)
+  const [publishing, setPublishing] = useState(false)
   const [actionError, setActionError] = useState<string>()
-  const [reviewStage, setReviewStage] = useState<RevisionStage>(() => reviewStageFromRevision(props.revision))
+  const [selectedOfficialVersionId, setSelectedOfficialVersionId] = useState<string>()
   const [readingPreferences, updateReadingPreferences] = useChapterReadingPreferences()
   const [displayMode, setDisplayMode] = useState<DraftDisplayMode>(() => (
     resolveInitialDraftView({
@@ -697,8 +697,9 @@ function ChapterRevisionEditor(props: {
     : latestWorkingDraftId ?? draftOnlyVersions.at(-1)?.versionId)
     ?? draftVersions.at(-1)?.versionId
     ?? COMMITTED_DRAFT_VERSION_ID
-  const pickerSelectedId = pickerVersions.some((version) => version.versionId === selectedVersionId)
-    ? selectedVersionId
+  const paneSelection = pickerKind === "official" ? selectedOfficialVersionId : selectedVersionId
+  const pickerSelectedId = pickerVersions.some((version) => version.versionId === paneSelection)
+    ? paneSelection ?? latestVersionId
     : latestVersionId
 
   useEffect(() => {
@@ -739,7 +740,7 @@ function ChapterRevisionEditor(props: {
       props.persistedDraftVersions,
     )
     autosaveSnapshotRef.current = { heading: initialHeading, body: initialBody }
-    setPane(!props.chapterIsUnpublished && isChapterGraphSyncBlocking(props.revision) ? "committed" : "draft")
+    setSelectedOfficialVersionId(undefined)
     setLastSavedAtMs(props.revision?.updatedAtMs)
     setDraftSaveState("idle")
   }, [props.path, props.chapterIsUnpublished])
@@ -759,7 +760,7 @@ function ChapterRevisionEditor(props: {
     const existingSelection = nextVersions.find((version) => version.versionId === selectedVersionId)
     if (existingSelection !== undefined) {
       const locallyChanged = draft !== autosaveSnapshotRef.current.body || heading !== autosaveSnapshotRef.current.heading
-      if (!locallyChanged && displayMode === "edit") {
+      if (!locallyChanged && displayMode === "edit" && existingSelection.source !== "baseline") {
         setHeading(existingSelection.heading)
         setDraft(existingSelection.body)
         autosaveSnapshotRef.current = { heading: existingSelection.heading, body: existingSelection.body }
@@ -786,7 +787,6 @@ function ChapterRevisionEditor(props: {
 
   useEffect(() => {
     setRevision(props.revision)
-    setReviewStage(reviewStageFromRevision(props.revision))
     if (props.revision?.updatedAtMs !== undefined) {
       setLastSavedAtMs(props.revision.updatedAtMs)
     }
@@ -844,13 +844,14 @@ function ChapterRevisionEditor(props: {
     ensuringRevisionPromiseRef.current = operation
   }, [committedHeading, props.body, props.chapter, props.chapterIsUnpublished, props.onEnsureRevision, props.revision])
 
-  const changed = draft !== props.body || heading !== committedHeading
+  const draftDirty = draft !== autosaveSnapshotRef.current.body || heading !== autosaveSnapshotRef.current.heading
   const activeWordCount = countChapterCharacters(pane === "draft" ? draft : props.body)
   const graphSyncPending = isChapterGraphSyncBlocking(revision)
   useEffect(() => {
     if (graphSyncPending && !props.chapterIsUnpublished) setPane("committed")
   }, [graphSyncPending, props.chapterIsUnpublished])
   const revisionWritable = isChapterRevisionWritable(revision) && !graphSyncPending
+  const canStartNewRevision = revision?.status === "completed" && props.chapter !== undefined && !props.chapterIsUnpublished && !graphSyncPending
   const latestWorkingDraft = draftOnlyVersions.find((version) => version.versionId === latestWorkingDraftId)
   const selectedWorkingDraftId = draftOnlyVersions.some((version) => version.versionId === selectedVersionId)
     ? selectedVersionId
@@ -861,21 +862,20 @@ function ChapterRevisionEditor(props: {
     && !isCoveringDraft(latestWorkingDraft)
     && selectedVersionId === latestWorkingDraft.versionId
     && displayMode === "edit"
-  const revisionStatusHint = pane === "draft" && revisionWritable && !canReviseLatestDraft
-    ? displayMode === "view"
-      ? "历史草稿仅可查看，请返回最新版本后再审核或提交"
-      : "版本对比中，请返回编辑最新草稿后再审核或提交"
+  const revisionStatusHint = pane === "draft" && revisionWritable && displayMode !== "edit"
+    ? "请返回最新草稿后再保存或发布"
     : undefined
-  const canSaveSelectedDraft = pane === "draft"
-    && displayMode === "edit"
-    && revisionWritable
-    && !busy
-    && draftSaveState !== "saving"
-    && changed
-    && (latestWorkingDraft === undefined || selectedVersionId === latestWorkingDraft.versionId)
+  const editableDraft = canReviseLatestDraft || (pane === "draft" && revisionWritable
+    && displayMode === "edit" && latestWorkingDraft === undefined)
+  const canSaveSelectedDraft = editableDraft && !busy && draftDirty
+  const publishableVersion = props.persistedDraftVersions?.find((version) => version.isLatest
+    && version.source !== "baseline" && version.versionId === selectedVersionId
+    && version.revisionTaskId === revision?.revisionTaskId)
+  const canPublishDraft = canReviseLatestDraft && !busy && publishableVersion !== undefined
+    && draft.trim().length > 0
 
   useEffect(() => {
-    if (!revisionWritable || displayMode !== "edit" || selectedVersionId !== latestVersionId) return
+    if (!editableDraft || busy || selectedVersionId !== latestVersionId) return
     if (draft === autosaveSnapshotRef.current.body && heading === autosaveSnapshotRef.current.heading) return
 
     const requestId = autosaveRequestRef.current + 1
@@ -887,17 +887,20 @@ function ChapterRevisionEditor(props: {
         if (previous !== undefined) await previous.catch(() => undefined)
         if (autosaveRequestRef.current !== requestId) return
         try {
+          if (ensuringRevisionPromiseRef.current !== undefined) await ensuringRevisionPromiseRef.current
+          if (autosaveRequestRef.current !== requestId) return
           const current = revisionRef.current ?? await props.onEnsureRevision(committedHeading, props.body)
-          if (current === undefined) return
+          if (current === undefined) throw new Error("无法保存当前章节草稿")
           const next = await props.onUpdateRevision(current.revisionTaskId, heading, draft, selectedWorkingDraftId)
+          revisionRef.current = next
+          autosaveSnapshotRef.current = { heading, body: draft }
           if (autosaveRequestRef.current !== requestId) return
           setRevision(next)
           const savedAtMs = next.updatedAtMs ?? Date.now()
           setLastSavedAtMs(savedAtMs)
           setDraftSaveState("saved")
-          autosaveSnapshotRef.current = { heading, body: draft }
-          setDraftVersionChain((previous) => mergeDraftVersionContent(previous, latestVersionId, {
-            heading,
+          if (selectedWorkingDraftId !== undefined) setDraftVersionChain((previous) => mergeDraftVersionContent(previous, selectedWorkingDraftId, {
+            heading: next.heading,
             body: draft,
             updatedAtMs: savedAtMs,
           }))
@@ -914,41 +917,38 @@ function ChapterRevisionEditor(props: {
       window.clearTimeout(timer)
       if (autosaveRequestRef.current === requestId) autosaveRequestRef.current += 1
     }
-  }, [
-    committedHeading,
-    displayMode,
-    draft,
-    heading,
-    latestVersionId,
-    props.body,
-    revisionWritable,
-    selectedWorkingDraftId,
-    selectedVersionId,
-  ])
+  }, [busy, committedHeading, draft, editableDraft, heading, latestVersionId, props.body, selectedWorkingDraftId, selectedVersionId])
 
-  const persistDraft = async (): Promise<ChapterRevision> => {
-    if (revision !== undefined && !isChapterRevisionWritable(revision)) return revision
-    const current = revision ?? await props.onEnsureRevision(committedHeading, props.body)
-    if (current === undefined) throw new Error("无法创建章节修订草稿")
-    const next = !changed ? current : await props.onUpdateRevision(current.revisionTaskId, heading, draft, selectedWorkingDraftId)
-    setRevision(next)
-    return next
+  const persistCurrentDraft = async (): Promise<ChapterRevision | undefined> => {
+    if (ensuringRevisionPromiseRef.current !== undefined) await ensuringRevisionPromiseRef.current
+    if (autosaveInFlightRef.current !== undefined) await autosaveInFlightRef.current
+    if (draft === autosaveSnapshotRef.current.body && heading === autosaveSnapshotRef.current.heading) return revisionRef.current
+    if (!editableDraft) throw new Error("只能保存当前可编辑的最新草稿")
+    autosaveRequestRef.current += 1
+    setDraftSaveState("saving")
+    try {
+      const current = revisionRef.current ?? await props.onEnsureRevision(committedHeading, props.body)
+      if (current === undefined) throw new Error("无法保存当前章节草稿")
+      const next = await props.onUpdateRevision(current.revisionTaskId, heading, draft, selectedWorkingDraftId)
+      revisionRef.current = next
+      autosaveSnapshotRef.current = { heading, body: draft }
+      setRevision(next)
+      setLastSavedAtMs(next.updatedAtMs)
+      setDraftSaveState("saved")
+      if (selectedWorkingDraftId !== undefined) setDraftVersionChain((previous) => mergeDraftVersionContent(previous, selectedWorkingDraftId, {
+        heading: next.heading, body: draft, updatedAtMs: next.updatedAtMs,
+      }))
+      return next
+    } catch (error) {
+      setDraftSaveState("error")
+      throw error
+    }
   }
 
   beforeLeaveHandlerRef.current = async (): Promise<void> => {
-    if (ensuringRevisionPromiseRef.current !== undefined) await ensuringRevisionPromiseRef.current
-    if (autosaveInFlightRef.current !== undefined) await autosaveInFlightRef.current
     if (pane !== "draft" || displayMode !== "edit") return
-    if (draft === autosaveSnapshotRef.current.body && heading === autosaveSnapshotRef.current.heading) return
-    if (busy || !revisionWritable) throw new Error("草稿正在处理，请稍后再切换")
-    autosaveRequestRef.current += 1
-    const current = revisionRef.current ?? await props.onEnsureRevision(committedHeading, props.body)
-    if (current === undefined) throw new Error("无法保存当前章节草稿")
-    const next = await props.onUpdateRevision(current.revisionTaskId, heading, draft, selectedWorkingDraftId)
-    setRevision(next)
-    autosaveSnapshotRef.current = { heading, body: draft }
-    setLastSavedAtMs(next.updatedAtMs)
-    setDraftSaveState("saved")
+    if (busy && draftDirty) throw new Error("草稿正在处理，请稍后再切换")
+    if (!busy) await persistCurrentDraft()
   }
   const flushBeforeLeave = useCallback((): Promise<void> => {
     if (beforeLeaveInFlightRef.current !== undefined) return beforeLeaveInFlightRef.current
@@ -965,7 +965,7 @@ function ChapterRevisionEditor(props: {
   }, [flushBeforeLeave, props.onBeforeLeaveReady])
 
   const createNewDraftVersion = async (): Promise<void> => {
-    if (busy || !revisionWritable || displayMode === "diff") return
+    if (busy || (!revisionWritable && !canStartNewRevision) || displayMode === "diff") return
     autosaveRequestRef.current += 1
     const sourceVersion = draftVersions.find((version) => version.versionId === pickerSelectedId)
       ?? draftOnlyVersions.at(-1)
@@ -976,11 +976,15 @@ function ChapterRevisionEditor(props: {
     setBusy(true)
     setActionError(undefined)
     try {
-      const current = await persistDraft()
+      const current = canStartNewRevision
+        ? await props.onEnsureRevision(committedHeading, props.body)
+        : (displayMode === "edit" ? await persistCurrentDraft() : revisionRef.current)
+          ?? await props.onEnsureRevision(committedHeading, props.body)
+      if (current === undefined) throw new Error("无法创建章节修订草稿")
       const savedAtMs = current.updatedAtMs ?? Date.now()
       let persistedVersion: RevisionDraftVersion | undefined
       if (props.onAppendPersistedDraft !== undefined) {
-        persistedVersion = await props.onAppendPersistedDraft({ heading: nextHeading, body: nextBody })
+        persistedVersion = await props.onAppendPersistedDraft({ revisionTaskId: current.revisionTaskId, heading: nextHeading, body: nextBody })
         if (persistedVersion !== undefined) {
           const persistedPrototype = fromPersistedDraftVersions([persistedVersion])[0]
           if (persistedPrototype !== undefined) {
@@ -1000,9 +1004,13 @@ function ChapterRevisionEditor(props: {
         setDraftVersionChain(nextChain)
         setSelectedVersionId(nextLatestId)
       }
+      const workingHeading = persistedVersion?.heading ?? nextHeading
+      const workingBody = persistedVersion?.body ?? nextBody
+      setHeading(workingHeading)
+      setDraft(workingBody)
       setDisplayMode("edit")
       setPane("draft")
-      autosaveSnapshotRef.current = { heading: nextHeading, body: nextBody }
+      autosaveSnapshotRef.current = { heading: workingHeading, body: workingBody }
       setLastSavedAtMs(persistedVersion?.createdAtMs ?? savedAtMs)
       setDraftSaveState("saved")
     } catch (error) {
@@ -1013,7 +1021,23 @@ function ChapterRevisionEditor(props: {
     }
   }
 
-  saveDraftHandlerRef.current = createNewDraftVersion
+  const runAfterSavingDraft = async (action: () => void | Promise<void>): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    setActionError(undefined)
+    try {
+      await flushBeforeLeave()
+      await action()
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  saveDraftHandlerRef.current = async () => {
+    if (canSaveSelectedDraft) await runAfterSavingDraft(() => {})
+  }
   const invokeSaveDraft = useCallback((): Promise<void> => (
     saveDraftHandlerRef.current?.() ?? Promise.resolve()
   ), [])
@@ -1024,41 +1048,25 @@ function ChapterRevisionEditor(props: {
     return () => { props.onSaveReady?.(undefined, false) }
   }, [canSaveSelectedDraft, invokeSaveDraft, props.onSaveReady])
 
-  const review = async (): Promise<void> => {
-    if (busy || graphSyncPending || !canReviseLatestDraft) return
-    setBusy(true)
-    setActionError(undefined)
-    setReviewStage("reviewing")
-    try {
-      const current = await persistDraft()
-      setRevision(await props.onReviewRevision(current.revisionTaskId))
-      setReviewStage("reviewed")
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error))
-      setReviewStage("idle")
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const submit = async (mode: "direct" | "reviewed"): Promise<void> => {
-    if (busy || graphSyncPending || !canReviseLatestDraft) return
+  const publish = async (): Promise<void> => {
+    if (!canPublishDraft || revision === undefined || publishableVersion === undefined) return
+    const label = publishableVersion.label
+    const target = heading.trim() || revision.heading
+    if (!window.confirm(`将「${target}」的草稿（${label}）发布为正文？确认后会保存当前编辑，并进行审核和章节入库。`)) return
+    setPublishing(true)
     setBusy(true)
     setActionError(undefined)
     try {
-      const current = await persistDraft()
-      const next = await props.onSubmitRevision({
-        revisionTaskId: current.revisionTaskId,
-        mode,
-        forced: mode === "direct",
-        ...(mode === "reviewed" && current.review !== undefined ? { reviewId: current.review.reviewId } : {}),
-      })
-      setRevision(next)
-      setReviewStage("submitted")
-      if (!props.chapterIsUnpublished || next.status === "completed") setPane("committed")
+      const current = await persistCurrentDraft()
+      if (current === undefined) throw new Error("未找到当前章节的草稿")
+      if (await props.onPublishRevision(current, publishableVersion.versionId)) {
+        setSelectedOfficialVersionId(undefined)
+        setPane("committed")
+      }
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error))
     } finally {
+      setPublishing(false)
       setBusy(false)
     }
   }
@@ -1076,7 +1084,6 @@ function ChapterRevisionEditor(props: {
         ...(mode === "reviewed" && revision.review !== undefined ? { reviewId: revision.review.reviewId } : {}),
       })
       setRevision(next)
-      setReviewStage("submitted")
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error))
     } finally {
@@ -1101,14 +1108,8 @@ function ChapterRevisionEditor(props: {
     paneLabel={graphSyncPending || pane === "committed" ? "正文" : "草稿"}
     wordCount={graphSyncPending || pane === "committed" ? countChapterCharacters(props.body) : activeWordCount}
     onReadingChange={updateReadingPreferences}
-    showActions={canReviseLatestDraft}
     statusHint={revisionStatusHint}
-    stage={reviewStage}
-    changed={changed}
-    busy={busy}
     error={actionError}
-    onReview={() => { void review(); }}
-    onReviewedSubmit={() => { void submit("reviewed"); }}
   />
   const revisionErrorBanner = props.dockToolbar && actionError !== undefined
     ? <div className="chapter-revision-error" role="alert">{actionError}</div>
@@ -1124,7 +1125,6 @@ function ChapterRevisionEditor(props: {
         setHeading(version.heading)
         setDraft(version.body)
         setPane("draft")
-        setReviewStage("idle")
         setDisplayMode("edit")
         return
       }
@@ -1135,7 +1135,6 @@ function ChapterRevisionEditor(props: {
       setHeading(version.heading)
       setDraft(version.body)
       setPane("draft")
-      setReviewStage("idle")
       setSelectedVersionId(version.versionId)
       setDisplayMode("edit")
     } catch (error) {
@@ -1148,15 +1147,21 @@ function ChapterRevisionEditor(props: {
   const selectDraftVersion = (versionId: string): void => {
     const version = draftVersions.find((item) => item.versionId === versionId)
     if (version === undefined) return
-    setSelectedVersionId(versionId)
-    if (pane === "committed") return
-    const nextMode = draftDisplayModeForSelection(draftOnlyVersions, versionId)
-    setDisplayMode(nextMode)
-    if (nextMode === "edit") {
-      setHeading(version.heading)
-      setDraft(version.body)
-      autosaveSnapshotRef.current = { heading: version.heading, body: version.body }
+    if (pane === "committed") {
+      setSelectedOfficialVersionId(versionId)
+      return
     }
+    if (versionId === selectedVersionId) return
+    void runAfterSavingDraft(() => {
+      setSelectedVersionId(versionId)
+      const nextMode = draftDisplayModeForSelection(draftOnlyVersions, versionId)
+      setDisplayMode(nextMode)
+      if (nextMode === "edit") {
+        setHeading(version.heading)
+        setDraft(version.body)
+        autosaveSnapshotRef.current = { heading: version.heading, body: version.body }
+      }
+    })
   }
 
   const enterDiffMode = (): void => {
@@ -1178,7 +1183,7 @@ function ChapterRevisionEditor(props: {
   const officialView = officialVersions.find((version) => version.versionId === pickerSelectedId)
     ?? officialVersions.find((version) => version.isCurrentOfficial === true)
     ?? officialVersions.at(-1)
-  const committedBodyText = officialView?.body ?? props.body
+  const committedBodyText = props.chapterIsUnpublished ? "" : officialView?.body ?? props.body
 
   const versionsPanel = <ChapterDraftVersionsPrototype
     versions={pickerVersions}
@@ -1187,14 +1192,15 @@ function ChapterRevisionEditor(props: {
     displayMode={displayMode}
     busy={busy}
     mutable={revisionWritable}
+    canStartNewRevision={canStartNewRevision}
     kind={pickerKind}
-    showRevisionActions={canReviseLatestDraft}
-    revisionStage={reviewStage}
-    draftChanged={changed}
-    onReview={() => { void review(); }}
-    onReviewedSubmit={() => { void submit("reviewed"); }}
+    canSaveDraft={canSaveSelectedDraft}
+    canPublishDraft={canPublishDraft}
+    publishing={publishing}
+    onSaveDraft={() => { void invokeSaveDraft() }}
+    onPublishDraft={() => { void publish() }}
     onSelectVersion={selectDraftVersion}
-    onEnterDiff={enterDiffMode}
+    onEnterDiff={() => { void runAfterSavingDraft(enterDiffMode) }}
     onReturnEdit={() => {
       setSelectedVersionId(latestVersionId)
       setDisplayMode(draftDisplayModeForSelection(draftOnlyVersions, latestVersionId))
@@ -1247,48 +1253,35 @@ function ChapterRevisionEditor(props: {
       <div className="chapter-reader-topline">
         <span className={`mode-pill chapter-status-${pane}`}>
           {pane === "draft" ? <Sparkles size={12} /> : <BookOpenText size={12} />}
-          {pane === "draft" ? "章节草稿" : "已提交章节"}
+          {pane === "draft" ? "章节草稿" : props.chapterIsUnpublished ? "尚未发布" : "已提交章节"}
         </span>
         {versionsPanel !== null
           ? <div className="chapter-draft-versions-inline" data-testid="chapter-draft-versions-host">{versionsPanel}</div>
           : null}
         <div className="chapter-document-switch" data-testid="chapter-document-switch" role="tablist" aria-label="章节文档视图">
-          {props.chapterIsUnpublished ? null : <button
-            type="button"
-            role="tab"
-            className={pane === "committed" ? "active" : ""}
-            aria-selected={pane === "committed"}
-            data-testid="chapter-document-committed"
-            onClick={() => {
-              setPane("committed")
-              if (!officialVersions.some((version) => version.versionId === selectedVersionId)) {
-                const current = officialVersions.find((version) => version.isCurrentOfficial === true)
-                  ?? officialVersions.at(-1)
-                if (current !== undefined) setSelectedVersionId(current.versionId)
-              }
-            }}
-          >
-            正文
-          </button>}
           <button
             type="button"
             role="tab"
             className={pane === "draft" ? "active" : ""}
             aria-selected={pane === "draft"}
             data-testid="chapter-document-draft"
-            onClick={() => {
-              setPane("draft")
-              const preferredId = preferredWorkingDraftId(draftOnlyVersions)
-              if (preferredId === undefined) return
-              const preferred = draftOnlyVersions.find((version) => version.versionId === preferredId)
-              if (preferred === undefined) return
-              setSelectedVersionId(preferred.versionId)
-              const nextMode = draftDisplayModeForSelection(draftOnlyVersions, preferred.versionId)
-              setDisplayMode(nextMode)
-              if (nextMode === "edit") setDraft(preferred.body)
-            }}
+            disabled={busy}
+            onClick={() => { setPane("draft") }}
           >
             草稿
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className={pane === "committed" ? "active" : ""}
+            aria-selected={pane === "committed"}
+            data-testid="chapter-document-committed"
+            disabled={busy}
+            onClick={() => {
+              if (pane !== "committed") void runAfterSavingDraft(() => { setPane("committed") })
+            }}
+          >
+            正文
           </button>
         </div>
         {graphSyncAction}
@@ -1312,7 +1305,7 @@ function ChapterRevisionEditor(props: {
               }}
             >
               {committedBodyText.length === 0
-                ? <p className="empty-paragraph">当前章节没有正文内容。</p>
+                ? <p className="empty-paragraph">{props.chapterIsUnpublished ? "本章尚未发布正文。" : "当前章节没有正文内容。"}</p>
                 : committedBodyText.split(/\n{2,}/u).map((paragraph, index) => (
                   <p key={`${String(index)}-${paragraph.slice(0, 12)}`}>{paragraph}</p>
                 ))}
@@ -1347,10 +1340,9 @@ function ChapterRevisionEditor(props: {
                               placeholder="章节标题"
                               value={displayMode === "view" ? (viewingVersion?.heading ?? heading) : heading}
                               maxLength={180}
-                              readOnly={displayMode === "view"}
+                              readOnly={!editableDraft || busy}
                               onChange={(event) => {
                                 setHeading(event.target.value)
-                                if (reviewStage === "reviewed") setReviewStage("idle")
                               }}
                             />
                           </label>
@@ -1363,11 +1355,8 @@ function ChapterRevisionEditor(props: {
                           <input
                             value={displayMode === "view" ? (viewingVersion?.heading ?? heading) : heading}
                             maxLength={180}
-                            readOnly={displayMode === "view"}
-                            onChange={(event) => {
-                              setHeading(event.target.value)
-                              if (reviewStage === "reviewed") setReviewStage("idle")
-                            }}
+                            readOnly={!editableDraft || busy}
+                            onChange={(event) => { setHeading(event.target.value) }}
                           />
                         </label>
                         {embeddedReadingToolbar}
@@ -1378,9 +1367,8 @@ function ChapterRevisionEditor(props: {
                     theme={WORLDSEED_EDITOR_THEME}
                     value={displayMode === "view" ? (viewingVersion?.body ?? draft) : draft}
                     onChange={(value: string | undefined) => {
-                      if (displayMode === "view") return
+                      if (!editableDraft || busy) return
                       setDraft(value ?? "")
-                      if (reviewStage === "reviewed") setReviewStage("idle")
                     }}
                     beforeMount={(monaco) => { ensureWorldseedEditorTheme(monaco); }}
                     onMount={(editorInstance, monaco) => {
@@ -1405,7 +1393,7 @@ function ChapterRevisionEditor(props: {
                       }
                     }}
                     options={{
-                      readOnly: displayMode === "view",
+                      readOnly: !editableDraft || busy,
                       minimap: { enabled: false },
                       fontSize: readingPreferences.fontSize,
                       lineHeight: Math.round(readingPreferences.fontSize * 1.65),
@@ -1436,10 +1424,9 @@ function ChapterRevisionEditor(props: {
                 </div>
               </>}
         </div>}
-    {revisionErrorBanner}
     {editorStatusBar}
     {toolbar}
-    {pane === "draft" && reviewStage === "reviewed" && canReviseLatestDraft
+    {pane === "draft" && revision?.status === "ready_to_submit" && revision.review !== undefined && canReviseLatestDraft && !draftDirty && !publishing
       ? <ChapterReviewResults
           issues={(revision?.review?.issues ?? []).map(toRevisionIssue)}
           recommendation={revision?.review?.recommendation}
@@ -1533,13 +1520,6 @@ function resolveDraftBody(
   if (latestPersisted !== undefined) return latestPersisted.body
   if (revisionContent !== undefined && revisionContent.length > 0) return revisionContent
   return body
-}
-
-function reviewStageFromRevision(revision: ChapterRevision | undefined): RevisionStage {
-  if (revision === undefined) return "idle"
-  if (revision.status === "ready_to_submit" && revision.review !== undefined) return "reviewed"
-  if (revision.decision === "submit") return "submitted"
-  return "idle"
 }
 
 function countChapterCharacters(text: string): number {

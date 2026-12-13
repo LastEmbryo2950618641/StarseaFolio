@@ -5,6 +5,7 @@ import { listPlatformSkills, synopsisDiscussArtifactSchema } from "@starseafolio
 import {
   executeSynopsisTool,
   hasVisibleToolDescription,
+  isSynopsisToolAvailable,
   synopsisToolCatalog,
   type SynopsisToolContext,
   type SynopsisToolRequest,
@@ -112,6 +113,12 @@ function setup() {
       truncated: false,
       byteLength: input.markdown.length,
     })),
+    writeGoalProgress: vi.fn(async (input) => ({
+      created: input.proposals.length,
+      approved: input.proposals.length,
+      pending: 0,
+      failed: 0,
+    })),
     loadSkill: vi.fn(async (input) => ({
       skillId: input.skillId,
       name: input.skillId,
@@ -169,6 +176,8 @@ describe("synopsis workflow progressive disclosure", () => {
     expect(catalog).toContain("bash")
     expect(catalog).toContain("todo_write")
     expect(catalog).toContain("memory_write")
+    expect(catalog).toContain("goal_progress")
+    expect(catalog).toContain("推演目标进展")
     expect(catalog).toContain("load_skill")
     expect(catalog).toContain("rename_chapter")
     expect(catalog).not.toContain("update_work_metadata")
@@ -489,6 +498,43 @@ describe("synopsis workflow progressive disclosure", () => {
         target: "topic",
       },
     })
+  })
+
+  it("opens goal_progress only when the host supplies the goal callback", () => {
+    const { callbacks } = setup()
+    expect(isSynopsisToolAvailable("goal_progress", callbacks)).toBe(true)
+    expect(isSynopsisToolAvailable("goal_progress", {})).toBe(false)
+  })
+
+  it("describes and invokes goal_progress with validated proposals", async () => {
+    const { execute, callbacks, describeTool } = setup()
+    const described = await describeTool("goal_progress")
+    expect(described.status).toBe("described")
+    const goalId = randomUUID()
+    const proposals = [{
+      payload: { kind: "set_chapter_progress", goalId, chapterSequence: 7, summary: "本章埋下信件伏笔" },
+      reason: "本章焦点",
+    }]
+    expect(await execute({
+      name: "goal_progress",
+      action: "invoke",
+      arguments: JSON.stringify({ proposals }),
+    })).toMatchObject({ status: "goal_progress_submitted", result: { created: 1, approved: 1 } })
+    expect(callbacks.writeGoalProgress).toHaveBeenCalledWith({ ...context, proposals })
+  })
+
+  it("rejects malformed goal_progress proposals before calling the callback", async () => {
+    const { execute, callbacks, describeTool } = setup()
+    await describeTool("goal_progress")
+    const result = await execute({
+      name: "goal_progress",
+      action: "invoke",
+      arguments: JSON.stringify({
+        proposals: [{ payload: { kind: "set_chapter_progress", goalId: "not-a-uuid", chapterSequence: 7, summary: "x" } }],
+      }),
+    })
+    expect(result.status).toBe("error")
+    expect(callbacks.writeGoalProgress).not.toHaveBeenCalled()
   })
 
   it("invokes todo_write without a prior describe", async () => {

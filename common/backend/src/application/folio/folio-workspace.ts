@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import {
   emptyFolioUiState,
   folioActionSchema,
@@ -88,8 +88,9 @@ export class FolioWorkspace {
       .map((name) => join(folioDir(this.workspaceRoot), "actions", name))
   }
 
-  public async claimNextAction(): Promise<FolioAction | undefined> {
-    const [path] = await this.listPendingActionPaths()
+  public async claimNextAction(actionId?: string): Promise<FolioAction | undefined> {
+    const pending = await this.listPendingActionPaths()
+    const path = actionId === undefined ? pending[0] : pending.find((item) => basename(item) === `${actionId}.json`)
     if (path === undefined) return undefined
     const raw = await readFile(path, "utf8")
     const action = folioActionSchema.parse(JSON.parse(raw))

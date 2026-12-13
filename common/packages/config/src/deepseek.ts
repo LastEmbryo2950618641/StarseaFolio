@@ -16,6 +16,7 @@ export const deepSeekRuntimeConfigSchema = z.object({
   apiProtocol: z.enum(["openai_chat_completions", "openai_responses", "anthropic_messages"]),
   apiKeyRef: z.string().min(1),
   contextWindowTokens: z.number().int().positive(),
+  maxOutputTokens: z.number().int().positive(),
   proxyUrl: z.url().refine((url) => url.startsWith("http://") || url.startsWith("https://"), {
     message: "proxyUrl must use HTTP or HTTPS",
   }).optional(),
@@ -37,6 +38,7 @@ export const defaultDeepSeekRuntimeConfig = Object.freeze({
   apiProtocol: "openai_chat_completions",
   apiKeyRef: "deepseek-api-key",
   contextWindowTokens: 1_000_000,
+  maxOutputTokens: 65_536,
   timeoutMs: defaultNetworkSettings.requestTimeoutMs,
   maxAttempts: defaultNetworkSettings.maxAttempts,
   maxSchemaRepairAttempts: 2,
@@ -59,6 +61,7 @@ export function deepSeekRuntimeConfigFromEnvironment(
     ...defaultDeepSeekRuntimeConfig,
     baseUrl: values.WORLDSEED_DEEPSEEK_BASE_URL ?? defaultDeepSeekRuntimeConfig.baseUrl,
     model: values.WORLDSEED_DEEPSEEK_MODEL ?? defaultDeepSeekRuntimeConfig.model,
+    maxOutputTokens: environmentInteger(values.WORLDSEED_DEEPSEEK_MAX_OUTPUT_TOKENS, defaultDeepSeekRuntimeConfig.maxOutputTokens),
     proxyUrl: optionalEnvironmentValue(values.WORLDSEED_DEEPSEEK_PROXY_URL),
     timeoutMs: environmentInteger(values.WORLDSEED_DEEPSEEK_TIMEOUT_MS, defaultDeepSeekRuntimeConfig.timeoutMs),
     maxAttempts: environmentInteger(values.WORLDSEED_DEEPSEEK_MAX_ATTEMPTS, defaultDeepSeekRuntimeConfig.maxAttempts),

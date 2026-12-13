@@ -987,7 +987,7 @@ async function demoInvoke(method: BackendMethod, payload: unknown): Promise<unkn
     case "model.profiles.read":
       return {
         profiles: [
-          { id: "deepseek", name: "DeepSeek", baseUrl: "https://api.deepseek.com", model: "deepseek-chat", credentialRef: "model-profile:deepseek", apiProtocol: "openai_chat_completions", contextWindowTokens: 1_000_000, apiKey: "", hasApiKey: false, thinkingModeEnabled: true, reasoningEffort: "high", jsonModeEnabled: true, disableResponseStorage: true, serviceTier: "auto" },
+          { id: "deepseek", name: "DeepSeek", baseUrl: "https://api.deepseek.com", model: "deepseek-chat", credentialRef: "model-profile:deepseek", apiProtocol: "openai_chat_completions", contextWindowTokens: 1_000_000, maxOutputTokens: 65_536, apiKey: "", hasApiKey: false, thinkingModeEnabled: true, reasoningEffort: "high", jsonModeEnabled: true, disableResponseStorage: true, serviceTier: "auto" },
         ],
         activeProfileId: "deepseek",
       }

@@ -4,17 +4,20 @@ import { FakeAiModelAdapter } from "../../src/infrastructure/models/fake-ai-mode
 
 // Only the provider's replies are scripted. Pi serializes the requests, runs the actual
 // Worldseed tools and schedules every subsequent model turn. Nothing here writes a file.
-export function piAuthorFixture(respond: FauxResponseFactory, options?: {
+export function piAuthorFixture(respond: FauxResponseFactory, settings?: {
   contextWindow: number
-  compressContext: NonNullable<AIModelPort["compressContext"]>
+  compressContext?: NonNullable<AIModelPort["compressContext"]>
+  /** Observes the output ceiling each provider request is sent with. */
+  onRequest?: (maxTokens: number | undefined) => void
 }): AIModelPort {
-  const provider = createFauxCore({ tokensPerSecond: 0, ...(options ? { models: [{ id: "faux-creative", contextWindow: options.contextWindow }] } : {}) })
+  const provider = createFauxCore({ tokensPerSecond: 0, ...(settings ? { models: [{ id: "faux-creative", contextWindow: settings.contextWindow }] } : {}) })
   const business = new FakeAiModelAdapter()
   return {
     info: business.info,
-    ...(options ? { compressContext: options.compressContext } : {}),
+    ...(settings?.compressContext === undefined ? {} : { compressContext: settings.compressContext }),
     authorModel: { model: provider.getModel(), thinkingLevel: "off", streamFn(model, context, options) {
       provider.appendResponses([respond])
+      settings?.onRequest?.(options?.maxTokens)
       return provider.streamSimple(model, context, options)
     } },
     async classifyDiscussTurn() { throw new Error("Ordinary author turn unexpectedly called the classifier") },

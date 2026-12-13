@@ -62,6 +62,7 @@ type DesktopModelProfile = Readonly<{
   credentialRef: string
   apiProtocol: "openai_chat_completions" | "openai_responses" | "anthropic_messages"
   contextWindowTokens: number
+  maxOutputTokens: number
   apiKey: string
   hasApiKey: boolean
   thinkingModeEnabled: boolean
@@ -129,6 +130,7 @@ async function asDesktopProfiles(raw: Readonly<{
           ? "anthropic_messages" as const
           : "openai_chat_completions" as const,
       contextWindowTokens: typeof profile.contextWindowTokens === "number" ? profile.contextWindowTokens : 1_000_000,
+      maxOutputTokens: typeof profile.maxOutputTokens === "number" ? profile.maxOutputTokens : 16_384,
       apiKey: "",
       hasApiKey: Boolean((await credentials.get(credentialRef))?.trim()),
       thinkingModeEnabled: profile.thinkingModeEnabled !== false,

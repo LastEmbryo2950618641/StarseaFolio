@@ -558,10 +558,14 @@ export class BackendFacade {
       case "chapter.updateRevision": {
         const payload = chapterUpdateRevisionPayloadSchema.parse(request.payload)
         const runtime = await this.container.getRuntime(payload.projectId, payload.workspaceRootRef)
+        const revisions = runtime.createChapterRevisionService()
         if (payload.draftVersionId !== undefined) {
-          return runtime.createChapterRevisionService().updateDraftVersion(payload.revisionTaskId, payload.draftVersionId, payload.heading, payload.body)
+          return revisions.updateDraftVersion(payload.revisionTaskId, payload.draftVersionId, payload.heading, payload.body)
         }
-        return runtime.createChapterRevisionService().update(payload.revisionTaskId, payload.heading, payload.body)
+        if (payload.createWorkingDraft === true) {
+          return revisions.saveFirstWorkingDraft(payload.revisionTaskId, payload.heading, payload.body)
+        }
+        return revisions.update(payload.revisionTaskId, payload.heading, payload.body)
       }
       case "chapter.reviewRevision": {
         const payload = chapterReviewRevisionPayloadSchema.parse(request.payload)
@@ -1064,7 +1068,7 @@ export class BackendFacade {
           name: payload.name,
           input: payload.input,
           drain: payload.drain,
-          ...(payload.model === undefined ? {} : { model: this.resolveModel(payload.model) }),
+          ...(payload.model === undefined && payload.name !== "publish.confirm" ? {} : { model: this.resolveModel(payload.model) }),
         })
       }
       case "folio.action.drain": {
@@ -2082,6 +2086,7 @@ function toDeepSeekModelSelection(selection: ModelSelection): import("../infrast
     apiKey: requireResolvedApiKey(selection.apiKey),
     apiProtocol: selection.apiProtocol,
     contextWindowTokens: selection.contextWindowTokens,
+    maxOutputTokens: selection.maxOutputTokens,
     thinkingModeEnabled: selection.thinkingModeEnabled,
     reasoningEffort: selection.reasoningEffort,
     jsonModeEnabled: selection.jsonModeEnabled,

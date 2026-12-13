@@ -31,6 +31,14 @@ export const VOLUME_LIFECYCLE_LABELS: Readonly<Record<VolumeLifecyclePhase, stri
 /** Existing volume plan has no subplot cap; the project cap is a UI/gate constant. */
 export const VOLUME_SUBPLOT_LIMIT = 6
 
+/**
+ * Stages before the volume may be written. Everything in them is driven by the creation-desk
+ * wizard, so an author's own message there is a wizard step rather than free chat.
+ */
+export function isVolumeColdStartPhase(phase: VolumeLifecyclePhase): boolean {
+  return phase !== "writing" && phase !== "volume_end" && phase !== "revision"
+}
+
 export const volumeLifecycleStageSchema = z.object({
   phase: volumeLifecyclePhaseSchema,
   label: z.string().min(1),

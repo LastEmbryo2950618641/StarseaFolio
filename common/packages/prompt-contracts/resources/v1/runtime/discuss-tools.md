@@ -96,6 +96,10 @@
 
 【memory_write】Codex 风格跨回合 Agent 记忆。索引 MEMORY.md 启动时注入（前 200 行/25KB）；详情写主题文件。何时写：用户说「记住…」、确认纠错/偏好、或开放约定需跨会话保留时。target=index：替换 世界推演规则/Agent记忆/MEMORY.md（保持精炼索引+指向主题文件的链接）。target=topic：替换同目录下某 .md（filename 仅单层文件名）；索引里用一行摘要+路径引用。勿把整章设定/正文塞进记忆；设定权威仍在设定集。Plan 模式也可用本工具。
 
+## goal-progress-guide
+
+【goal_progress】提交推演目标提案。在本轮讨论形成具体伏笔、高潮或叙事目标时主动调用，逐条提交 create（新增目标）或 set_chapter_progress（为已有目标填写本章预期进展）。沿用 activeGoals 中的 goalId，本章进展的 chapterSequence 用当前焦点章号，summary 记录实际事件；采纳后记为 planned。提案按项目设置自动采纳或留在创作台待作者采纳，采纳前不要说目标已写入。目标与本章无关或没有形成具体内容时不要提交空提案。
+
 ## load-skill-guide
 
 【load_skill】`describe` 查看技能目录和参数，`invoke` 指定 `skillId` 读取对应技能的 Markdown 正文。本轮已有同一技能的成功回执时直接复用。只讨论剧情、读取资料或复用有效材料时无需加载写改技能。描写场面卡仍通过 `request_read`（`sourceKinds: ["rule"]`）按需读取。
@@ -215,6 +219,14 @@
 ## memory-write-scenario
 
 用户要求记住偏好/纠错/约定，或需把稳定工作记忆落到 世界推演规则/Agent记忆/。
+
+## goal-progress-definition
+
+提交当前章的推演目标提案：新增目标，或为已有目标填写本章预期进展。提案按项目设置自动采纳或留在创作台待作者采纳；不要宣称未经采纳的提案已写入。
+
+## goal-progress-scenario
+
+当前章涉及伏笔、高潮或其他叙事目标，需要把它们写入目标库或填写本章进展。对本轮讨论涉及的每条相关目标主动提交，不要等作者逐条要求；只需讨论或目标与本章无关时不提交。
 
 ## load-skill-definition
 
@@ -403,6 +415,10 @@ string (required；整文件替换内容)
 ## memory-write-parameter-filename
 
 string (target=topic 时必填；如 preferences.md，落在 世界推演规则/Agent记忆/)
+
+## goal-progress-parameter-proposals
+
+Array<{ payload: GoalProposalPayload, reason?: string }> (required，1–30 条)。payload 的 kind 用 "create" 新增目标（content 必填，可带 narrativeKind=general|foreshadow|climax、scale=short|medium|long 及起势章/兑现章），或用 "set_chapter_progress" 填写本章进展（goalId、chapterSequence、summary 必填；采纳后记为 planned，summary 写在 summary 字段）。沿用现有目标的 goalId，不确定兑现章可暂不填。status 由采纳流程决定，不要在 payload 里提交 status。
 
 ## load-skill-parameter-skill-id
 

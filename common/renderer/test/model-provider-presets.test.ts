@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import {
   API_PROTOCOL_OPTIONS,
+  MAX_OUTPUT_TOKENS_OPTIONS,
   OPENAI_WIRE_STYLE_OPTIONS,
   PROTOCOL_FAMILY_OPTIONS,
   apiProtocolFromFamily,
@@ -73,5 +74,15 @@ describe("model provider presets", () => {
       hasApiKey: false,
       apiKey: "",
     })
+  })
+
+  it("gives each vendor a different output-token default and offers common values", () => {
+    expect(createProfileFromPreset("deepseek").maxOutputTokens).toBe(65_536)
+    expect(createProfileFromPreset("openai").maxOutputTokens).toBe(32_768)
+    expect(createProfileFromPreset("anthropic").maxOutputTokens).toBe(8_192)
+    expect(createProfileFromPreset("zhipu").maxOutputTokens).toBe(8_192)
+    expect(createProfileFromPreset("custom").maxOutputTokens).toBe(16_384)
+    expect(new Set(MODEL_PROVIDER_PRESETS.map((item) => item.defaults.maxOutputTokens)).size).toBeGreaterThan(1)
+    expect(MAX_OUTPUT_TOKENS_OPTIONS.map((item) => item.value)).toEqual([8_192, 16_384, 32_768, 65_536, 131_072])
   })
 })

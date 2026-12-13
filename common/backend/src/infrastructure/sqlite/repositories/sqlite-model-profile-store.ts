@@ -7,7 +7,7 @@ import type { RegistryDatabase } from "../database-types.js"
 import { runtimeLog } from "../../diagnostics/index.js"
 
 const defaultProfiles = Object.freeze([
-  { id: "deepseek", name: "DeepSeek", baseUrl: "https://api.deepseek.com", model: "deepseek-chat", credentialRef: "model-profile:deepseek", apiProtocol: "openai_chat_completions", contextWindowTokens: 1_000_000, thinkingModeEnabled: true, reasoningEffort: "high", jsonModeEnabled: true, disableResponseStorage: true, serviceTier: "auto" },
+  { id: "deepseek", name: "DeepSeek", baseUrl: "https://api.deepseek.com", model: "deepseek-chat", credentialRef: "model-profile:deepseek", apiProtocol: "openai_chat_completions", contextWindowTokens: 1_000_000, maxOutputTokens: 65_536, thinkingModeEnabled: true, reasoningEffort: "high", jsonModeEnabled: true, disableResponseStorage: true, serviceTier: "auto" },
 ] satisfies readonly ModelProfile[])
 
 export class SqliteModelProfileStore implements ModelProfileStorePort {
@@ -42,6 +42,7 @@ export class SqliteModelProfileStore implements ModelProfileStorePort {
         credential_ref: profile.credentialRef,
         api_protocol: profile.apiProtocol,
         context_window_tokens: profile.contextWindowTokens,
+        max_output_tokens: profile.maxOutputTokens,
         is_active: profile.id === input.activeProfileId ? 1 : 0,
         position,
         created_at: timestamp,
@@ -98,6 +99,7 @@ function mapProfile(row: RegistryDatabase["model_profiles"]): ModelProfile {
         ? "anthropic_messages"
         : "openai_chat_completions",
     contextWindowTokens: row.context_window_tokens,
+    maxOutputTokens: row.max_output_tokens,
     thinkingModeEnabled: row.thinking_mode_enabled === 1,
     reasoningEffort: readReasoningEffort(row.reasoning_effort),
     jsonModeEnabled: row.json_mode_enabled === 1,

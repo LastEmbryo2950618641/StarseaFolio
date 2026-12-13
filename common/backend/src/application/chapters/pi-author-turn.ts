@@ -3,6 +3,7 @@ import { Agent, type AgentTool } from "@earendil-works/pi-agent-core"
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai"
 import { readRequestSchema, synopsisAuthorQuestionSchema, type ModelContextMessage, type ModelContextMessageDraft, type ReadRequest, type SynopsisAuthorAnswer, type VisibleModelContextMessage } from "@starseafolio/contracts"
 import { errorDetails, runtimeLog } from "../../infrastructure/diagnostics/index.js"
+import { isOutputCeilingRejection, nextOutputCap } from "../../infrastructure/models/output-cap-policy.js"
 import { CONTEXT_FOLD_SUMMARY_PROTOCOL, foldContextMessages } from "../context/context-compacting-execution.js"
 import { estimateModelMessageTokens } from "../context/context-window-manager.js"
 import type { AIModelPort, AuthorModelBinding, PhaseModelUsage, UserMessageBrackets } from "../turns/ports/ai-model-port.js"
@@ -123,6 +124,9 @@ function requestWeight(message: Message): number {
 
 const protectedActiveTools = new Set(["ask_question", "switch_focus", "publish_draft", "load_skill"])
 
+/** A cut-off reply continues at most this many times before the turn reports what it kept. */
+const MAX_OUTPUT_CONTINUATIONS = 4
+
 /** Only allow complete native exchanges to leave the provider transcript together. */
 function collectPiFoldGroups(messages: readonly Message[], ids: WeakMap<Message, string>, active: WeakSet<Message>): Message[][] {
   const groups: Message[][] = []
@@ -213,6 +217,17 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
   let ranWorkTool = false
   let discussionOnly = false
   let followUp: { summary: string; skipped: boolean } | undefined
+  // A reply the provider cut off at the output ceiling is continued, not failed: the ceiling grows
+  // from what that reply actually produced, and its text is carried into the finished reply.
+  let outputCap = binding.model.maxTokens
+  let continuations = 0
+  let composed = ""
+  let truncated: AssistantMessage | undefined
+  let continuationInstruction: string | undefined
+  /** One answer split across requests reads as one text; `composed` already holds the truncated part. */
+  const replyText = (message: AssistantMessage | undefined) => truncated !== undefined && truncated === message
+    ? composed
+    : [composed, assistantText(message)].filter(Boolean).join("\n\n")
   const needsFollowUp = () => Boolean(input.askAuthor && ranWorkTool && !discussionOnly && !followUp)
   const tools: AgentTool[] = DISCUSS_PROVIDER_TOOLS.filter(t => input.available(t.function.name)).map(({ function: tool }) => ({
     ...tool, label: tool.name,
@@ -386,6 +401,7 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
       const stream = needsFollowUp() ? binding.streamWithRequiredTool ?? binding.streamFn : binding.streamFn
       return stream(selected, context, {
         ...options,
+        maxTokens: outputCap,
         onRetry: (retry) => {
           if (signal.aborted) return
           hub.setNetworkRetry(projectId, retry, now())
@@ -416,7 +432,13 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
         content: "本轮已有创作工具回执。需要继续处理时，照常调用合适的工具。当前任务已完成或无法继续时，下一条响应必须单独调用 ask_question（purpose=follow_up），在 summary 中总结真实结果，在 options 中提供具体的下一步建议。作者限制的改稿和发布范围仍然有效。" }] : projected
       return compact(context, operationSignal)
     },
-    prepareRequest() { check() },
+    prepareRequest() {
+      check()
+      // Pi fits an explicit cap inside the model's own ceiling, so a widened continuation has to
+      // carry that ceiling with it; the binding object itself stays the configured profile.
+      if (outputCap === binding.model.maxTokens) return
+      return { model: { ...binding.model, maxTokens: outputCap } }
+    },
     async beforeToolCall({ toolCall, args, assistantMessage }) {
       check()
       const reason = input.declined()
@@ -440,15 +462,33 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
         return { block: true, reason: "请根据本轮工具结果至少提供一个可点选的建议。" }
       }
     },
-    finishTurn() { if (input.declined()) return { action: "end" } },
+    finishTurn(turn) {
+      if (input.declined()) return { action: "end" }
+      if (turn.message.stopReason !== "length") return
+      const { usage } = turn.message
+      outputCap = nextOutputCap({ current: outputCap, observedOutput: usage.output,
+        contextWindowTokens: binding.model.contextWindow, inputTokens: usage.input + usage.cacheRead + usage.cacheWrite })
+      // Truncated calls are failed by Pi and answered in another request of its own, so that text
+      // belongs to work in progress rather than to a reply that needs the rest of it.
+      if (turn.toolResults.length > 0) return
+      composed = [composed, assistantText(turn.message)].filter(Boolean).join("\n\n")
+      truncated = turn.message
+      if (continuations >= MAX_OUTPUT_CONTINUATIONS) return { action: "end" }
+      continuations += 1
+      continuationInstruction = `上一条回复在输出上限处被截断，本次请求的输出上限已放宽到 ${outputCap} tokens。`
+        + "请从中断的词句之后直接接着写，不要重复已经输出的内容，也不要重新开篇；需要工具时照常调用。"
+      return { action: "continue" }
+    },
     prepareNextTurnWithContext() {
-      const content = input.nextNotice(round)
+      const instruction = continuationInstruction
+      continuationInstruction = undefined
+      const content = [instruction, input.nextNotice(round)].filter(Boolean).join("\n\n")
       return content ? { messages: [{ role: "system", content, timestamp: now() }] } : undefined
     },
   })
   const runs = new Map<string, { name: string; action: "describe" | "invoke"; arguments: string }>()
   const unsubscribe = agent.subscribe(async event => {
-    if (event.type === "turn_start") { hub.beginThinkingRound(projectId, ++round, now()); hub.setContent(projectId, "", now()) }
+    if (event.type === "turn_start") { hub.beginThinkingRound(projectId, ++round, now()); hub.setContent(projectId, composed, now()) }
     if (event.type === "message_update") {
       const delta = event.assistantMessageEvent
       if (delta.type === "text_delta") hub.appendContent(projectId, delta.delta, now())
@@ -501,12 +541,25 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
       const reason = last.errorMessage || agent.state.errorMessage
       throw new Error(reason ? `创作模型响应中断：${reason}` : "创作模型响应中断，未返回具体原因。")
     }
-    if (last?.stopReason === "error" || agent.state.errorMessage) throw new Error(last?.errorMessage || agent.state.errorMessage || "创作模型请求失败。")
+    if (last?.stopReason === "error" || agent.state.errorMessage) {
+      const reason = last?.errorMessage || agent.state.errorMessage || "创作模型请求失败。"
+      // A ceiling the provider kept refusing names the number it accepts; the profile is what to fix.
+      throw new Error(isOutputCeilingRejection(reason)
+        ? `${reason}（已在该请求里自动调低单次输出上限，可在模型配置中改小后重试。）` : reason)
+    }
     if (input.declined()) return { content: input.declined()! }
-    if (last?.stopReason === "length") throw new Error("创作模型输出达到长度上限，未得到完整回复。")
+    if (last?.stopReason === "length") {
+      const kept = replyText(last)
+      if (!kept) throw new Error("创作模型输出达到长度上限，未得到完整回复。")
+      runtimeLog("warn", "synopsis-conversation", "pi_author.output_ceiling.exhausted", {
+        projectId, sessionId: input.sessionId, turnId, continuations, outputCap,
+      })
+      return { content: `${kept}\n\n（以上回复在自动续写 ${continuations} 次后仍未结束，仍可能被输出上限截断。）` }
+    }
     if (followUp?.skipped) return { content: followUp.summary || "已跳过下一步建议。本轮处理结果见工具回执。" }
     if (last?.stopReason !== "stop") throw new Error(`创作模型未正常结束（${last?.stopReason ?? "无回复"}）。`)
-    const text = assistantText(last)
+    // A continued reply is one answer split across requests; return it as the author saw it streamed.
+    const text = replyText(last)
     if (!text) throw new Error("创作模型没有返回可显示的最终回复。")
     const terminal = terminalCompositionReview(text)
     return { ...terminal, content: [...new Set([followUp?.summary, terminal.content].filter(Boolean))].join("\n\n") }

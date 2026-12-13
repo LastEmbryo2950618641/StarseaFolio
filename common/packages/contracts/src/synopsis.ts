@@ -565,6 +565,11 @@ export const synopsisConversationSendResultSchema = z.object({
   autoContinue: z.object({
     message: z.string().min(1).max(500),
   }).optional(),
+  /**
+   * The cold-start wizard moved to a later stage and left nothing for the author to answer:
+   * the client should send one continuation so the next stage asks its own question.
+   */
+  volumeWizardAdvance: z.boolean().optional(),
   /** Code-level proceed stage after this send. */
   proceedProgress: discussProceedProgressSchema.optional(),
 })

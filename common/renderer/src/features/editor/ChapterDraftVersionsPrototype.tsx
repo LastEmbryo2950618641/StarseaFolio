@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { Check, ChevronDown, FilePlus2, GitCompareArrows, History, PencilLine, RotateCcw, ShieldCheck } from "lucide-react"
+import { BookOpenText, ChevronDown, FilePlus2, GitCompareArrows, History, PencilLine, RotateCcw, Save } from "lucide-react"
 
 import { UiTooltip } from "../../components/UiTooltip.js"
 import {
@@ -8,7 +8,6 @@ import {
   type PrototypeDraftVersion,
   type VersionMark,
 } from "./chapter-draft-versions-prototype.js"
-import type { RevisionStage } from "./chapter-workspace-types.js"
 
 export type DraftDisplayMode = "edit" | "view" | "diff"
 
@@ -19,12 +18,13 @@ type Props = Readonly<{
   displayMode: DraftDisplayMode
   busy: boolean
   mutable?: boolean
+  canStartNewRevision?: boolean
   kind?: "draft" | "official"
-  showRevisionActions: boolean
-  revisionStage: RevisionStage
-  draftChanged: boolean
-  onReview(): void
-  onReviewedSubmit(): void
+  canSaveDraft: boolean
+  canPublishDraft: boolean
+  publishing: boolean
+  onSaveDraft(): void
+  onPublishDraft(): void
   onSelectVersion(versionId: string): void
   onEnterDiff(): void
   onReturnEdit(): void
@@ -63,9 +63,8 @@ export function ChapterDraftVersionsPrototype(props: Props): React.JSX.Element {
     ?? presented.at(-1)
   const canCompare = presented.length > 1
   const canRestore = !official && (props.mutable ?? true) && selected !== undefined && selected.versionId !== props.latestVersionId
-  const canCreateDraft = !official && (props.mutable ?? true) && props.displayMode !== "diff"
-  const reviewing = props.revisionStage === "reviewing"
-  const reviewLabel = reviewing ? "审核中…" : "审核修订"
+  const canCreateDraft = !official && ((props.mutable ?? true) || props.canStartNewRevision === true) && props.displayMode !== "diff"
+  const publishLabel = props.publishing ? "发布中…" : "发布正文"
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLLabelElement>(null)
 
@@ -93,7 +92,7 @@ export function ChapterDraftVersionsPrototype(props: Props): React.JSX.Element {
           type="button"
           className="chapter-draft-version-trigger"
           data-testid="chapter-draft-version-select"
-          disabled={presented.length === 0}
+          disabled={props.busy || presented.length === 0}
           aria-label={official ? "正式正文" : "草稿版本"}
           aria-haspopup="listbox"
           aria-expanded={open}
@@ -181,36 +180,34 @@ export function ChapterDraftVersionsPrototype(props: Props): React.JSX.Element {
             <FilePlus2 size={13} aria-hidden="true" />
           </button>
         </UiTooltip>
-        {props.showRevisionActions
-          ? <div className="chapter-draft-revision-actions" data-testid="chapter-revision-actions">
-              <UiTooltip label={reviewLabel}>
-                <button
-                  type="button"
-                  className="chapter-draft-version-icon-btn"
-                  aria-label={reviewLabel}
-                  disabled={!props.draftChanged || reviewing || props.busy}
-                  onClick={props.onReview}
-                >
-                  {reviewing
-                    ? <RotateCcw className="revision-spin" size={13} aria-hidden="true" />
-                    : <ShieldCheck size={13} aria-hidden="true" />}
-                </button>
-              </UiTooltip>
-              {props.revisionStage === "reviewed"
-                ? <UiTooltip label="按审核提交">
-                    <button
-                      type="button"
-                      className="chapter-draft-version-icon-btn"
-                      aria-label="按审核提交"
-                      disabled={props.busy}
-                      onClick={props.onReviewedSubmit}
-                    >
-                      <Check size={13} aria-hidden="true" />
-                    </button>
-                  </UiTooltip>
-                : null}
-            </div>
-          : null}
+        <div className="chapter-draft-revision-actions" data-testid="chapter-revision-actions">
+          <UiTooltip label="保存草稿">
+            <button
+              type="button"
+              className="chapter-draft-version-icon-btn"
+              data-testid="chapter-draft-version-save"
+              aria-label="保存草稿"
+              disabled={props.busy || !props.canSaveDraft}
+              onClick={props.onSaveDraft}
+            >
+              <Save size={13} aria-hidden="true" />
+            </button>
+          </UiTooltip>
+          <UiTooltip label={publishLabel}>
+            <button
+              type="button"
+              className="chapter-draft-version-icon-btn"
+              data-testid="chapter-draft-version-publish"
+              aria-label={publishLabel}
+              disabled={props.busy || !props.canPublishDraft}
+              onClick={props.onPublishDraft}
+            >
+              {props.publishing
+                ? <RotateCcw className="revision-spin" size={13} aria-hidden="true" />
+                : <BookOpenText size={13} aria-hidden="true" />}
+            </button>
+          </UiTooltip>
+        </div>
         </>}
       </div>
     </div>

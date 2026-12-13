@@ -17,6 +17,7 @@ import {
   DISCUSS_PIPELINE_STAGE_LABELS,
   VOLUME_LIFECYCLE_LABELS,
   buildVolumeLifecycle,
+  isVolumeColdStartPhase,
   resolveDiscussPipelineStage,
   resolveDiscussProceedMode,
   resolveProceedAutonomy,
@@ -1074,8 +1075,18 @@ export class SynopsisConversationService {
       return approved
     }
     const confirmWrite = managedConfirmation && confirmationMode === "user_all" ? confirmChange : undefined
-    const volume = await this.readFocusedVolume(input.workspaceRootRef, session)
-    if (input.setupAction !== undefined || (!authorTurn && volume.interview?.scenePause !== undefined)) {
+    let volume = await this.readFocusedVolume(input.workspaceRootRef, session)
+    // 「发想法即进向导」：卷还处在冷启动阶段时，作者自己说的话就是向导的一步，不是闲聊。
+    // 它必须真的开卷、进入当前阶段并把该阶段的结果落盘，状态栏才会往前走到「开始编撰」；
+    // 只有开始编撰之后的发言才回到自由创作对话。
+    const coldStartAuthorTurn = authorTurn && isVolumeColdStartPhase(volume.lifecycle.phase)
+    /** Wizard machinery applies to host actions, automation, interview answers and cold-start author steps. */
+    const wizardTurn = !authorTurn || coldStartAuthorTurn
+    /** A genuine free-chat author turn runs the Pi author loop. */
+    const freeChatTurn = authorTurn && !coldStartAuthorTurn
+    const volumePhaseAtStart = volume.lifecycle.phase
+    // A paused scene interview owns every wizard turn: answering elsewhere would leave it half-written.
+    if (input.setupAction !== undefined || (!freeChatTurn && volume.interview?.scenePause !== undefined)) {
       return this.handleSetupScene(input, session, volume)
     }
     // A bound discussion-only click is local even if a volume or interview still needs work.
@@ -1103,7 +1114,16 @@ export class SynopsisConversationService {
       if (requestedBoundary !== undefined || inputOrigin === "automation") {
         return this.runVolumeBoundary(input, session, volume, boundaryAction, managedConfirmation ? confirmChange : undefined, confirmWrite)
       }
-      if (preciseHostAction === "start_compose" || preciseHostAction === "prepare_volume" || input.setupAnswerTo !== undefined) {
+      if (coldStartAuthorTurn && boundaryAction === "start") {
+        // 作者第一句话即开卷：由宿主确定性写入卷状态，不再让模型先输出 <volume-start/> 再重来一轮。
+        // 开卷后本轮继续按当前阶段推进（风格选择 → 主角 → 主线 → 支线 → 构思）。
+        const started = transitionVolumeLifecycle(volume.state, {
+          volumeFolderName: volume.folder, action: "start", atMs: this.dependencies.now(), legacyStarted: volume.started,
+        })
+        if (started === undefined) throw new SynopsisInvalidStateError("卷状态已变化，本轮没有写入，请重试。")
+        await saveVolumeLifecycleState(this.dependencies.workspace, input.workspaceRootRef, started)
+        volume = await this.readFocusedVolume(input.workspaceRootRef, session)
+      } else if (preciseHostAction === "start_compose" || preciseHostAction === "prepare_volume" || input.setupAnswerTo !== undefined) {
         throw new SynopsisInvalidStateError(`请先在卷阶段栏完成「${VOLUME_BOUNDARY_LABEL[boundaryAction]}」。`)
       }
     }
@@ -1130,7 +1150,7 @@ export class SynopsisConversationService {
     let availableProseStylePaths: string[] = []
     let availableNovelMajorCategoryRulePaths: string[] = []
     let availableNovelSubcategoryRulePaths: string[] = []
-    if (!authorTurn && styleGateState.status !== "ready") {
+    if (wizardTurn && styleGateState.status !== "ready") {
       const catalog = await this.dependencies.catalog.createSnapshot({
         snapshotId: this.dependencies.createId(),
         projectId: input.projectId,
@@ -1219,7 +1239,7 @@ export class SynopsisConversationService {
         if (!canPublish) throw new SynopsisInvalidStateError("当前模式不能通过讨论确认发布。")
         return await publish(input.publishDraftVersionId)
       }
-      if (!authorTurn && workStyleGateReadyAtStart) {
+      if (wizardTurn && workStyleGateReadyAtStart) {
         const gateReply = await new CreativeSetupCoordinator({
           repository: this.dependencies.creativeSetup,
           workspace: this.dependencies.workspace,
@@ -1475,12 +1495,12 @@ export class SynopsisConversationService {
         synopsisConfirmed,
         ...(startComposeRequirements.length === 0 ? {} : { startComposeRequirements }),
         ...(fullCompose ? { businessStage: "compose" as const } : {}),
-        ...(authorTurn || (fullCompose && workStyleGateReadyAtStart && volumePlanningGateWasReady) ? {
+        ...(freeChatTurn || (fullCompose && workStyleGateReadyAtStart && volumePlanningGateWasReady) ? {
           piTurn: { source: fullCompose ? "start_compose" : "author",
             synopsisExists: synopsisSnapshot !== undefined, outlineExists: outlineSnapshot !== undefined,
-            interactiveQuestions: authorTurn && input.interactiveQuestions === true },
+            interactiveQuestions: freeChatTurn && input.interactiveQuestions === true },
         } : {}),
-        ...(authorTurn ? { authorVolumeContext: {
+        ...(freeChatTurn ? { authorVolumeContext: {
           ...volume.lifecycle, volumeFolderName: volume.folder,
           planningReady: volumePlanningGateWasReady, missingPlanning: initialVolumePlanningContext.missing,
           styleStatus: styleGateState.status,
@@ -1509,10 +1529,10 @@ export class SynopsisConversationService {
         ...(writeScope === undefined ? {} : { writeScope }),
         allowWorkflowTools: workStyleGateReadyAtStart,
         allowChapterWorkflowTools: workStyleGateReadyAtStart && volumePlanningGateWasReady,
-        ...(!authorTurn && workStyleGateReadyAtStart
+        ...(wizardTurn && workStyleGateReadyAtStart
           ? { volumePlanning: initialVolumePlanningContext }
           : {}),
-        ...(!authorTurn && !workStyleGateReadyAtStart
+        ...(wizardTurn && !workStyleGateReadyAtStart
           ? {
               workStyleGate: {
                 status: styleGateState.status as "awaiting_choice" | "style_selected",
@@ -1529,7 +1549,7 @@ export class SynopsisConversationService {
         agentMode,
         ...(writePermissionMode === undefined ? {} : { writePermissionMode }),
         ...(managedConfirmation ? { confirmationMode, confirmStage: confirmChange } : {}),
-        ...(authorTurn && writePermissionMode === "settings_write_confirm" ? { confirmSettingsWrite: confirmChange } : {}),
+        ...(wizardTurn && writePermissionMode === "settings_write_confirm" ? { confirmSettingsWrite: confirmChange } : {}),
         ...(confirmWrite === undefined ? {} : { confirmWrite }),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
         ...(input.chapterIntent === undefined ? {} : { chapterIntent: input.chapterIntent }),
@@ -1541,7 +1561,7 @@ export class SynopsisConversationService {
       })
       // Ordinary chat only records a final message and receipts. It cannot replay legacy
       // artifacts, advance the pipeline, or publish just by ending a model turn.
-      if (authorTurn) {
+      if (freeChatTurn) {
         const current = await this.dependencies.conversation.findSession(session.sessionId) ?? session
         const draft = current.chapterSequence === discussResult.appendedDraftChapterSequence ? discussResult.appendedDraft : undefined
         if (draft !== undefined) await this.dependencies.conversation.updateSession({
@@ -3112,6 +3132,17 @@ export class SynopsisConversationService {
         })
       }
       const budgetAdvisory = assist.budgetAdvisory ?? peekSynopsisModelBudgetAdvisory(input.projectId)
+      // 向导自动推进：本阶段确实往前走了一格，又没留下等作者回答的问题，
+      // 就请客户端再发一轮，让下一阶段把它自己要问的东西问出来（一直走到「开始编撰」）。
+      // 目前只有风格审核这一格需要：主角/主支线由访谈在同一轮里接着问，卷规划在同一轮里接着写。
+      const volumePhaseAfter = wizardTurn
+        ? (await this.readFocusedVolume(input.workspaceRootRef, updatedSession)).lifecycle.phase
+        : volumePhaseAtStart
+      const volumeWizardAdvance = wizardTurn && !batchAutomation && agentMode !== "plan"
+        && styleSelectionCompleted
+        && volumePhaseAfter !== volumePhaseAtStart
+        && isVolumeColdStartPhase(volumePhaseAfter)
+        && autoContinue === undefined
       return {
         session: await this.withVolumeLifecycle(input.workspaceRootRef, updatedSession),
         messages: [...messages],
@@ -3127,6 +3158,7 @@ export class SynopsisConversationService {
         ...(draftApply.appended === undefined ? {} : { appendedDraft: draftApply.appended }),
         ...(compositionReviewRecorded === undefined ? {} : { compositionReview: compositionReviewRecorded }),
         ...(autoContinue === undefined ? {} : { autoContinue }),
+        ...(volumeWizardAdvance ? { volumeWizardAdvance: true } : {}),
         ...(proceedProgress === undefined ? {} : { proceedProgress }),
       }
     } catch (error) {
@@ -4747,6 +4779,32 @@ export class SynopsisConversationService {
       readConversationArchive: (query) => this.readConversationArchive(
         { projectId: input.projectId, sessionId: input.sessionId }, query,
       ),
+      writeGoalProgress: async ({ proposals, signal }) => {
+        signal?.throwIfAborted()
+        const created = await this.dependencies.goals.createProposalsFromArtifact({
+          projectId: input.projectId, proposals,
+        })
+        if (created.length === 0) return { created: 0, approved: 0, pending: 0, failed: proposals.length }
+        const settings = this.dependencies.readProjectSettings === undefined
+          ? undefined : await this.dependencies.readProjectSettings()
+        const autoApprove = settings?.creationDesk.autoApproveGoalProposals !== false
+        if (!autoApprove) return { created: created.length, approved: 0, pending: created.length, failed: 0 }
+        const { failed } = await this.dependencies.goals.approveProposalsLenient({
+          projectId: input.projectId,
+          proposalIds: created.map(proposal => proposal.proposalId),
+        })
+        if (failed.length > 0) {
+          runtimeLog("warn", "synopsis-conversation", "goal_progress.kept_pending", {
+            projectId: input.projectId, failed: failed.map(item => item.message),
+          })
+        }
+        return {
+          created: created.length,
+          approved: created.length - failed.length,
+          pending: failed.length,
+          failed: 0,
+        }
+      },
     }
     const boundSession = input.planningPaths === undefined
       ? await this.dependencies.conversation.findSession(input.sessionId)

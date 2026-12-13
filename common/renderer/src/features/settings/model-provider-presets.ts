@@ -6,6 +6,7 @@ export type ModelProfile = Readonly<{
   credentialRef: string
   apiProtocol: "openai_chat_completions" | "openai_responses" | "anthropic_messages"
   contextWindowTokens: number
+  maxOutputTokens: number
   apiKey: string
   hasApiKey: boolean
   thinkingModeEnabled: boolean
@@ -31,6 +32,7 @@ export type ModelProviderPreset = Readonly<{
     model: string
     apiProtocol: ModelApiProtocol
     contextWindowTokens: number
+    maxOutputTokens: number
     thinkingModeEnabled: boolean
     reasoningEffort: ModelProfile["reasoningEffort"]
     jsonModeEnabled: boolean
@@ -51,6 +53,7 @@ export const MODEL_PROVIDER_PRESETS: readonly ModelProviderPreset[] = [
       model: "",
       apiProtocol: "openai_chat_completions",
       contextWindowTokens: 1_000_000,
+      maxOutputTokens: 65_536,
       thinkingModeEnabled: true,
       reasoningEffort: "high",
       jsonModeEnabled: true,
@@ -69,6 +72,7 @@ export const MODEL_PROVIDER_PRESETS: readonly ModelProviderPreset[] = [
       model: "glm-4-flash",
       apiProtocol: "openai_chat_completions",
       contextWindowTokens: 128_000,
+      maxOutputTokens: 8_192,
       thinkingModeEnabled: false,
       reasoningEffort: "none",
       jsonModeEnabled: true,
@@ -87,6 +91,7 @@ export const MODEL_PROVIDER_PRESETS: readonly ModelProviderPreset[] = [
       model: "gpt-5",
       apiProtocol: "openai_responses",
       contextWindowTokens: 1_000_000,
+      maxOutputTokens: 32_768,
       thinkingModeEnabled: true,
       reasoningEffort: "high",
       jsonModeEnabled: true,
@@ -105,6 +110,7 @@ export const MODEL_PROVIDER_PRESETS: readonly ModelProviderPreset[] = [
       model: "claude-sonnet-4-5",
       apiProtocol: "anthropic_messages",
       contextWindowTokens: 200_000,
+      maxOutputTokens: 8_192,
       thinkingModeEnabled: true,
       reasoningEffort: "high",
       jsonModeEnabled: true,
@@ -123,6 +129,7 @@ export const MODEL_PROVIDER_PRESETS: readonly ModelProviderPreset[] = [
       model: "",
       apiProtocol: "openai_chat_completions",
       contextWindowTokens: 128_000,
+      maxOutputTokens: 16_384,
       thinkingModeEnabled: false,
       reasoningEffort: "none",
       jsonModeEnabled: true,
@@ -184,6 +191,14 @@ export const OPENAI_WIRE_STYLE_OPTIONS = [
     label: "Responses",
     hint: "OpenAI Responses 及同能力兼容服务",
   },
+] as const
+
+export const MAX_OUTPUT_TOKENS_OPTIONS = [
+  { value: 8_192, label: "8K", hint: "保守值，适合短回复或非思考模型" },
+  { value: 16_384, label: "16K", hint: "通用默认值" },
+  { value: 32_768, label: "32K", hint: "较长正文" },
+  { value: 65_536, label: "64K", hint: "DeepSeek 思考模式默认" },
+  { value: 131_072, label: "128K", hint: "大输出，注意成本与超时" },
 ] as const
 
 /** @deprecated Prefer PROTOCOL_FAMILY_OPTIONS + OPENAI_WIRE_STYLE_OPTIONS */

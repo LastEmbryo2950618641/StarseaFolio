@@ -8,6 +8,7 @@ import type {
   ChapterSummary,
   ChapterWorkflowGate,
   DeductionGoalsSnapshot,
+  FolioUiState,
   HistoryCheckoutResult,
   HistoryOverview,
   HistoryRetentionPreview,
@@ -84,8 +85,8 @@ import {
 import {
   isChapterBodyMarkdownPath,
   isChapterPlanningMarkdownPath,
-  extractVolumeFolderNameFromChapterPath,
   listDiscussFocusChapters,
+  extractVolumeFolderNameFromChapterPath,
   parseChapterSequenceFromPath,
   resolveChapterArtifactRelationsWithInventory,
   resolveChapterMarkdownKind,
@@ -107,7 +108,6 @@ import {
   volumeOutlinePath,
 } from "../features/editor/volume-batch-deduction.js"
 import { readPlanningFile } from "../features/editor/read-planning-file.js"
-import { shouldAutoEnsureChapterRevision } from "../features/editor/chapter-workspace-types.js"
 import { BackendWaitTimeoutDialog } from "../features/status/BackendWaitTimeoutDialog.js"
 import { RightRail, summarizeSynopsisStreamTokenMetrics, summarizeSynopsisUsageTokenMetrics, type TaskTokenMetrics } from "../features/status/RightRail.js"
 import { RightPanelViewport } from "../features/status/RightPanelViewport.js"
@@ -263,6 +263,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
   const [activeModelProfileId, setActiveModelProfileId] = useState("")
   const modelProfilesSaved = useRef(false)
   const monitoredChapterRevisionIds = useRef(new Set<string>())
+  const firstWorkingDraftRef = useRef<{ revisionTaskId: string; versionId: string } | undefined>(undefined)
   const activeModelProfile = modelProfiles.find((profile) => profile.id === activeModelProfileId)
   const parsedMinimumWordCount = parseWordCount(minimumWordCount)
   const parsedMaximumWordCount = parseWordCount(maximumWordCount)
@@ -948,7 +949,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
 
   const openDraftWorkspace = async (
     revisionTaskId: string,
-    options?: Readonly<{ preserveView?: boolean }>,
+    options?: Readonly<{ preserveView?: boolean; fromPath?: string | undefined }>,
   ): Promise<void> => {
     if (project === undefined) return
     const preserveView = options?.preserveView === true
@@ -970,7 +971,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
       projectId: project.projectId, workspaceRootRef: project.workspaceRootRef, revisionTaskId, includeChapterHistory: true,
     })
     const isDisplayed = (): boolean => selectedPathRef.current !== undefined
-      && selectedPathRef.current === revision.publishPath
+      && selectedPathRef.current === (options?.fromPath ?? revision.publishPath)
       && displayedRevisionRef.current === revisionTaskId
     if (!isCurrentNavigation() || (preserveView && !isDisplayed())) return
     chapterDraftVersionRequestRef.current += 1
@@ -981,9 +982,14 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
         chapterId: revision.chapterId,
       })
       if (!isCurrentNavigation() || (preserveView && !isDisplayed())) return
-      if (!preserveView) {
-        showDocument(current.publishPath)
+      const previousPath = preserveView ? selectedPathRef.current : requestedPath
+      if (previousPath !== undefined && previousPath !== current.publishPath) {
+        const documents = openedDocumentsRef.current
+        replaceOpenedDocuments(documents.some((document) => document.path === current.publishPath)
+          ? documents.filter((document) => document.path !== previousPath)
+          : documents.map((document) => document.path === previousPath ? { path: current.publishPath } : document))
       }
+      if (!preserveView || previousPath !== current.publishPath) showDocument(current.publishPath)
       setSelectedChapter(current)
       setContent(current.content)
       setChapterBody(current.body)
@@ -1190,7 +1196,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
 
   const ensureChapterRevision = async (heading: string, body: string): Promise<ChapterRevision | undefined> => {
     if (project === undefined) return undefined
-    if (chapterRevision !== undefined && !shouldAutoEnsureChapterRevision(chapterRevision)) {
+    if (chapterRevision !== undefined && chapterRevision.status !== "completed") {
       return chapterRevision
     }
     if (selectedChapter === undefined) return undefined
@@ -1200,48 +1206,75 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
 
   const updateChapterRevision = async (revisionTaskId: string, heading: string, body: string, draftVersionId?: string): Promise<ChapterRevision> => {
     if (project === undefined) throw new Error("当前没有打开项目")
-    const selectedDraftVersionId = chapterDraftVersions.some((version) => (
-      version.versionId === draftVersionId
-      && version.revisionTaskId === revisionTaskId
-      && version.isLatest
-      && version.source !== "baseline"
-    ))
-      ? draftVersionId
-      : chapterDraftVersions.find((version) => version.revisionTaskId === revisionTaskId && version.isLatest && version.source !== "baseline")?.versionId
+    const firstSaved = firstWorkingDraftRef.current
+    const selectedDraftVersionId = draftVersionId
+      ?? (firstSaved?.revisionTaskId === revisionTaskId ? firstSaved.versionId : undefined)
     const revision = await invokeBackend<ChapterRevision>("chapter.updateRevision", {
       projectId: project.projectId,
       workspaceRootRef: project.workspaceRootRef,
       revisionTaskId,
-      ...(selectedDraftVersionId === undefined ? {} : { draftVersionId: selectedDraftVersionId }),
-      heading,
+      ...(selectedDraftVersionId === undefined ? { createWorkingDraft: true } : { draftVersionId: selectedDraftVersionId }),
+      heading: heading.trim() || chapterRevision?.heading || selectedChapter?.heading || "未命名章节",
       body,
     })
+    if (selectedDraftVersionId === undefined) {
+      const listed = await invokeBackend<RevisionDraftVersionListResult>("chapter.revision.draftVersion.list", {
+        projectId: project.projectId, workspaceRootRef: project.workspaceRootRef, revisionTaskId, includeChapterHistory: true,
+      })
+      const workingDraft = listed.versions.find((version) => version.revisionTaskId === revisionTaskId && version.isLatest && version.source !== "baseline")
+      if (workingDraft === undefined || workingDraft.heading !== revision.heading || workingDraft.body !== body) {
+        throw new Error("工作草稿已变更，请刷新章节后核对")
+      }
+      firstWorkingDraftRef.current = { revisionTaskId, versionId: workingDraft.versionId }
+      chapterDraftVersionRequestRef.current += 1
+      setChapterDraftVersions(listed.versions)
+    } else {
+      setChapterDraftVersions((versions) => versions.map((version) => version.versionId === selectedDraftVersionId
+        ? { ...version, heading: revision.heading, body, source: "manual", isCurrentOfficial: false } : version))
+    }
     setChapterRevision(revision)
     setChapterRevisionContent(body)
-    if (selectedDraftVersionId !== undefined) setChapterDraftVersions((versions) => versions.map((version) => version.versionId === selectedDraftVersionId
-      ? { ...version, heading, body, source: "manual" } : version))
     return revision
   }
 
-  const reviewChapterRevision = async (revisionTaskId: string): Promise<ChapterRevision> => {
-    if (project === undefined) throw new Error("当前没有打开项目")
-    setError(undefined)
-    try {
-      const revision = await invokeBackend<ChapterRevision>("chapter.reviewRevision", {
-        projectId: project.projectId,
-        workspaceRootRef: project.workspaceRootRef,
-        revisionTaskId,
-        ...(activeModelProfile === undefined ? {} : { model: modelSelection(activeModelProfile) }),
-      })
-      setChapterRevision(revision)
-      return revision
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
-      throw cause
+  const publishChapterRevision = async (revision: ChapterRevision, draftVersionId: string): Promise<boolean> => {
+    if (project === undefined || revision.projectId !== project.projectId) throw new Error("当前没有打开对应作品")
+    if (revision.chapterSequence === undefined) throw new Error("无法确认当前草稿所属章节")
+    if (activeModelProfile === undefined) throw new Error("请先配置发布审核使用的模型")
+    const { revisionTaskId, chapterSequence, contentDigest } = revision
+    const actionId = crypto.randomUUID()
+    const scope = { projectId: project.projectId, workspaceRootRef: project.workspaceRootRef }
+    const openedPath = selectedPathRef.current
+    const isDisplayed = (): boolean => documentProjectRef.current === project.projectId
+      && selectedPathRef.current === openedPath && displayedRevisionRef.current === revisionTaskId
+    const result = await invokeBackend<FolioUiState>("folio.action.enqueue", {
+      ...scope,
+      actionId,
+      name: "publish.confirm",
+      input: { revisionTaskId, draftVersionId, chapterSequence, expectedContentDigest: contentDigest },
+      model: modelSelection(activeModelProfile),
+    })
+    if (result.run.runId !== actionId) throw new Error("未收到当前草稿的发布回执，请刷新章节状态")
+    const current = await invokeBackend<ChapterRevisionReadResult>("chapter.readRevision", { ...scope, revisionTaskId })
+    if (documentProjectRef.current !== project.projectId) return false
+    if (isDisplayed()) {
+      setChapterRevision(current)
+      setChapterRevisionContent(current.proposedBody)
     }
+    if (result.run.status !== "completed" || current.status !== "completed") {
+      if (shouldMonitorChapterRevision(current.graphSyncStatus)) void monitorChapterRevision(revisionTaskId, openedPath).catch((cause: unknown) => {
+        setError(cause instanceof Error ? cause.message : String(cause))
+      })
+      throw new Error(result.run.error ?? result.panels.creationDesk.messages.at(-1)?.content ?? "正文尚未发布，请查看章节入库任务")
+    }
+    setPostCommitNotice("章节入库已完成，草稿已发布为正文。")
+    if (isDisplayed()) await openDraftWorkspace(revisionTaskId, { preserveView: true, fromPath: openedPath })
+    await refreshWorkspace()
+    await refreshHistory()
+    return true
   }
 
-  const monitorChapterRevision = async (revisionTaskId: string): Promise<void> => {
+  const monitorChapterRevision = async (revisionTaskId: string, fromPath?: string): Promise<void> => {
     if (project === undefined || monitoredChapterRevisionIds.current.has(revisionTaskId)) return
     monitoredChapterRevisionIds.current.add(revisionTaskId)
     try {
@@ -1251,8 +1284,9 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
           workspaceRootRef: project.workspaceRootRef,
           revisionTaskId,
         })
+        if (documentProjectRef.current !== project.projectId) return
         const isDisplayed = selectedPathRef.current !== undefined
-          && selectedPathRef.current === current.publishPath
+          && selectedPathRef.current === (fromPath ?? current.publishPath)
           && displayedRevisionRef.current === revisionTaskId
         if (isDisplayed) {
           setChapterRevision(current)
@@ -1260,7 +1294,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
         }
         if (current.graphSyncStatus === "completed") {
           setPostCommitNotice("章节入库已完成，草稿已发布为正文。")
-          if (isDisplayed) await openDraftWorkspace(revisionTaskId, { preserveView: true })
+          if (isDisplayed) await openDraftWorkspace(revisionTaskId, { preserveView: true, fromPath })
           await refreshWorkspace()
           await refreshHistory()
           return
@@ -1346,10 +1380,9 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
     return revision
   }
 
-  const appendPersistedDraftVersion = async (input: Readonly<{ heading: string; body: string }>): Promise<RevisionDraftVersion | undefined> => {
+  const appendPersistedDraftVersion = async (input: Readonly<{ revisionTaskId: string; heading: string; body: string }>): Promise<RevisionDraftVersion | undefined> => {
     if (project === undefined) throw new Error("当前没有打开项目")
-    const revisionTaskId = chapterRevision?.revisionTaskId
-    if (revisionTaskId === undefined) throw new Error("当前没有可写入的章节草稿")
+    const { revisionTaskId } = input
     const appended = await invokeBackend<RevisionDraftVersion>("chapter.revision.draftVersion.append", {
       projectId: project.projectId,
       workspaceRootRef: project.workspaceRootRef,
@@ -2043,12 +2076,14 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
         return await sendSynopsisMessageRef.current?.(sent.autoContinue.message, { ...options, autoContinued: true }) ?? false
       }
       const fromExplicitFlow = options?.setupAnswerTo !== undefined || options?.publishDraftVersionId !== undefined || options?.autoContinued === true
-      const willAutoContinue = fromExplicitFlow && options?.automation === undefined && options?.preciseAction === undefined
-        && sent.awaitingSetupInput === undefined && sent.autoContinue !== undefined && synopsisAutoContinueCountRef.current < 40
+      // 冷启动向导推进了一格且没留下待答问题时，接着发一轮让下一阶段提问，直到「开始编撰」。
+      const wizardAdvance = sent.volumeWizardAdvance === true && options?.automation === undefined
+      const continuation = sent.autoContinue?.message ?? (wizardAdvance ? "继续" : undefined)
+      const willAutoContinue = (fromExplicitFlow || wizardAdvance) && options?.automation === undefined && options?.preciseAction === undefined
+        && sent.awaitingSetupInput === undefined && continuation !== undefined && synopsisAutoContinueCountRef.current < 40
       setAgentAutoChainActive(willAutoContinue)
-      if (willAutoContinue && sent.autoContinue !== undefined) {
+      if (willAutoContinue && continuation !== undefined) {
         synopsisAutoContinueCountRef.current += 1
-        const continuation = sent.autoContinue.message
         setTimeout(() => {
           void sendSynopsisMessageRef.current?.(continuation, {
             ...(options?.confirmationMode === undefined ? {} : { confirmationMode: options.confirmationMode }),
@@ -3913,7 +3948,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
           persistedDraftVersions={chapterDraftVersions}
           onEnsureRevision={ensureChapterRevision}
           onUpdateRevision={updateChapterRevision}
-          onReviewRevision={reviewChapterRevision}
+          onPublishRevision={publishChapterRevision}
           onSubmitRevision={submitChapterRevision}
           onRetireRevision={retireChapterRevision}
           onAppendPersistedDraft={appendPersistedDraftVersion}
@@ -4054,6 +4089,7 @@ function modelSelection(profile: ModelProfile) {
     credentialRef: profile.credentialRef,
     apiProtocol: profile.apiProtocol,
     contextWindowTokens: profile.contextWindowTokens,
+    maxOutputTokens: profile.maxOutputTokens,
     thinkingModeEnabled: profile.thinkingModeEnabled,
     reasoningEffort: profile.reasoningEffort,
     jsonModeEnabled: profile.jsonModeEnabled,

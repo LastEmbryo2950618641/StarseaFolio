@@ -20,6 +20,7 @@ export type DeepSeekModelSelection = Readonly<{
   apiKey: string
   apiProtocol?: "openai_chat_completions" | "openai_responses" | "anthropic_messages"
   contextWindowTokens: number
+  maxOutputTokens?: number
   thinkingModeEnabled?: boolean
   reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
   jsonModeEnabled?: boolean
@@ -75,6 +76,7 @@ export function createModelFromSelection(
     apiProtocol: selection.apiProtocol ?? defaultDeepSeekRuntimeConfig.apiProtocol,
     apiKeyRef: "turn-api-key",
     contextWindowTokens: selection.contextWindowTokens,
+    maxOutputTokens: selection.maxOutputTokens ?? defaultDeepSeekRuntimeConfig.maxOutputTokens,
     thinkingModeEnabled: selection.thinkingModeEnabled ?? defaultDeepSeekRuntimeConfig.thinkingModeEnabled,
     reasoningEffort: selection.reasoningEffort ?? defaultDeepSeekRuntimeConfig.reasoningEffort,
     jsonModeEnabled: selection.jsonModeEnabled ?? defaultDeepSeekRuntimeConfig.jsonModeEnabled,

@@ -1,8 +1,9 @@
 import type { DeepSeekRuntimeConfig } from "@starseafolio/config"
 import { lazyStream } from "@earendil-works/pi-ai/api/lazy"
-import type { Model, SimpleStreamOptions } from "@earendil-works/pi-ai"
+import type { AssistantMessageEventStream, Model, SimpleStreamOptions } from "@earendil-works/pi-ai"
 import { Dispatcher1Wrapper, ProxyAgent } from "undici"
 import type { AuthorModelBinding } from "../../application/turns/ports/ai-model-port.js"
+import { streamWithinOutputCeiling } from "./output-cap-stream.js"
 
 /** Bridge the bundled proxy to Node/Electron's built-in fetch without setting a process-wide proxy. */
 function projectProxyFetch(proxyUrl: string): typeof globalThis.fetch {
@@ -30,7 +31,7 @@ export function bindPiAuthorModel(config: DeepSeekRuntimeConfig, getKey: () => P
     provider: deepseek ? "deepseek" : api === "anthropic-messages" ? "anthropic" : "openai",
     // DeepSeek accepts an explicit off setting on both OpenAI protocols. Pi emits it for reasoning-capable models.
     reasoning: (deepseek && api !== "anthropic-messages") || config.thinkingModeEnabled, contextWindow: config.contextWindowTokens,
-    maxTokens: Math.min(16384, Math.max(1, Math.floor(config.contextWindowTokens / 2))),
+    maxTokens: config.maxOutputTokens,
     input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     ...(api === "openai-completions" ? { compat: { supportsStrictMode: false, supportsDeveloperRole: false,
       ...(deepseek ? { thinkingFormat: "deepseek" as const, maxTokensField: "max_tokens" as const } : {}) } } : {}),
@@ -56,11 +57,26 @@ export function bindPiAuthorModel(config: DeepSeekRuntimeConfig, getKey: () => P
         },
       }
       // Narrow the tagged model together with its protocol-specific compatibility settings.
-      switch (api) {
-        case "openai-completions": return (await import("@earendil-works/pi-ai/api/openai-completions")).streamSimple(selected as Model<typeof api>, context, transport)
-        case "openai-responses": return (await import("@earendil-works/pi-ai/api/openai-responses")).streamSimple(selected as Model<typeof api>, context, transport)
-        case "anthropic-messages": return (await import("@earendil-works/pi-ai/api/anthropic-messages")).streamSimple(selected as Model<typeof api>, context, transport)
-      }
+      const request = await (async (): Promise<(maxTokens: number) => AssistantMessageEventStream> => {
+        switch (api) {
+          case "openai-completions": {
+            const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-completions")
+            return maxTokens => streamSimple(selected as Model<typeof api>, context, { ...transport, maxTokens })
+          }
+          case "openai-responses": {
+            const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-responses")
+            return maxTokens => streamSimple(selected as Model<typeof api>, context, { ...transport, maxTokens })
+          }
+          case "anthropic-messages": {
+            const { streamSimple } = await import("@earendil-works/pi-ai/api/anthropic-messages")
+            return maxTokens => streamSimple(selected as Model<typeof api>, context, { ...transport, maxTokens })
+          }
+        }
+      })()
+      // The configured ceiling can exceed what this model actually produces; the provider's own
+      // refusal carries the real number, so answer it with that instead of failing the turn.
+      return streamWithinOutputCeiling(request, options?.maxTokens ?? config.maxOutputTokens, options?.signal,
+        `${api}|${config.baseUrl}|${config.model}`)
     }, undefined, options?.signal)
   // Anthropic and DeepSeek Chat Completions restrict required tool choice in thinking mode.
   const supportsRequiredTool = thinkingLevel === "off" || api === "openai-responses" || (api === "openai-completions" && !deepseek)

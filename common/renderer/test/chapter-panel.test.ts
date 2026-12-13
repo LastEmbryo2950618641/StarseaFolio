@@ -503,7 +503,7 @@ describe("EditorArea chapter browse mode", () => {
       revisionContent: undefined,
       onEnsureRevision: async () => undefined,
       onUpdateRevision: async () => { throw new Error("unused") },
-      onReviewRevision: async () => { throw new Error("unused") },
+      onPublishRevision: async () => false,
       onSubmitRevision: async () => { throw new Error("unused") },
       onRetireRevision: async () => { throw new Error("unused") },
       projectId: "p",

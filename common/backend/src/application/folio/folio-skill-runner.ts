@@ -54,9 +54,12 @@ export class FolioSkillRunner {
     await this.folio.enqueueAction(action)
   }
 
-  public async drainOnce(): Promise<FolioUiState> {
-    const action = await this.folio.claimNextAction()
-    if (action === undefined) return this.folio.readUiState()
+  public async drainOnce(actionId?: string): Promise<FolioUiState> {
+    const action = await this.folio.claimNextAction(actionId)
+    if (action === undefined) {
+      if (actionId !== undefined) throw new Error("指定的发布请求已被处理，请刷新章节状态")
+      return this.folio.readUiState()
+    }
     if (this.hostHandlers !== undefined) {
       return executeFolioActionWithHost(this.folio, action, this.hostHandlers)
     }

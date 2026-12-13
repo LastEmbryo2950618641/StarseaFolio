@@ -31,6 +31,23 @@ describe("SqliteModelProfileStore", () => {
     await database.destroy()
   })
 
+  it("persists a per-model maxOutputTokens and defaults the seeded profile to 65536", async () => {
+    const database = await openRegistryDatabase(createRegistryPath())
+    const store = new SqliteModelProfileStore(database)
+
+    const seeded = await store.read()
+    expect(seeded.profiles[0]?.maxOutputTokens).toBe(65_536)
+
+    await store.save({
+      profiles: [{ ...seeded.profiles[0]!, maxOutputTokens: 8_192 }],
+      activeProfileId: "deepseek",
+    })
+    const reloaded = await store.read()
+    expect(reloaded.profiles[0]?.maxOutputTokens).toBe(8_192)
+
+    await database.destroy()
+  })
+
   it("collapses only the legacy built-in profiles while preserving the configured key reference", async () => {
     const database = await openRegistryDatabase(createRegistryPath())
     await database.insertInto("model_profiles").values([
@@ -42,6 +59,7 @@ describe("SqliteModelProfileStore", () => {
         credential_ref: "model-profile:deepseek-chat",
         api_protocol: "openai_chat_completions",
         context_window_tokens: 1_000_000,
+        max_output_tokens: 16_384,
         is_active: 1,
         position: 0,
         created_at: 1,
@@ -60,6 +78,7 @@ describe("SqliteModelProfileStore", () => {
         credential_ref: "model-profile:deepseek-reasoner",
         api_protocol: "openai_chat_completions",
         context_window_tokens: 1_000_000,
+        max_output_tokens: 16_384,
         is_active: 0,
         position: 1,
         created_at: 1,
@@ -99,6 +118,7 @@ describe("SqliteModelProfileStore", () => {
       credential_ref: "model-profile:deepseek-v4-flash",
       api_protocol: "openai_chat_completions",
       context_window_tokens: 1_000_000,
+      max_output_tokens: 16_384,
       is_active: 1,
       position: 0,
       created_at: 1,

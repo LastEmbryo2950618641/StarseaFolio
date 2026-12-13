@@ -763,9 +763,14 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
           {...(interview?.mode === "questions" ? {
             explicitSubmit: { label: "提交访谈答案", run: (message: string) => sendMessage(message, { setupAnswerTo: interview.questionId }) },
           } : volumeControl !== undefined && props.session !== undefined ? {
-            explicitSubmit: { label: volumeControl.label, allowEmpty: true, run: (message: string) => sendMessage(message || volumeControl.label, {
-              preciseAction: volumeControl.action, chapterSequence: props.session!.chapterSequence,
-            }) },
+            explicitSubmit: { label: volumeControl.label, allowEmpty: true,
+              // 发想法即进向导：输入框里有作者原话时按普通发言发送，让向导在当前阶段接住它；
+              // 只有输入框为空时才用卷阶段按钮自己的 preciseAction。
+              run: (message: string) => message.trim().length > 0
+                ? sendMessage(message)
+                : sendMessage(volumeControl.label, {
+                  preciseAction: volumeControl.action, chapterSequence: props.session!.chapterSequence,
+                }) },
           } : {})}
           projectId={props.projectId}
           workspaceRootRef={props.workspaceRootRef}
@@ -950,6 +955,7 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
       credentialRef: activeProfile.credentialRef,
       apiProtocol: "openai_chat_completions",
       contextWindowTokens: 1,
+      maxOutputTokens: 1,
       apiKey: activeProfile.apiKey,
       hasApiKey: activeProfile.hasApiKey,
       thinkingModeEnabled: true,

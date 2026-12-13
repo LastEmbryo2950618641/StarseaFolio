@@ -185,6 +185,7 @@ it("loads all current work descriptions as system rules and refreshes them after
     const firstSystem = context.messages[0]
     expect(firstSystem?.role === "system" ? getSystemMessageText(firstSystem) : "").toContain("## 交锋、举证与人物措辞")
     expect(JSON.stringify(context.messages).split("## 交锋、举证与人物措辞")).toHaveLength(2)
+    expect(system).toContain("叙述偏短不等于对白也偏短")
     expect(system).toContain(secondRule)
     expect(system).toContain(calls <= 2 ? old : current)
     expect(system).not.toContain(calls <= 2 ? current : old)
@@ -1418,22 +1419,51 @@ it("does not execute a truncated call; Pi can retry with complete arguments and 
   expect(result.budgetAdvisory).toBeDefined(); expect(n).toBe(3)
 })
 
-it.each(["aborted", "error", "length"] as const)("keeps an already-verified write if the provider ends with %s, without blaming the author", async stop => {
+it.each(["aborted", "error"] as const)("keeps an already-verified write if the provider ends with %s, without blaming the author", async stop => {
   let n = 0
   const message = "模拟服务返回中断原因"
   const h = await book(context => {
     if (++n === 1) return batch(create(path, "persisted-write"))
     expect(n).toBe(2)
     expect(context.messages.at(-1)?.role === "toolResult" || context.messages.some(m => m.role === "toolResult" && m.toolCallId === "persisted-write" && !m.isError)).toBe(true)
-    return fauxAssistantMessage(fauxText("不完整的答复"), { stopReason: stop, ...(stop === "length" ? {} : { errorMessage: message }) })
+    return fauxAssistantMessage(fauxText("不完整的答复"), { stopReason: stop, errorMessage: message })
   })
-  await expect(chat(h, "保存灯声。不要改章节。" )).rejects.toThrow(stop === "aborted" ? /模型.*中断/u : stop === "length" ? /长度上限/u : message)
+  await expect(chat(h, "保存灯声。不要改章节。" )).rejects.toThrow(stop === "aborted" ? /模型.*中断/u : message)
   const result = await rpc(h.facade, h, "synopsis.conversation.list")
   const last = result.messages.at(-1)!
   expect(last.error).toBeTruthy(); expect(last.error).not.toContain("用户停止")
   expect(last.toolRuns).toMatchObject([{ runId: "persisted-write", status: "completed" }])
   expect(await readFile(join(h.workspaceRootRef, path), "utf8")).toBe(body)
   expect(nativeRows(h, result.session.sessionId).filter(m => m.role === "toolResult")).toMatchObject([{ toolCallId: "persisted-write", isError: false }])
+})
+
+it("continues a reply the provider cut off at its ceiling with a wider one instead of failing the turn", async () => {
+  let n = 0
+  const ceilings: (number | undefined)[] = []
+  const h = await book(context => {
+    if (++n === 1) return fauxAssistantMessage(fauxText("灯声刚刚落下，"), { stopReason: "length" })
+    expect(n).toBe(2)
+    expect(context.messages.some(message => message.role === "system" && getSystemMessageText(message).includes("接着写"))).toBe(true)
+    return fauxAssistantMessage(fauxText("售票员抬起了头。"))
+  }, undefined, { contextWindow: 300_000, onRequest: maxTokens => ceilings.push(maxTokens) })
+  const result = await chat(h, "写一句站台描写。")
+  expect(result.messages.at(-1)?.content).toBe("灯声刚刚落下，\n\n售票员抬起了头。")
+  expect(ceilings).toHaveLength(2)
+  expect(ceilings[1]!).toBeGreaterThan(ceilings[0]!)
+  const rows = nativeRows(h, result.session.sessionId).filter(m => m.role === "assistant")
+  expect(rows.map(m => [m.stopReason, m.content[0]?.type === "text" ? m.content[0].text : ""])).toEqual([
+    ["length", "灯声刚刚落下，"], ["stop", "售票员抬起了头。"],
+  ])
+})
+
+it("returns every continued segment with a note once the ceiling cannot be raised any further", async () => {
+  let n = 0
+  const h = await book(() => fauxAssistantMessage(fauxText(`第${++n}段。`), { stopReason: "length" }))
+  const result = await chat(h, "写一段很长的描写。")
+  expect(n).toBe(5)
+  expect(result.messages.at(-1)?.content).toContain("第1段。")
+  expect(result.messages.at(-1)?.content).toContain("第5段。")
+  expect(result.messages.at(-1)?.content).toContain("自动续写 4 次后仍未结束")
 })
 
 it("hides and restores a complete signed tool exchange, without resurrecting compacted calls", async () => {

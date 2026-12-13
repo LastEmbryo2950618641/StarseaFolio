@@ -28,6 +28,7 @@ export type ModelProfileRow = {
   credential_ref: string
   api_protocol: string
   context_window_tokens: number
+  max_output_tokens: number
   is_active: number
   position: number
   created_at: Timestamp

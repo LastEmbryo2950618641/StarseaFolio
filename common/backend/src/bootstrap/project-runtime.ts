@@ -326,6 +326,7 @@ export class ProjectRuntime {
             revisionTaskId,
             draftVersionId,
             model,
+            ...(typeof action.input.expectedContentDigest === "string" ? { expectedContentDigest: action.input.expectedContentDigest } : {}),
             ...(typeof action.input.deadlineMs === "number" ? { deadlineMs: action.input.deadlineMs } : {}),
           })
           const ok = published.status === "completed" && published.error === undefined
@@ -359,14 +360,16 @@ export class ProjectRuntime {
   }>): Promise<FolioUiState> {
     const runner = this.createFolioSkillRunner(input.model)
     await runner.initialize("starseafolio")
+    const actionId = input.actionId ?? randomUUID()
     await runner.enqueue({
-      actionId: input.actionId ?? randomUUID(),
+      actionId,
       name: input.name,
       createdAtMs: Date.now(),
       input: input.input ?? {},
     })
     if (input.drain === false) return new FolioWorkspace(this.workspaceRootRef).readUiState()
-    return runner.drainOnce()
+    // A confirmed version must not wait behind, or return the receipt of, another queued action.
+    return runner.drainOnce(input.name === "publish.confirm" ? actionId : undefined)
   }
 
   public async drainFolioActions(model?: AIModelPort): Promise<FolioUiState> {
@@ -405,6 +408,7 @@ export class ProjectRuntime {
     revisionTaskId: string
     draftVersionId: string
     model: AIModelPort
+    expectedContentDigest?: string
     deadlineMs?: number
     signal?: AbortSignal
   }>): Promise<Readonly<{
@@ -426,10 +430,12 @@ export class ProjectRuntime {
     if (revision === undefined) throw new Error("未找到当前章节的草稿")
     const version = await revisions.readDraftVersion(input.draftVersionId)
     if (version.revisionTaskId !== revision.revisionTaskId) throw new Error("草稿版本不属于指定修订")
+    if (version.source === "baseline") throw new Error("请先保存工作草稿，再发布正文")
     const reviewed = await revisions.review({
       revisionTaskId: input.revisionTaskId,
       draftVersionId: input.draftVersionId,
       requireLatestDraft: true,
+      ...(input.expectedContentDigest === undefined ? {} : { expectedContentDigest: input.expectedContentDigest }),
       workspaceRootRef: input.workspaceRootRef,
     }, input.model)
     const reviewId = reviewed.review?.reviewId

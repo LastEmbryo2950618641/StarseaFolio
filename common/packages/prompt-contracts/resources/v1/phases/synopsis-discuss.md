@@ -21,4 +21,4 @@
 
 ## 目标建议
 
-本轮涉及伏笔、高潮或其他叙事目标时，可依据 `activeGoals`、`chapterProgress` 和 `hookScheduleAudit` 提交 `goalProposals`。沿用已有目标的 `goalId`。`narrativeKind` 可为 `general`、`foreshadow` 或 `climax`。用 `set_chapter_progress` 提交本章进展，状态为 `planned`、`partial`、`achieved` 或 `missed`，在 `summary` 记录实际事件。伏笔跟进可用 `plantChapterSequence` 和 `payoffChapterSequence` 记录首埋与兑现时点，不确定的兑现章可以暂不填。未经宿主确认，不报告目标已变更。
+本轮讨论涉及伏笔、高潮或其他叙事目标时，主动用 `goal_progress` 工具提交提案，不必等作者逐条要求；只需讨论、目标与本章无关或本轮未形成具体目标时，不提交空提案。依据 `activeGoals`、`chapterProgress` 和 `hookScheduleAudit` 判断，沿用已有目标的 `goalId`。`create` 新增目标时 `content` 必填，`narrativeKind` 可为 `general`、`foreshadow` 或 `climax`；`set_chapter_progress` 填写本章进展时给出 `goalId`、`chapterSequence` 和记录实际事件的 `summary`，采纳后记为 `planned`。伏笔跟进可用 `plantChapterSequence` 和 `payoffChapterSequence` 记录首埋与兑现时点，不确定的兑现章可以暂不填。提案按项目设置自动采纳或留在创作台待作者采纳；未经采纳，不报告目标已变更。目标工具在生成过程中独立落库，不要把这些提案写进最终正文或留到回复末尾。

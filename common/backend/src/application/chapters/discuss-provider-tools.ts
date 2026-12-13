@@ -22,6 +22,7 @@ export const DISCUSS_PROVIDER_TOOL_NAMES = [
   "conversation_archive",
   "original_work_search",
   "original_work_download",
+  "goal_progress",
 ] as const
 
 export type DiscussProviderToolName = (typeof DISCUSS_PROVIDER_TOOL_NAMES)[number]
@@ -55,6 +56,7 @@ const TOOL_SUMMARIES: Readonly<Record<DiscussProviderToolName, string>> = {
   conversation_archive: "读取历史会话存档",
   original_work_search: "搜索同人原作资料",
   original_work_download: "下载同人原作章节",
+  goal_progress: "提交推演目标提案（新增目标或填写本章进展）；按项目设置自动采纳或待作者采纳，不改变确认权限",
 }
 
 const FLAT_TOOLS = new Set<DiscussProviderToolName>([

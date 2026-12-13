@@ -37,6 +37,7 @@ export const modelSelectionSchema = z.object({
   credentialRef: z.string().trim().min(1).max(300),
   apiProtocol: modelApiProtocolSchema.default("openai_chat_completions"),
   contextWindowTokens: z.number().int().positive().default(1_000_000),
+  maxOutputTokens: z.number().int().positive().default(16_384),
   apiKey: z.string().trim().min(1).max(4096).optional(),
   thinkingModeEnabled: z.boolean().default(true),
   reasoningEffort: deepSeekReasoningEffortSchema.default("high"),
@@ -295,8 +296,11 @@ export const chapterStartRevisionPayloadSchema = projectSettingsReadPayloadSchem
 export const chapterUpdateRevisionPayloadSchema = projectSettingsReadPayloadSchema.extend({
   revisionTaskId: idSchema,
   draftVersionId: idSchema.optional(),
+  createWorkingDraft: z.literal(true).optional(),
   heading: z.string().min(1),
   body: z.string().min(1),
+}).refine((input) => input.draftVersionId === undefined || input.createWorkingDraft !== true, {
+  message: "A working draft must either be created or updated by version ID",
 })
 export const chapterStartDraftPayloadSchema = projectSettingsReadPayloadSchema.extend({
   chapterSequence: z.number().int().positive(),
@@ -764,6 +768,7 @@ export const modelProfileSchema = z.object({
   credentialRef: z.string().trim().min(1).max(300),
   apiProtocol: modelApiProtocolSchema.default("openai_chat_completions"),
   contextWindowTokens: z.number().int().positive().default(1_000_000),
+  maxOutputTokens: z.number().int().positive().default(16_384),
   thinkingModeEnabled: z.boolean().default(true),
   reasoningEffort: deepSeekReasoningEffortSchema.default("high"),
   jsonModeEnabled: z.boolean().default(true),

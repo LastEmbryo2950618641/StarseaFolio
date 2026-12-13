@@ -482,7 +482,7 @@ export class ChapterRevisionService {
     }
     return {
       revisionTaskId,
-      versions: publishChapterDraftHistory(versions, currentBody),
+      versions: publishChapterDraftHistory(versions, currentBody, revision.status === "completed" ? undefined : revisionTaskId),
     }
   }
 
@@ -642,6 +642,17 @@ export class ChapterRevisionService {
     return this.dependencies.draftVersions.list(revisionTaskId)
   }
 
+  public async saveFirstWorkingDraft(revisionTaskId: string, heading: string, body: string): Promise<ChapterRevision> {
+    return this.serializeDraftWrite(revisionTaskId, async () => {
+      const versions = await this.ensureBaselineDraft(revisionTaskId)
+      if (versions.some((version) => version.source !== "baseline")) {
+        throw new RevisionConflictError("已出现新的工作草稿，请核对最新版本后再保存")
+      }
+      await this.appendDraftVersionLocked({ revisionTaskId, source: "manual", heading, body })
+      return toPublicRevision(await this.requireRevision(revisionTaskId))
+    })
+  }
+
   public async updateDraftVersion(revisionTaskId: string, versionId: string, heading: string, body: string): Promise<ChapterRevision> {
     return this.serializeDraftWrite(revisionTaskId, () => this.updateDraftVersionLocked(revisionTaskId, versionId, heading, body))
   }
@@ -713,6 +724,7 @@ export class ChapterRevisionService {
     revisionTaskId: string
     draftVersionId?: string
     requireLatestDraft?: boolean
+    expectedContentDigest?: string
     workspaceRootRef?: string
     maxModelCalls?: number
     deadlineMs?: number
@@ -722,6 +734,9 @@ export class ChapterRevisionService {
 
   private async reviewLocked(input: Parameters<ChapterRevisionService["review"]>[0], model: AIModelPort): Promise<ChapterRevision> {
     let revision = await this.requireRevision(input.revisionTaskId)
+    if (input.expectedContentDigest !== undefined && input.expectedContentDigest !== revision.contentDigest) {
+      throw new RevisionConflictError("这份草稿已变更，请核对当前版本后重新确认")
+    }
     if (input.draftVersionId !== undefined) {
       const draft = await this.readDraftVersion(input.draftVersionId)
       if (draft.revisionTaskId !== revision.revisionTaskId) throw new RevisionConflictError("Draft version belongs to a different revision")
@@ -1268,6 +1283,7 @@ function estimateTokenCount(value: string): number {
 function publishChapterDraftHistory(
   versions: readonly RevisionDraftVersion[],
   currentBody: string | undefined,
+  workingRevisionTaskId: string | undefined,
 ): RevisionDraftVersion[] {
   const unique: RevisionDraftVersion[] = []
   const seen = new Set<string>()
@@ -1280,7 +1296,9 @@ function publishChapterDraftHistory(
   return unique.map((version) => ({
     ...version,
     isLatest: version.versionId === latestId,
-    isCurrentOfficial: version.body === currentBody,
+    // A new working copy can have the same text as the published body.
+    isCurrentOfficial: version.body === currentBody
+      && (version.source === "baseline" || version.revisionTaskId !== workingRevisionTaskId),
   }))
 }
 

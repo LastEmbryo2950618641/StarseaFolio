@@ -29,6 +29,7 @@ function completeProfile(partial: Partial<ModelProfile> & Pick<ModelProfile, "id
     hasApiKey: false,
     apiProtocol: "openai_chat_completions",
     contextWindowTokens: 1_000_000,
+    maxOutputTokens: 65_536,
     thinkingModeEnabled: true,
     reasoningEffort: "high",
     jsonModeEnabled: false,

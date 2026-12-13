@@ -7,6 +7,7 @@ import { getModelCredential, listModelCatalog } from "../../api/client.js"
 import { MobileBottomSheet } from "../../components/MobileBottomSheet.js"
 import { UiTooltip } from "../../components/UiTooltip.js"
 import {
+  MAX_OUTPUT_TOKENS_OPTIONS,
   OPENAI_WIRE_STYLE_OPTIONS,
   PROTOCOL_FAMILY_OPTIONS,
   apiProtocolFromFamily,
@@ -145,6 +146,9 @@ export function ModelConfigurationDialog({ profiles, activeProfileId, onClose, o
     if (requireModel && profile.model.trim().length === 0) return "请选择模型"
     if (!Number.isSafeInteger(profile.contextWindowTokens) || profile.contextWindowTokens <= 0) {
       return "最大上下文必须是有效的正整数"
+    }
+    if (!Number.isSafeInteger(profile.maxOutputTokens) || profile.maxOutputTokens <= 0) {
+      return "单次输出上限必须是有效的正整数"
     }
     if (profile.apiKey.trim().length === 0 && !profile.hasApiKey) return "请输入 API Key"
     return undefined
@@ -391,6 +395,22 @@ export function ModelConfigurationDialog({ profiles, activeProfileId, onClose, o
             <label className="model-field">
               <span>最大上下文<small>该模型单次请求支持的上下文容量，是压缩计算的唯一来源</small></span>
               <input type="number" value={selectedProfile.contextWindowTokens} min={1} step={1} onChange={(event) => { updateSelected({ contextWindowTokens: Number(event.target.value) }); }} />
+            </label>
+            <label className="model-field">
+              <span>单次输出上限<small>单次回复最多生成的 token 数；默认随厂商，过长正文可调大</small></span>
+              <select
+                className="model-enum-select"
+                value={MAX_OUTPUT_TOKENS_OPTIONS.some((option) => option.value === selectedProfile.maxOutputTokens) ? selectedProfile.maxOutputTokens : ""}
+                data-testid="model-max-output-select"
+                onChange={(event) => { updateSelected({ maxOutputTokens: Number(event.target.value) }); }}
+              >
+                {!MAX_OUTPUT_TOKENS_OPTIONS.some((option) => option.value === selectedProfile.maxOutputTokens)
+                  ? <option value="" disabled>自定义 {selectedProfile.maxOutputTokens}</option>
+                  : null}
+                {MAX_OUTPUT_TOKENS_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>{option.label} · {option.hint}</option>
+                ))}
+              </select>
             </label>
             <div className="model-field">
               <span>深度思考<small>使用当前协议支持的原生推理能力</small></span>

@@ -4,7 +4,7 @@ import { rm } from "node:fs/promises"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import Database from "better-sqlite3"
-import { PROTOCOL_VERSION, type BackendMethod, type RevisionDraftVersion, type ChapterRevision, type ChapterRevisionReadResult, type SynopsisConversationSendResult } from "@starseafolio/contracts"
+import { PROTOCOL_VERSION, type BackendMethod, type RevisionDraftVersion, type ChapterRevision, type ChapterRevisionReadResult, type FolioUiState, type SynopsisConversationSendResult } from "@starseafolio/contracts"
 import type { AIModelPort } from "../src/application/turns/ports/ai-model-port.js"
 import { FakeAiModelAdapter } from "../src/infrastructure/models/fake-ai-model-adapter.js"
 import { serializeVolumePlanningState } from "../src/application/chapters/volume-planning-gate.js"
@@ -373,6 +373,34 @@ describe("workflow drafts and publication", () => {
       })
       const drafts = await call<ChapterRevisionReadResult[]>("chapter.draft.list")
       expect(drafts.some((draft) => draft.revisionTaskId === revision.revisionTaskId)).toBe(true)
+      const revisionTaskId = revision.revisionTaskId
+      const listVersions = () => call<{ versions: RevisionDraftVersion[] }>("chapter.revision.draftVersion.list", { revisionTaskId })
+      const [baseline] = (await listVersions()).versions
+      expect(baseline).toMatchObject({ source: "baseline" })
+      const publish = (draftVersionId: string, expectedContentDigest: string, chapterSequence = 1) => {
+        const actionId = randomUUID()
+        return call<FolioUiState>("folio.action.enqueue", {
+          actionId, name: "publish.confirm", input: { revisionTaskId, draftVersionId, expectedContentDigest, chapterSequence },
+        }).then((state) => { expect(state.run.runId).toBe(actionId); return state })
+      }
+      await expect(publish(baseline!.versionId, revision.contentDigest)).rejects.toThrow("请先保存工作草稿")
+
+      const heading = "第一章 改名后的正文"
+      const saved = await call<ChapterRevision>("chapter.updateRevision", { revisionTaskId, heading, body: chapter.body, createWorkingDraft: true })
+      const [, working] = (await listVersions()).versions
+      expect(working).toMatchObject({ source: "manual", parentVersionId: baseline!.versionId, isLatest: true, isCurrentOfficial: false })
+      await expect(call("chapter.updateRevision", { revisionTaskId, heading, body: "另一处并发保存", createWorkingDraft: true })).rejects.toThrow("新的工作草稿")
+      const update = await call<ChapterRevision>("chapter.updateRevision", { revisionTaskId, heading, body: "以最后一次保存为准。", draftVersionId: working!.versionId })
+      expect((await listVersions()).versions.map((version) => version.versionId)).toEqual([baseline!.versionId, working!.versionId])
+      expect(await call("chapter.read", { chapterId: chapter.chapterId })).toMatchObject({ body: chapter.body })
+      await expect(publish(working!.versionId, saved.contentDigest)).rejects.toThrow("草稿已变更")
+      await expect(publish(working!.versionId, update.contentDigest, 2)).rejects.toThrow("different chapter sequence")
+      expect(await call("chapter.readRevision", { revisionTaskId })).toMatchObject({ status: "editing", graphSyncStatus: "not_started" })
+
+      await call("folio.action.enqueue", { actionId: randomUUID(), name: "creationDesk.send", input: { text: "older queued action" }, drain: false })
+      expect((await publish(working!.versionId, update.contentDigest)).run.status).toBe("completed")
+      expect(await call("chapter.readRevision", { revisionTaskId })).toMatchObject({ status: "completed", submissionMode: "reviewed" })
+      expect(await call("chapter.read", { chapterId: chapter.chapterId })).toMatchObject({ heading, body: "以最后一次保存为准。" })
     } finally {
       await harness.container.close()
       await rm(harness.root, { recursive: true, force: true })
