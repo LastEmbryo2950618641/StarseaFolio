@@ -155,6 +155,15 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     this.clientPromise = client === undefined ? this.createClient() : Promise.resolve(client)
   }
 
+  private completionThinking(forceThinking = false): Pick<DeepSeekCompletionInput, "thinking" | "reasoningEffort"> {
+    // An explicit "none" takes precedence even when a caller requests thinking.
+    const enabled = this.config.reasoningEffort !== "none"
+      && (forceThinking || this.config.thinkingModeEnabled)
+    return enabled
+      ? { thinking: { type: "enabled" }, reasoningEffort: this.config.reasoningEffort }
+      : { thinking: { type: "disabled" } }
+  }
+
   public async compressContext(input: ContextCompressionInput): Promise<ContextCompressionResult> {
     input.signal?.throwIfAborted()
     const client = await this.clientPromise
@@ -178,7 +187,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     const response = await this.completeWithRetry(client, {
       model: this.config.model,
       messages,
-      thinking: { type: "disabled" },
+      ...this.completionThinking(),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
       maxTokens: 4_096,
     })
@@ -511,17 +520,13 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
           : Math.max(1, request.remainingBudget.modelRequestDeadlineAtMs - Date.now()),
         Math.max(1, request.remainingBudget.deadlineAtMs - Date.now()),
       )
-      // 「效果=无」(reasoningEffort=none) 是用户显式关闭思考的最强信号：
-      // 即使调用方传 forceThinking，也不能把它重新打开。
-      const thinkingEnabled = this.config.reasoningEffort !== "none"
-        && (options?.forceThinking === true || this.config.thinkingModeEnabled)
+      const thinking = this.completionThinking(options?.forceThinking)
       const completionInput: DeepSeekCompletionInput = {
         model: this.config.model,
         messages,
         ...(!textOutput && this.config.jsonModeEnabled ? { responseFormat: { type: "json_object" as const } } : {}),
         signal: mergeExecutionSignals(options?.signal, AbortSignal.timeout(timeoutMs)),
-        thinking: { type: thinkingEnabled ? "enabled" : "disabled" },
-        ...(thinkingEnabled ? { reasoningEffort: this.config.reasoningEffort } : {}),
+        ...thinking,
         ...(options?.onPartial === undefined ? {} : { onPartial: options.onPartial }),
         ...(textOutput ? { tools: options?.discussToolNames === undefined
           ? DISCUSS_PROVIDER_TOOLS.filter(({ function: tool }) => !["read_file", "write_file", "edit_file"].includes(tool.name))
@@ -536,8 +541,8 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         messageCount: messages.length,
         messageCharacters: messages.reduce((total, message) => total + message.content.length, 0),
         timeoutMs,
-        thinkingEnabled,
-        reasoningEffort: thinkingEnabled ? this.config.reasoningEffort : undefined,
+        thinkingEnabled: thinking.thinking?.type === "enabled",
+        reasoningEffort: thinking.reasoningEffort,
         jsonModeEnabled: this.config.jsonModeEnabled,
         streaming: options?.onPartial !== undefined,
         maxTokens: completionInput.maxTokens,

@@ -2480,6 +2480,38 @@ describe("DeepSeekAiModelAdapter", () => {
     }
   })
 
+  it.each([
+    { effort: "high" as const, expected: { effort: "high", summary: "detailed" } },
+    { effort: "none" as const, expected: { effort: "none" } },
+  ])("uses the selected Responses reasoning effort ($effort) for ingestion compression", async ({ effort, expected }) => {
+    let received: Record<string, unknown> = {}
+    const server = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on("data", (chunk: Buffer) => { chunks.push(chunk) })
+      request.on("end", () => {
+        received = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>
+        response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+          status: "completed", output_text: "Compressed chapter context.",
+        }))
+      })
+    })
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve) })
+    const { port } = server.address() as AddressInfo
+    try {
+      const adapter = new DeepSeekAiModelAdapter(
+        { ...defaultDeepSeekRuntimeConfig, apiProtocol: "openai_responses", baseUrl: `http://127.0.0.1:${String(port)}`,
+          maxAttempts: 1, thinkingModeEnabled: true, reasoningEffort: effort },
+        { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot),
+      )
+      const result = await adapter.compressContext({ texts: ["Chapter text."], businessStage: "ingestion" })
+      expect(received.reasoning).toEqual(expected)
+      expect(result.summary).toBe("Compressed chapter context.")
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => { server.close(() => { resolve() }) })
+    }
+  })
+
   it("explicitly disables Responses reasoning for write-scope classification", async () => {
     let received: Record<string, unknown> = {}
     const server = createServer((request, response) => {
