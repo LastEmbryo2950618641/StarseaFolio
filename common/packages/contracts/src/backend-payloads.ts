@@ -31,6 +31,31 @@ export const modelReasoningEffortSchema = z.enum(["none", "minimal", "low", "med
 export const deepSeekReasoningEffortSchema = modelReasoningEffortSchema
 export const modelServiceTierSchema = z.enum(["auto", "default", "flex", "priority", "fast"])
 
+export function parseJsonModeParameters(text: string): Record<string, unknown> {
+  const value: unknown = JSON.parse(text)
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("请输入 JSON 参数对象")
+  const entries = Object.entries(value)
+  if (entries.length !== 1 || !["response_format", "text", "output_config"].includes(entries[0]![0])) {
+    throw new Error("只允许一个 JSON 响应参数：response_format、text 或 output_config")
+  }
+  const format = entries[0]![1]
+  if (format === null || typeof format !== "object" || Array.isArray(format)) throw new Error("JSON 响应参数的值必须是对象")
+  if (entries[0]![0] !== "response_format" && Object.keys(format).some((key) => key !== "format")) {
+    throw new Error("text 或 output_config 下只允许 format")
+  }
+  return Object.fromEntries(entries)
+}
+
+export function defaultJsonModeParameters(protocol?: z.infer<typeof modelApiProtocolSchema>): string {
+  if (protocol === "openai_responses") return '{"text":{"format":{"type":"json_object"}}}'
+  if (protocol === "anthropic_messages") return '{"output_config":{"format":{"type":"json_schema","schema":"$phaseSchema"}}}'
+  return '{"response_format":{"type":"json_object"}}'
+}
+
+export const jsonModeParametersSchema = z.string().trim().max(16_384).refine((text) => {
+  try { parseJsonModeParameters(text); return true } catch { return false }
+}, "无效的 JSON 响应参数")
+
 export const modelSelectionSchema = z.object({
   baseUrl: z.url(),
   model: z.string().trim().min(1).max(200),
@@ -42,6 +67,7 @@ export const modelSelectionSchema = z.object({
   thinkingModeEnabled: z.boolean().default(true),
   reasoningEffort: deepSeekReasoningEffortSchema.default("high"),
   jsonModeEnabled: z.boolean().default(true),
+  jsonModeParameters: jsonModeParametersSchema.optional(),
   disableResponseStorage: z.boolean().default(true),
   serviceTier: modelServiceTierSchema.default("auto"),
   /** Per-request HTTP timeout from app「网络」settings. */
@@ -772,6 +798,7 @@ export const modelProfileSchema = z.object({
   thinkingModeEnabled: z.boolean().default(true),
   reasoningEffort: deepSeekReasoningEffortSchema.default("high"),
   jsonModeEnabled: z.boolean().default(true),
+  jsonModeParameters: jsonModeParametersSchema.optional(),
   disableResponseStorage: z.boolean().default(true),
   serviceTier: modelServiceTierSchema.default("auto"),
 })

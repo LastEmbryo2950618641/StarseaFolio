@@ -12,6 +12,7 @@ export type ModelProfile = Readonly<{
   thinkingModeEnabled: boolean
   reasoningEffort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
   jsonModeEnabled: boolean
+  jsonModeParameters?: string | undefined
   disableResponseStorage: boolean
   serviceTier: "auto" | "default" | "flex" | "priority" | "fast"
 }>

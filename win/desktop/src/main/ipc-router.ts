@@ -498,6 +498,7 @@ async function saveModelProfiles(backend: BackendProcess, vault: FileCredentialV
       thinkingModeEnabled: profile.thinkingModeEnabled,
       reasoningEffort: profile.reasoningEffort,
       jsonModeEnabled: profile.jsonModeEnabled,
+      ...(profile.jsonModeParameters === undefined ? {} : { jsonModeParameters: profile.jsonModeParameters }),
       disableResponseStorage: profile.disableResponseStorage,
       serviceTier: profile.serviceTier,
     })),

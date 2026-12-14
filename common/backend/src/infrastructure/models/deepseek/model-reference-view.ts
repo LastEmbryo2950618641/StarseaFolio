@@ -134,11 +134,13 @@ function registerGoalCollections(value: unknown, registry: ReferenceRegistry): v
 
 function readGraphReferencePairs(request: PhaseRequestEnvelope, registry: ReferenceRegistry): string[] {
   if (!isRecord(request.input) || !Array.isArray(request.input.readEvidence)) return []
-  return request.input.readEvidence.flatMap((evidence) => {
-    if (!isRecord(evidence) || (evidence.ownerKind !== "node" && evidence.ownerKind !== "link")) return []
-    if (typeof evidence.readId !== "string" || typeof evidence.ownerId !== "string") return []
-    return [`${registry.tokenFor(evidence.readId)} -> ${registry.tokenFor(evidence.ownerId)}`]
-  })
+  return [...new Set(request.input.readEvidence.flatMap((evidence) => {
+    if (!isRecord(evidence) || typeof evidence.readId !== "string") return []
+    const readToken = registry.tokenFor(evidence.readId)
+    const owners = [evidence, ...(Array.isArray(evidence.relatedOwnerRefs) ? evidence.relatedOwnerRefs : [])]
+    return owners.flatMap((owner) => isRecord(owner) && (owner.ownerKind === "node" || owner.ownerKind === "link")
+      && typeof owner.ownerId === "string" ? [`${readToken} -> ${registry.tokenFor(owner.ownerId)}`] : [])
+  }))]
 }
 
 function readRevisionReadTokens(request: PhaseRequestEnvelope, registry: ReferenceRegistry): string[] {

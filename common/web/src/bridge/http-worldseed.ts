@@ -68,6 +68,7 @@ type DesktopModelProfile = Readonly<{
   thinkingModeEnabled: boolean
   reasoningEffort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
   jsonModeEnabled: boolean
+  jsonModeParameters?: string
   disableResponseStorage: boolean
   serviceTier: "auto" | "default" | "flex" | "priority" | "fast"
 }>
@@ -136,6 +137,7 @@ async function asDesktopProfiles(raw: Readonly<{
       thinkingModeEnabled: profile.thinkingModeEnabled !== false,
       reasoningEffort: (typeof profile.reasoningEffort === "string" ? profile.reasoningEffort : "high") as DesktopModelProfile["reasoningEffort"],
       jsonModeEnabled: profile.jsonModeEnabled !== false,
+      ...(typeof profile.jsonModeParameters === "string" ? { jsonModeParameters: profile.jsonModeParameters } : {}),
       disableResponseStorage: profile.disableResponseStorage !== false,
       serviceTier: (typeof profile.serviceTier === "string" ? profile.serviceTier : "auto") as DesktopModelProfile["serviceTier"],
     }

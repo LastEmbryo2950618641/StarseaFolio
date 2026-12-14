@@ -3288,10 +3288,23 @@ export class SynopsisConversationService {
           })),
         } : {}),
         signal,
+      }).catch((error: unknown) => {
+        if (typeof error === "object" && error !== null && "usage" in error) {
+          const usage = error.usage
+          if (typeof usage === "object" && usage !== null && "inputTokens" in usage && typeof usage.inputTokens === "number"
+            && "outputTokens" in usage && typeof usage.outputTokens === "number") {
+            synopsisConversationStreamHub.addUsage(input.projectId, {
+              inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
+              ...("cacheHitInputTokens" in usage && typeof usage.cacheHitInputTokens === "number" ? { cacheHitInputTokens: usage.cacheHitInputTokens } : {}),
+              ...("cacheMissInputTokens" in usage && typeof usage.cacheMissInputTokens === "number" ? { cacheMissInputTokens: usage.cacheMissInputTokens } : {}),
+            }, this.dependencies.now())
+          }
+        }
+        throw error
       })
+      synopsisConversationStreamHub.addUsage(input.projectId, result.usage, this.dependencies.now())
       if (cancelled()) throw new SynopsisSendCancelledError()
       signal.throwIfAborted()
-      synopsisConversationStreamHub.addUsage(input.projectId, result.usage, this.dependencies.now())
       if (result.verdict === "pass") return finish("completed", `去 AI 味审核通过（${input.draftLabel}）。`, false)
       const ops = result.ops ?? []
       const notes = result.issues.map((issue, index) => `${String(index + 1)}. ${issue}`).join("\n")

@@ -191,8 +191,8 @@ describe("TurnOrchestrator", () => {
       evidence.ownerId === "表现输出/描写规则/去AI味.md"
     ))
     expect(deaiEvidence?.semanticText).toContain("【描写·去AI味参考】")
-    expect(deaiEvidence?.semanticText).toContain("眼中闪过")
-    expect(deaiEvidence?.semanticText).toContain("保留人物表达的目的、对象与因果")
+    expect(deaiEvidence?.semanticText).toContain("以下是判断问题的方法，不是禁词表")
+    expect(deaiEvidence?.semanticText).toContain("改时不偷换人物的目的、对象、选择、情节和视角")
     const ownerIds = interpretInput?.readEvidence.map((evidence) => evidence.ownerId) ?? []
     expect(ownerIds).not.toContain("表现输出/描写规则/默认描写规则.md")
     expect(ownerIds).not.toContain("表现输出/描写规则/自动.md")
@@ -1353,7 +1353,9 @@ describe("TurnOrchestrator", () => {
       execute: (request) => {
         calls += 1
         if (request.phase === "graph_structure_plan") {
-          return Promise.reject(new Error("simulated model failure"))
+          return Promise.reject(Object.assign(new Error("simulated model failure"), {
+            usage: { modelCalls: 2, inputTokens: 50_400, outputTokens: 16, latencyMs: 120, provider: "deepseek", model: "test-model" },
+          }))
         }
         return fake.execute(request)
       },
@@ -1372,7 +1374,11 @@ describe("TurnOrchestrator", () => {
     expect(readdirSync(join(fixture.workspaceRoot, "章节正文"))).toEqual([])
     const interruptedTask = await fixture.database.selectFrom("tasks").selectAll().executeTakeFirstOrThrow()
     expect(interruptedTask.status).toBe("awaiting_user_decision")
-    expect((await fixture.persistence.listPhaseRuns(interruptedTask.id)).at(-1)?.status).toBe("failed")
+    const failedRun = (await fixture.persistence.listPhaseRuns(interruptedTask.id)).at(-1)
+    expect(failedRun?.status).toBe("failed")
+    expect(await fixture.database.selectFrom("kv_usage").selectAll().where("phase_run_id", "=", failedRun!.phaseRunId).execute()).toEqual([
+      expect.objectContaining({ total_input_tokens: 50_400, output_tokens: 16, model: "test-model" }),
+    ])
     expect((await fixture.database.selectFrom("artifact_scopes").selectAll().executeTakeFirstOrThrow()).visibility).toBe("pending")
     expect(await fixture.documentRepository.listCommittedChapters(fixture.projectId)).toEqual([])
   })
@@ -4243,20 +4249,37 @@ describe("TurnOrchestrator", () => {
     }
     const chainBeforeCompaction = await fixture.database.selectFrom("model_context_chains")
       .selectAll().executeTakeFirstOrThrow()
+    const archivedReadId = "evidence_999999"
+    // Add evidence to just the oldest request, so later visible requests cannot legitimately carry it.
+    const oldestRequest = await fixture.database.selectFrom("model_context_messages").select("origin_phase_run_id")
+      .where("task_id", "=", first.taskId).where("kind", "=", "phase_request")
+      .orderBy("sequence_no").executeTakeFirstOrThrow()
+    await fixture.database.updateTable("phase_runs").set({
+      request_json: sql<string>`json_insert(request_json, '$.input.readEvidence[#]', json_set(json_extract(request_json, '$.input.readEvidence[0]'), '$.readId', ${archivedReadId}, '$.ownerId', '参考文件/仅旧请求.md'))`,
+    }).where("id", "=", oldestRequest.origin_phase_run_id!).execute()
     const inheritedBeforeCompaction = await fixture.persistence.listVisibleModelContextEvidence(
       chainBeforeCompaction.id,
     )
+    expect(inheritedBeforeCompaction.some((item) => item.readId === archivedReadId)).toBe(true)
+    const inheritedAtFirstCall: string[] = []
     let secondInterpretInput: TurnPhaseInput | undefined
     const compactingModel: AIModelPort = {
       info: secondModel.info,
       compressContext: (input) => fake.compressContext(input),
-      execute: (request, options) => {
-        if (request.phase === "interpret") secondInterpretInput = request.input as TurnPhaseInput
+      execute: async (request, options) => {
+        if (request.phase === "interpret") {
+          secondInterpretInput = request.input as TurnPhaseInput
+          const visible = await fixture.persistence.listVisibleModelContextEvidence(chainBeforeCompaction.id)
+          inheritedAtFirstCall.push(...visible.map((item) => item.readId))
+        }
         return secondModel.execute(request, options)
       },
     }
 
-    await expect(fixture.createOrchestrator(compactingModel, fixture.commit).execute({
+    const compactionEvents: Array<{ event: string; fields: unknown }> = []
+    await expect(fixture.createOrchestrator(compactingModel, fixture.commit, { log: (_level, event, fields) => {
+      if (event.includes("compaction")) compactionEvents.push({ event, fields })
+    } }).execute({
       projectId: fixture.projectId,
       workspaceRootRef: fixture.workspaceRoot,
       internalStore: fixture.store,
@@ -4274,11 +4297,14 @@ describe("TurnOrchestrator", () => {
       .reduce((total, message) => total + message.token_estimate, 0)
 
     expect(oldMessages.length).toBeGreaterThan(1)
-    expect(oldMessages.filter((message) => message.kind !== "canonical_chapter")
-      .every((message) => message.hidden_at !== null)).toBe(true)
-    expect(secondInterpretInput?.readEvidence.some((evidence) => (
-      inheritedBeforeCompaction.some((inherited) => inherited.readId === evidence.readId)
-    ))).toBe(false)
+    expect(oldMessages.some((message) => message.kind === "phase_request" && message.hidden_at !== null)).toBe(true)
+    expect(compactionEvents.map(({ event }) => event)).toContain("context.preinherit_compaction.applied")
+    expect(compactionEvents.map(({ event }) => event)).not.toContain("context.compaction.applied")
+    expect(secondInterpretInput).toBeDefined()
+    const visibleIds = new Set(inheritedAtFirstCall)
+    const foldedIds = new Set(inheritedBeforeCompaction.filter((item) => !visibleIds.has(item.readId)).map((item) => item.readId))
+    expect(foldedIds.size).toBeGreaterThan(0)
+    expect(secondInterpretInput?.readEvidence.filter((item) => foldedIds.has(item.readId))).toEqual([])
     expect(chain.token_estimate).toBe(visibleTokens)
     expect(await fixture.database.selectFrom("model_context_chains").selectAll().execute()).toHaveLength(1)
   })

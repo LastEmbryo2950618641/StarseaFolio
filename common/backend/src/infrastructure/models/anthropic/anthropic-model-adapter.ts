@@ -122,6 +122,7 @@ async function completeAnthropicMessages(
   const anthropicTools = toAnthropicTools(input.tools)
   const offeredToolNames = new Set(anthropicTools.map((tool) => tool.name))
   const body: Record<string, unknown> = {
+    ...input.jsonModeParameters,
     model: input.model,
     max_tokens: maxTokens,
     messages,

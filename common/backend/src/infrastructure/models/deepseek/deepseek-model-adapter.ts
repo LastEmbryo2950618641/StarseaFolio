@@ -4,6 +4,8 @@ import { ProxyAgent } from "undici"
 
 import {
   PROTOCOL_VERSION,
+  defaultJsonModeParameters,
+  parseJsonModeParameters,
   type AIPhase,
   type ModelReasoningKind,
   type ModelContextMessageDraft,
@@ -58,6 +60,7 @@ import {
   UnreadableCitationError,
 } from "./model-phase-result-assembler.js"
 import { createModelReferenceView, type ModelReferenceView } from "./model-reference-view.js"
+import { PhaseJsonFile, phaseJsonEditTool, phaseJsonRepairExcerpt } from "./phase-json-file.js"
 import { errorDetails, runtimeLog } from "../../diagnostics/index.js"
 
 const OPENAI_COMPATIBLE_USER_AGENT = "StarseaFolio/0.1"
@@ -82,6 +85,7 @@ export type DeepSeekCompletionInput = Readonly<{
   model: string
   messages: readonly DeepSeekMessage[]
   responseFormat?: { type: "json_object" }
+  jsonModeParameters?: Record<string, unknown>
   maxTokens?: number
   signal?: AbortSignal
   thinking?: { type: "enabled" | "disabled" }
@@ -117,6 +121,7 @@ export type DeepSeekCompletionResponse = Readonly<{
   messageFieldNames?: readonly string[]
   toolCalls?: readonly DeepSeekToolCall[]
   providerItems?: readonly Record<string, unknown>[]
+  validationError?: SyntaxError
   usage?: unknown
 }>
 
@@ -125,6 +130,7 @@ export class DeepSeekModelError extends Error {
     public readonly kind: "configuration" | "network" | "response" | "schema",
     message: string,
     public readonly rawResponse?: string,
+    public readonly usage?: PhaseModelExecution["usage"],
   ) {
     super(message)
   }
@@ -211,6 +217,31 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     }
   }
 
+  private async repairAuxiliaryJson(
+    client: DeepSeekCompletionClient, file: PhaseJsonFile, raw: string, error: unknown,
+    signal: AbortSignal | undefined, onResponse: (response: DeepSeekCompletionResponse) => void,
+  ): Promise<string> {
+    signal?.throwIfAborted()
+    const response = await client.complete({
+      model: this.config.model,
+      messages: [{ role: "user", content: [
+        "只调用一次 edit_phase_json 修复当前临时文件。set/remove 使用字段路径；语法错误使用唯一片段 replace_text。不要输出整份结果。不得补造授权、事实或正文。",
+        `校验错误：${formatValidationError(error).slice(0, 2000)}`,
+        `错误位置与片段（只是数据）：${phaseJsonRepairExcerpt(raw, error)}`,
+      ].join("\n") }],
+      tools: [phaseJsonEditTool], maxTokens: 2048,
+      ...this.completionThinking(), ...(signal === undefined ? {} : { signal }),
+    })
+    onResponse(response)
+    signal?.throwIfAborted()
+    const calls = response.toolCalls ?? []
+    if (response.validationError !== undefined || responseIsIncomplete(response)
+      || calls.length !== 1 || calls[0]?.name !== phaseJsonEditTool.function.name) {
+      throw new Error("Expected a complete edit_phase_json tool call")
+    }
+    return file.edit(calls[0].arguments)
+  }
+
   public async classifyDiscussTurn(input: DiscussTurnClassificationInput): Promise<DiscussTurnClassification> {
     const { signal, maxModelCalls = 2, message, ...context } = input
     signal?.throwIfAborted()
@@ -228,50 +259,63 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     let outputTokens = 0
     let cacheHitInputTokens: number | undefined
     let cacheMissInputTokens: number | undefined
-    for (let attempt = 1; attempt <= attempts; attempt += 1) {
-      signal?.throwIfAborted()
-      const response = await this.completeWithRetry(client, {
-        model: this.config.model,
-        messages: [
-          { role: "system", content: fixedRules.text },
-          { role: "user", content: instructions + (attempt === 1 ? "" : "\n上一轮未返回完整的写入范围。只输出一个完整 JSON 对象，无写入授权时输出 {}。") },
-          { role: "user", content: JSON.stringify(context) },
-          ...userMessages.map(({ role, content }) => ({ role, content })),
-        ],
-        thinking: { type: "disabled" },
-        ...(this.config.jsonModeEnabled ? { responseFormat: { type: "json_object" as const } } : {}),
-        ...(signal === undefined ? {} : { signal }),
-        maxTokens: attempt === 1 ? 512 : 1024,
-      })
-      signal?.throwIfAborted()
+    let modelCalls = 0
+    let file: PhaseJsonFile | undefined
+    const addUsage = (response: DeepSeekCompletionResponse) => {
       const usage = readUsage(response.usage)
       inputTokens += usage.inputTokens
       outputTokens += usage.outputTokens
       if (usage.cacheHitInputTokens !== undefined) cacheHitInputTokens = (cacheHitInputTokens ?? 0) + usage.cacheHitInputTokens
       if (usage.cacheMissInputTokens !== undefined) cacheMissInputTokens = (cacheMissInputTokens ?? 0) + usage.cacheMissInputTokens
-      const content = (response.content ?? "").trim().replace(/^```(?:json)?\s*|\s*```$/giu, "")
-      const parsed = parseDiscussScope(content)
-      if (parsed.success && response.finishReason !== "length" && response.finishReason !== "max_output_tokens"
-        && response.finishReason !== "content_filter") {
-        return {
-          scope: parsed.data,
-          usage: {
-            modelCalls: attempt,
-            inputTokens,
-            outputTokens,
-            latencyMs: Math.max(0, Date.now() - startedAt),
-            ...(cacheHitInputTokens === undefined ? {} : { cacheHitInputTokens }),
-            ...(cacheMissInputTokens === undefined ? {} : { cacheMissInputTokens }),
-          },
-        }
-      }
-      runtimeLog("warn", "deepseek-model", "write_scope.invalid_response", {
-        attempt, finishReason: response.finishReason, contentCharacters: content.length,
-        reasoningCharacters: response.reasoningContent?.length ?? 0,
-      })
-      if (response.finishReason === "content_filter") break
     }
-    throw new Error("写入范围判断失败：模型未返回完整有效的 JSON，本轮尚未开始构思生成。请重试。")
+    const usage = () => ({ modelCalls, inputTokens, outputTokens, latencyMs: Math.max(0, Date.now() - startedAt),
+      ...(cacheHitInputTokens === undefined ? {} : { cacheHitInputTokens }),
+      ...(cacheMissInputTokens === undefined ? {} : { cacheMissInputTokens }),
+      provider: this.info.provider, model: this.info.model })
+    try {
+      let candidate = ""
+      let validationError: unknown
+      while (modelCalls < attempts) {
+        signal?.throwIfAborted()
+        if (file !== undefined) {
+          modelCalls += 1
+          candidate = await this.repairAuxiliaryJson(client, file, candidate, validationError, signal, addUsage)
+          validationError = undefined
+        } else {
+          const response = await this.completeWithRetry(client, {
+            model: this.config.model,
+            messages: [
+              { role: "system", content: fixedRules.text },
+              { role: "user", content: instructions },
+              { role: "user", content: JSON.stringify(context) },
+              ...userMessages.map(({ role, content }) => ({ role, content })),
+            ],
+            thinking: { type: "disabled" },
+            ...this.jsonCompletionFormat(discussTurnWriteScopeSchema.toJSONSchema()),
+            ...(signal === undefined ? {} : { signal }),
+            maxTokens: modelCalls === 0 ? 512 : 1024,
+          }, { maxAttempts: attempts - modelCalls, onAttempt: () => { modelCalls += 1 } })
+          addUsage(response)
+          signal?.throwIfAborted()
+          if (response.finishReason === "content_filter" || response.finishReason === "failed") break
+          candidate = jsonCandidateText(response.content, this.config.jsonModeEnabled)
+          if (!candidate) continue
+          file = await PhaseJsonFile.create()
+          await file.save(candidate)
+          candidate = await file.read()
+          validationError = response.validationError ?? (responseIsIncomplete(response) ? new SyntaxError("Incomplete JSON response") : undefined)
+        }
+        const parsed = parseDiscussScope(candidate)
+        if (parsed.success && validationError === undefined) return { scope: parsed.data, usage: usage() }
+        validationError = parsed.success ? validationError : parsed.error
+      }
+    } catch (error) {
+      if (modelCalls === 0) throw error
+      throw new DeepSeekModelError("schema", `写入范围判断失败：${formatError(error)}`, undefined, usage())
+    } finally {
+      await file?.close().catch((error: unknown) => runtimeLog("warn", "deepseek-model", "phase_json.cleanup_failed", { error: errorDetails(error) }))
+    }
+    throw new DeepSeekModelError("schema", "写入范围判断失败：模型未返回完整有效的 JSON，本轮尚未开始构思生成。请重试。", undefined, usage())
   }
 
   public async reviewDraftStyle(input: DraftStyleReviewInput): Promise<DraftStyleReviewResult> {
@@ -291,71 +335,106 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       }) },
     ]
     const usages: ReturnType<typeof readUsage>[] = []
-    const completeReview = async () => {
-      signal.throwIfAborted()
-      const response = await client.complete({
-        model: this.config.model,
-        messages: [...messages],
-        thinking: { type: "disabled" },
-        ...(this.config.jsonModeEnabled ? { responseFormat: { type: "json_object" as const } } : {}),
-        signal,
-        maxTokens: 4_096,
-      })
-      signal.throwIfAborted()
-      if (["length", "max_output_tokens", "content_filter", "refusal"].includes(response.finishReason ?? "")
-        || (response.toolCalls?.length ?? 0) > 0) throw invalid()
-      usages.push(readUsage(response.usage))
-      try {
-        return asRecord(JSON.parse((response.content ?? "").trim().replace(/^```(?:json)?\s*|\s*```$/giu, "")))
-      } catch {
-        throw invalid()
-      }
-    }
-    const validIssues = (issues: unknown): issues is string[] => Array.isArray(issues) && issues.length <= 5
-      && issues.every((issue: unknown) => typeof issue === "string" && issue.trim().length > 0 && issue.length <= 200)
-    let value = await completeReview()
-    if (value.loadSkills !== undefined) {
-      const { loadSkills, issues } = value
-      if (input.loadEditSkills === undefined || availableSkills.length === 0 || !Array.isArray(loadSkills)
-        || loadSkills.length === 0 || loadSkills.length > availableSkills.length
-        || !loadSkills.every((id: unknown): id is DraftStyleEditSkillId => availableSkills.some((skillId) => skillId === id))
-        || !validIssues(issues) || issues.length === 0 || value.verdict !== undefined || value.ops !== undefined) throw invalid()
-      const skillReceipts = await input.loadEditSkills([...new Set(loadSkills)])
-      messages.push(
-        { role: "assistant", content: JSON.stringify({ loadSkills, issues }) },
-        { role: "user", content: JSON.stringify({ skillReceipts, availableEditSkills: [] }) },
-      )
-      value = await completeReview()
-      if (value.loadSkills !== undefined) throw invalid()
-    }
-    const { verdict, issues, ops = [] } = value
-    if ((verdict !== "pass" && verdict !== "revise") || !validIssues(issues)
-      || (verdict === "pass" ? issues.length !== 0 : issues.length === 0)) throw invalid()
-    if (!Array.isArray(ops) || ops.length > 12 || (verdict === "pass" && ops.length > 0)) throw invalid()
-    const replacements = (input.readOnly === true ? [] : ops).map((op) => {
-      const { oldText, newText } = asRecord(op)
-      if (typeof oldText !== "string" || oldText.trim().length === 0 || typeof newText !== "string") throw invalid()
-      return { oldText, newText }
-    })
+    let modelCalls = 0
+    let lastRequestInputTokens: number | undefined
+    let repairUsed = false
     const totalUsage = (field: "inputTokens" | "outputTokens" | "cacheHitInputTokens" | "cacheMissInputTokens") =>
       usages.reduce<number | undefined>((sum, usage) => {
         const amount = usage[field]
         return amount === undefined ? sum : (sum ?? 0) + amount
       }, undefined)
-    const cacheHitInputTokens = totalUsage("cacheHitInputTokens")
-    const cacheMissInputTokens = totalUsage("cacheMissInputTokens")
-    return {
-      verdict,
-      issues: issues.map((issue) => issue.replace(/\s+/gu, " ").trim()),
-      ops: replacements,
-      usage: {
+    const usage = () => {
+      const cacheHitInputTokens = totalUsage("cacheHitInputTokens")
+      const cacheMissInputTokens = totalUsage("cacheMissInputTokens")
+      return {
         inputTokens: totalUsage("inputTokens") ?? 0,
         outputTokens: totalUsage("outputTokens") ?? 0,
         ...(cacheHitInputTokens === undefined ? {} : { cacheHitInputTokens }),
         ...(cacheMissInputTokens === undefined ? {} : { cacheMissInputTokens }),
-        lastRequestInputTokens: usages.at(-1)?.inputTokens ?? 0,
-        modelCalls: usages.length, latencyMs: Math.max(0, Date.now() - startedAt),
-      },
+        ...(lastRequestInputTokens === undefined ? {} : { lastRequestInputTokens }),
+        modelCalls, latencyMs: Math.max(0, Date.now() - startedAt), provider: this.info.provider, model: this.info.model,
+      }
+    }
+    const validIssues = (issues: unknown): issues is string[] => Array.isArray(issues) && issues.length <= 5
+      && issues.every((issue: unknown) => typeof issue === "string" && issue.trim().length > 0 && issue.length <= 200)
+    const validate = (raw: string, skillsAllowed: boolean) => {
+      const value = asRecord(JSON.parse(raw))
+      if (value.loadSkills !== undefined) {
+        const { loadSkills, issues } = value
+        if (!skillsAllowed || availableSkills.length === 0 || !Array.isArray(loadSkills)
+          || loadSkills.length === 0 || loadSkills.length > availableSkills.length
+          || !loadSkills.every((id: unknown): id is DraftStyleEditSkillId => availableSkills.some((skillId) => skillId === id))
+          || !validIssues(issues) || issues.length === 0 || value.verdict !== undefined || value.ops !== undefined) {
+          throw new Error("loadSkills 必须来自本轮允许列表，且不得与 verdict 或 ops 并存。")
+        }
+        return { loadSkills: [...new Set(loadSkills as DraftStyleEditSkillId[])], issues } as const
+      }
+      const { verdict, issues, ops = [] } = value
+      if ((verdict !== "pass" && verdict !== "revise") || !validIssues(issues)
+        || (verdict === "pass" ? issues.length !== 0 : issues.length === 0)) {
+        throw new Error("verdict 必须是 pass 或 revise；pass 的 issues 必须为空，revise 必须保留有效问题。")
+      }
+      if (!Array.isArray(ops) || ops.length > 12 || (verdict === "pass" && ops.length > 0)) throw new Error("ops 必须是合法的局部修改数组。")
+      const replacements = (input.readOnly === true ? [] : ops).map((op, index) => {
+        const { oldText, newText } = asRecord(op)
+        if (typeof oldText !== "string" || oldText.trim().length === 0 || typeof newText !== "string") throw new Error(`ops[${index}] 的 oldText 或 newText 无效。`)
+        return { oldText, newText }
+      })
+      return { verdict, issues, ops: replacements } as const
+    }
+    const completeReview = async (skillsAllowed: boolean) => {
+      signal.throwIfAborted()
+      modelCalls += 1
+      const response = await client.complete({
+        model: this.config.model,
+        messages: [...messages],
+        thinking: { type: "disabled" },
+        ...this.jsonCompletionFormat(draftStyleReviewJsonSchema(skillsAllowed ? availableSkills : [])),
+        signal,
+        maxTokens: 4_096,
+      })
+      const measured = readUsage(response.usage)
+      usages.push(measured)
+      if (response.usage != null) lastRequestInputTokens = measured.inputTokens
+      signal.throwIfAborted()
+      const candidate = jsonCandidateText(response.content, this.config.jsonModeEnabled)
+      if (!candidate || response.validationError !== undefined || (response.toolCalls?.length ?? 0) > 0
+        || ["content_filter", "refusal", "failed"].includes(response.finishReason ?? "")) throw invalid()
+      const file = await PhaseJsonFile.create()
+      try {
+        await file.save(candidate)
+        const raw = await file.read()
+        try {
+          if (responseIsIncomplete(response)) throw new SyntaxError("输出截断；只修复能确定的结构，不要补造修改建议。")
+          return validate(raw, skillsAllowed)
+        } catch (error) {
+          if (repairUsed || this.config.maxSchemaRepairAttempts === 0) throw error
+          repairUsed = true
+          modelCalls += 1
+          const patched = await this.repairAuxiliaryJson(client, file, raw, error, signal, (patch) => { usages.push(readUsage(patch.usage)) })
+          return validate(patched, skillsAllowed)
+        }
+      } finally {
+        await file.close().catch((error: unknown) => runtimeLog("warn", "deepseek-model", "phase_json.cleanup_failed", { error: errorDetails(error) }))
+      }
+    }
+    try {
+      let value = await completeReview(true)
+      if (value.loadSkills !== undefined) {
+        if (input.loadEditSkills === undefined) throw invalid()
+        const { loadSkills, issues } = value
+        const skillReceipts = await input.loadEditSkills(loadSkills)
+        messages.push(
+          { role: "assistant", content: JSON.stringify({ loadSkills, issues }) },
+          { role: "user", content: JSON.stringify({ skillReceipts, availableEditSkills: [] }) },
+        )
+        value = await completeReview(false)
+      }
+      if (value.verdict === undefined) throw invalid()
+      return { verdict: value.verdict, issues: value.issues.map((issue) => issue.replace(/\s+/gu, " ").trim()), ops: value.ops, usage: usage() }
+    } catch (error) {
+      if (modelCalls === 0) throw error
+      throw new DeepSeekModelError("schema", `模型未返回完整、有效的文风审核结果：${formatError(error)}`, undefined, usage())
     }
   }
 
@@ -499,6 +578,20 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     let skillRoundUsed = ingestionSkill?.receipt !== undefined
     let repairAttempt = 0
     let awaitingSkillContinuation = false
+    let jsonFile: PhaseJsonFile | undefined
+    let jsonRepairPrompt: string | undefined
+    const executionUsage = (): PhaseModelExecution["usage"] => ({
+      modelCalls,
+      inputTokens: totalInputTokens,
+      ...(lastRequestInputTokens === undefined ? {} : { lastRequestInputTokens }),
+      outputTokens: totalOutputTokens,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+      ...(hasCacheHit ? { cacheHitInputTokens } : {}),
+      ...(hasCacheMiss ? { cacheMissInputTokens } : {}),
+      provider: "deepseek",
+      model: this.config.model,
+    })
+    try {
     while (repairAttempt <= this.config.maxSchemaRepairAttempts + 1) {
       options?.signal?.throwIfAborted()
       if (modelCalls >= request.remainingBudget.remainingCalls
@@ -521,25 +614,29 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         Math.max(1, request.remainingBudget.deadlineAtMs - Date.now()),
       )
       const thinking = this.completionThinking(options?.forceThinking)
+      const phaseSchema = textOutput ? undefined : phaseModelResultJsonSchema(request.phase)
+      const repairingJson = jsonRepairPrompt !== undefined
       const completionInput: DeepSeekCompletionInput = {
         model: this.config.model,
-        messages,
-        ...(!textOutput && this.config.jsonModeEnabled ? { responseFormat: { type: "json_object" as const } } : {}),
+        messages: repairingJson ? [{ role: "user", content: jsonRepairPrompt! }] : messages,
+        ...(!textOutput && !repairingJson ? this.jsonCompletionFormat(phaseSchema) : {}),
+        ...(repairingJson ? { maxTokens: 4096 } : {}),
         signal: mergeExecutionSignals(options?.signal, AbortSignal.timeout(timeoutMs)),
         ...thinking,
         ...(options?.onPartial === undefined ? {} : { onPartial: options.onPartial }),
         ...(textOutput ? { tools: options?.discussToolNames === undefined
           ? DISCUSS_PROVIDER_TOOLS.filter(({ function: tool }) => !["read_file", "write_file", "edit_file"].includes(tool.name))
           : DISCUSS_PROVIDER_TOOLS.filter(({ function: tool }) => options.discussToolNames!.includes(tool.name)) } : {}),
-        ...(canOfferSkill ? { tools: [tool] } : hasNativeSkillResult ? { tools: [tool], toolChoice: "none" as const } : {}),
+        ...(repairingJson ? { tools: [phaseJsonEditTool] } : canOfferSkill ? { tools: [tool] } : hasNativeSkillResult ? { tools: [tool], toolChoice: "none" as const } : {}),
       }
       runtimeLog("debug", "deepseek-model", "completion.requested", {
         taskId: request.taskId,
         phase: request.phase,
         envelopeId: request.envelopeId,
         repairAttempt: repairAttempt + 1,
-        messageCount: messages.length,
-        messageCharacters: messages.reduce((total, message) => total + message.content.length, 0),
+        messageCount: completionInput.messages.length,
+        messageCharacters: completionInput.messages.reduce((total, message) => total + message.content.length, 0),
+        repairingJson,
         timeoutMs,
         thinkingEnabled: thinking.thinking?.type === "enabled",
         reasoningEffort: thinking.reasoningEffort,
@@ -547,8 +644,10 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         streaming: options?.onPartial !== undefined,
         maxTokens: completionInput.maxTokens,
       })
-      const response = await this.completeWithRetry(client, completionInput)
-      modelCalls += 1
+      const response = await this.completeWithRetry(client, completionInput, {
+        maxAttempts: request.remainingBudget.remainingCalls - modelCalls,
+        onAttempt: () => { modelCalls += 1 },
+      })
       const usage = readUsage(response.usage)
       if (request.phase === "synopsis_discuss" && response.usage != null) {
         runtimeLog("info", "deepseek-model", "completion.usage", {
@@ -608,7 +707,8 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         })
       }
       totalInputTokens += usage.inputTokens
-      if (response.usage !== undefined && response.usage !== null) lastRequestInputTokens = usage.inputTokens
+      // Isolated patches count toward billing, not the live context size.
+      if (!repairingJson && response.usage != null) lastRequestInputTokens = usage.inputTokens
       totalOutputTokens += usage.outputTokens
       if (usage.cacheHitInputTokens !== undefined) {
         cacheHitInputTokens += usage.cacheHitInputTokens
@@ -625,6 +725,8 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
           ?? (this.config.apiProtocol === "openai_responses" ? "provider_summary" : "provider_reasoning"),
       } as const
       try {
+        if (response.validationError !== undefined) throw response.validationError
+        if (response.finishReason === "failed") throw new Error("Provider reported a failed completion")
         if (textOutput) {
           const raw = (response.content ?? "").trim()
           if (/^(?:```(?:json)?\s*)?\{\s*"(?:outcome|artifact|requestedReads|assistantMessage)"\s*:/iu.test(raw)) {
@@ -720,10 +822,21 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
             },
           }
         }
-        if (response.finishReason === "length" || response.finishReason === "content_filter") {
+        const responseWasCut = ["length", "max_output_tokens", "incomplete", "content_filter", "failed"].includes(response.finishReason ?? "")
+        if (repairingJson) {
+          if (responseWasCut) throw new SyntaxError("Provider stopped before completing the JSON patch")
+          const calls = response.toolCalls ?? []
+          if (calls.length !== 1 || calls[0]?.name !== phaseJsonEditTool.function.name) throw new Error("Expected exactly one edit_phase_json tool call; do not rewrite the result")
+          lastRawResponse = await jsonFile!.edit(calls[0].arguments)
+        } else if (response.content?.trim()) {
+          jsonFile ??= await PhaseJsonFile.create()
+          lastRawResponse = response.content
+          await jsonFile.save(lastRawResponse)
+        }
+        if (responseWasCut) {
           throw new SyntaxError("Provider stopped before completing a bounded phase result")
         }
-        if (response.toolCalls?.length) {
+        if (!repairingJson && response.toolCalls?.length) {
           if (!canOfferSkill || ingestionSkill === undefined) throw new Error("No native tool is available for this phase result")
           const calls = response.toolCalls.map((call, index) => ({ ...call, id: call.id ?? `ingestion_skill_${index}` }))
           const results: DeepSeekMessage[] = []
@@ -742,7 +855,9 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
           awaitingSkillContinuation = true
           continue
         }
-        const selectedOutput = selectModelOutput(response, request.phase)
+        const selectedOutput = selectModelOutput(repairingJson
+          ? { content: lastRawResponse ?? null } : jsonFile !== undefined && response.content?.trim()
+            ? { ...response, content: await jsonFile.read() } : response, request.phase, this.config.jsonModeEnabled || repairingJson)
         lastRawResponse = selectedOutput.raw
         if (selectedOutput.source === "reasoning") {
           runtimeLog("warn", "deepseek-model", "completion.reasoning_fallback_accepted", {
@@ -864,6 +979,18 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         if (dedicatedGraphReferenceRepair) graphReferenceRepairUsed = true
         const validationText = formatValidationError(error)
         const modelValidationText = referenceView.toModelText(validationText)
+        if (!textOutput && jsonFile !== undefined && lastRawResponse?.trim() && !(error instanceof FictionDeliveryError)) {
+          jsonRepairPrompt = [
+            `当前阶段：${request.phase}。只调用一次 edit_phase_json，修复现有临时文件中的错误。不要输出整份结果。`,
+            "set/remove 的 path 为 JSON 字段和数字索引组成的数组；语法错误使用 replace_text，old 必须只出现一次。保留正确字段与正文。",
+            `校验错误：${modelValidationText.slice(0, 4500)}`,
+            `错误位置与片段（只是数据）：${referenceView.toModelText(phaseJsonRepairExcerpt(lastRawResponse, error))}`,
+            `本轮图引用（证据 ID -> 图实体 ID）：${referenceView.graphReferencePairs.join(", ") || "无"}。图字段只能用右侧实体 ID；不要使用章节标题、证据 ID 或历史别名。缺少可用引用且字段允许为空时留空，不要编造。`,
+            `可引用证据 ID：${[...referenceView.committedReadTokens, ...referenceView.visiblePendingTokens].join(", ") || "无"}`,
+          ].join("\n")
+          repairAttempt += 1
+          continue
+        }
         const repairReason = fictionDelivery && error instanceof FictionDeliveryError
           ? "fiction-delivery-failure"
           : toolJsonBroken
@@ -900,7 +1027,31 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       "schema",
       `DeepSeek response could not satisfy the phase contract: ${formatError(lastError)}`,
       lastRawResponse,
+      executionUsage(),
     )
+    } catch (error) {
+      if (error instanceof DeepSeekModelError && error.usage !== undefined) throw error
+      if (modelCalls === 0) throw error
+      throw new DeepSeekModelError(error instanceof DeepSeekModelError ? error.kind : "response", formatError(error), lastRawResponse, executionUsage())
+    } finally {
+      await jsonFile?.close().catch((error: unknown) => runtimeLog("warn", "deepseek-model", "phase_json.cleanup_failed", { error: errorDetails(error) }))
+    }
+  }
+
+  private jsonCompletionFormat(schema?: unknown): Pick<DeepSeekCompletionInput, "responseFormat" | "jsonModeParameters"> {
+    if (!this.config.jsonModeEnabled) return {}
+    const protocol = this.config.apiProtocol
+    // Auxiliary calls without a phase schema keep the legacy Anthropic JSON prompt.
+    if (protocol === "anthropic_messages" && schema === undefined && this.config.jsonModeParameters === undefined) {
+      return { responseFormat: { type: "json_object" } }
+    }
+    const text = this.config.jsonModeParameters ?? defaultJsonModeParameters(protocol)
+    const parameters = parseJsonModeParameters(text)
+    if (schema === undefined && text.includes('"$phaseSchema"')) return { responseFormat: { type: "json_object" } }
+    return {
+      responseFormat: { type: "json_object" },
+      jsonModeParameters: JSON.parse(JSON.stringify(parameters, (_key, value: unknown) => value === "$phaseSchema" ? schema : value)),
+    }
   }
 
   private async createClient(): Promise<DeepSeekCompletionClient> {
@@ -927,7 +1078,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
           const body = {
             model: input.model,
             input: toOpenAiResponsesInput(input.messages),
-            ...(input.responseFormat === undefined ? {} : { text: { format: input.responseFormat } }),
+            ...(input.jsonModeParameters ?? (input.responseFormat === undefined ? {} : { text: { format: input.responseFormat } })),
             ...(input.maxTokens === undefined ? {} : { max_output_tokens: input.maxTokens }),
             ...(input.thinking?.type === "enabled"
               ? { reasoning: { effort: input.reasoningEffort, summary: "detailed" as const } }
@@ -950,11 +1101,10 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
                 // DeepSeek sends raw reasoning using an extension absent from the OpenAI SDK union.
                 const delta = asRecord(event).delta
                 if (typeof delta === "string" && delta.length > 0) input.onPartial({ reasoningDelta: delta })
-              } else if (event.type === "response.completed") {
-                // The terminal response includes the fully assembled function arguments for every output item.
+              } else if (event.type === "response.completed" || event.type === "response.failed" || event.type === "response.incomplete") {
                 runtimeLog("debug", "deepseek-model", "responses.stream_events", { eventCounts: Object.fromEntries(eventCounts) })
                 return readResponsesCompletion(event.response, offeredNames)
-              } else if (event.type === "error" || event.type === "response.failed" || event.type === "response.incomplete") {
+              } else if (event.type === "error") {
                 throw new Error(`OpenAI Responses stream ended with ${event.type}`)
               }
             }
@@ -967,7 +1117,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         const requestBody = {
           model: input.model,
           messages: input.messages.map(toChatCompletionMessage),
-          ...(input.responseFormat === undefined ? {} : { response_format: input.responseFormat }),
+          ...(input.jsonModeParameters ?? (input.responseFormat === undefined ? {} : { response_format: input.responseFormat })),
           ...(input.maxTokens === undefined ? {} : { max_tokens: input.maxTokens }),
           ...(input.thinking === undefined ? {} : { thinking: input.thinking }),
           ...(input.reasoningEffort === undefined ? {} : { reasoning_effort: input.reasoningEffort }),
@@ -1059,22 +1209,26 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
   private async completeWithRetry(
     client: DeepSeekCompletionClient,
     input: DeepSeekCompletionInput,
+    budget?: { maxAttempts: number; onAttempt(): void },
   ): Promise<DeepSeekCompletionResponse> {
+    const maxAttempts = Math.min(this.config.maxAttempts, budget?.maxAttempts ?? Infinity)
     let attempt = 0
     for (;;) {
+      input.signal?.throwIfAborted()
       attempt += 1
+      budget?.onAttempt()
       try {
         return await client.complete(input)
       } catch (error) {
-        runtimeLog(input.signal?.aborted || attempt >= this.config.maxAttempts || !isRetryable(error) ? "error" : "warn", "deepseek-model", "completion.attempt_failed", {
+        runtimeLog(input.signal?.aborted || attempt >= maxAttempts || !isRetryable(error) ? "error" : "warn", "deepseek-model", "completion.attempt_failed", {
           model: input.model,
           attempt,
-          maxAttempts: this.config.maxAttempts,
+          maxAttempts,
           aborted: input.signal?.aborted ?? false,
           retryable: isRetryable(error),
           error: errorDetails(error),
         })
-        if (input.signal?.aborted || attempt >= this.config.maxAttempts || !isRetryable(error)) {
+        if (input.signal?.aborted || attempt >= maxAttempts || !isRetryable(error)) {
           throw new DeepSeekModelError("network", `DeepSeek request failed: ${formatError(error)}`)
         }
       }
@@ -1194,26 +1348,33 @@ function readResponsesCompletion(
   const output = Array.isArray(response.output) ? response.output.map(asRecord) : []
   const status = readString(response.status)
   const incompleteReason = readString(asRecord(response.incomplete_details).reason)
-  const finishReason = incompleteReason ?? status
+  const finishReason = status === "incomplete"
+    ? incompleteReason === "max_output_tokens" ? "length" : incompleteReason === "content_filter" ? "content_filter" : "incomplete"
+    : status
+  let validationError: SyntaxError | undefined
   const responseId = readString(response.id)
   const reasoningContent = nonEmptyReasoning(readResponsesReasoning(output))
   const usage = normalizeResponsesUsage(response.usage)
+  const invalidTool = (message: string): [] => {
+    validationError ??= new SyntaxError(message)
+    return []
+  }
   const toolCalls = offeredToolNames.size > 0 || output.some((item) => item.type === "function_call")
     ? output.flatMap((item) => {
       if (item.type !== "function_call") return []
       const name = readString(item.name)
-      if (name === undefined) throw new SyntaxError("OpenAI Responses function_call missing name")
+      if (name === undefined) return invalidTool("OpenAI Responses function_call missing name")
       // Accept any discuss-provider tool even if a stale client filtered the offer list.
       if (!offeredToolNames.has(name) && !isDiscussProviderToolName(name)) {
-        throw new SyntaxError(
-          `模型返回了未提供的工具「${name}」。请只调用宿主本轮挂载的讨论工具（含 write_* / edit_draft / request_read）。`,
+        return invalidTool(
+          `模型返回了未提供的工具「${name}」。请只调用宿主本轮挂载的工具。`,
         )
       }
       if (status !== "completed" || (item.status !== undefined && item.status !== "completed")) {
-        throw new SyntaxError(`OpenAI Responses returned an incomplete ${name} call`)
+        return invalidTool(`OpenAI Responses returned an incomplete ${name} call`)
       }
       const args = readString(item.arguments)
-      if (args === undefined) throw new SyntaxError(`OpenAI Responses ${name} call has no arguments`)
+      if (args === undefined) return invalidTool(`OpenAI Responses ${name} call has no arguments`)
       const id = readString(item.call_id)
       return [{ ...(id === undefined ? {} : { id }), name, arguments: args }]
     })
@@ -1229,6 +1390,7 @@ function readResponsesCompletion(
     ...(responseId === undefined ? {} : { responseId }),
     messageFieldNames: Object.keys(response),
     ...(toolCalls.length === 0 ? {} : { toolCalls, providerItems: output }),
+    ...(validationError === undefined ? {} : { validationError }),
     ...(reasoningContent === undefined ? {} : { reasoningContent, reasoningKind: "provider_summary" }),
     ...(usage === undefined ? {} : { usage }),
   }
@@ -1708,14 +1870,14 @@ function parseFirstJsonObject(raw: string): unknown {
   }
 }
 
-function selectModelOutput(response: DeepSeekCompletionResponse, phase: AIPhase): {
+function selectModelOutput(response: DeepSeekCompletionResponse, phase: AIPhase, strictJson = false): {
   raw: string
   modelResult: ReturnType<typeof parseModelPhaseResult>
   source: "content" | "reasoning"
 } {
   const content = response.content?.trim()
   if (content !== undefined && content.length > 0) {
-    const value = parseFirstJsonObject(content)
+    const value: unknown = strictJson ? JSON.parse(content) : parseFirstJsonObject(content)
     const modelResult = parseModelPhaseResult(value, phase)
     return {
       raw: hasMisplacedPhaseField(value, phase) ? JSON.stringify(modelResult) : content,
@@ -1777,6 +1939,28 @@ export class EnvironmentSecretProvider implements SecretProvider {
     const value = reference === "deepseek-api-key" ? this.values.DEEPSEEK_API_KEY : this.values[reference]
     return Promise.resolve(value ?? "")
   }
+}
+
+function draftStyleReviewJsonSchema(availableSkills: readonly DraftStyleEditSkillId[]) {
+  const issues = { type: "array", items: { type: "string" } }
+  const review = { type: "object", additionalProperties: false, required: ["verdict", "issues"], properties: {
+    verdict: { enum: ["pass", "revise"] }, issues,
+    ops: { type: "array", items: { type: "object", additionalProperties: false, required: ["oldText", "newText"],
+      properties: { oldText: { type: "string" }, newText: { type: "string" } } } },
+  } }
+  return availableSkills.length === 0 ? review : { type: "object", additionalProperties: false,
+    properties: { ...review.properties, loadSkills: { type: "array", items: { enum: availableSkills } } },
+    required: ["issues"],
+  }
+}
+
+function responseIsIncomplete(response: DeepSeekCompletionResponse): boolean {
+  return ["length", "max_tokens", "max_output_tokens", "incomplete", "content_filter", "refusal", "failed"].includes(response.finishReason ?? "")
+}
+
+function jsonCandidateText(content: string | null, strict: boolean): string {
+  const raw = (content ?? "").trim()
+  return strict ? raw : raw.replace(/^```(?:json)?\s*|\s*```$/giu, "")
 }
 
 function parseDiscussScope(content: string) {

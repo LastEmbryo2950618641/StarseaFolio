@@ -118,6 +118,11 @@ describe("TurnOrchestrator draft output", () => {
     const orchestrator = fixture.orchestrator({ model, appendDraft })
     await expect(orchestrator.execute(input)).rejects.toThrow("第7章正文为 11 字，要求 12–16 字")
     expect(appendDraft).not.toHaveBeenCalled()
+    const rejectedDraft = await fixture.database.selectFrom("phase_runs").select("id")
+      .where("task_id", "=", input.taskId).where("phase", "=", "draft").executeTakeFirstOrThrow()
+    expect(await fixture.database.selectFrom("kv_usage").select("phase_run_id")
+      .where("task_id", "=", input.taskId).where("phase_run_id", "=", rejectedDraft.id).execute())
+      .toEqual([{ phase_run_id: rejectedDraft.id }])
     expect(await fixture.dependencies.taskScopes.findTask(input.taskId)).toMatchObject({
       status: "awaiting_user_decision", lastPhase: "draft",
     })

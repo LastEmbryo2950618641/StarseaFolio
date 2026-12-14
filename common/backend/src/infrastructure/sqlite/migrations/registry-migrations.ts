@@ -46,4 +46,7 @@ export const registryMigrations = Object.freeze([
   defineSqlMigration<RegistryDatabase>(6, "r006_model_max_output_tokens", [
     `ALTER TABLE model_profiles ADD COLUMN max_output_tokens INTEGER NOT NULL DEFAULT 16384`,
   ]),
+  defineSqlMigration<RegistryDatabase>(7, "r007_model_json_mode_parameters", [
+    `ALTER TABLE model_profiles ADD COLUMN json_mode_parameters TEXT`,
+  ]),
 ])

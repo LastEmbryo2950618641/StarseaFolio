@@ -1,6 +1,6 @@
 import { z } from "zod"
 
-import { deepSeekReasoningEffortSchema } from "@starseafolio/contracts"
+import { deepSeekReasoningEffortSchema, jsonModeParametersSchema } from "@starseafolio/contracts"
 
 import { defaultNetworkSettings } from "./network.js"
 
@@ -24,6 +24,7 @@ export const deepSeekRuntimeConfigSchema = z.object({
   maxAttempts: z.number().int().min(1).max(10),
   maxSchemaRepairAttempts: z.number().int().min(0).max(2),
   jsonModeEnabled: z.boolean(),
+  jsonModeParameters: jsonModeParametersSchema.optional(),
   thinkingModeEnabled: z.boolean(),
   reasoningEffort: deepSeekReasoningEffortSchema,
   disableResponseStorage: z.boolean(),

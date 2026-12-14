@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react"
 import { ArrowLeft, Check, ChevronDown, ChevronRight, Plus, CheckCircle2, Eye, EyeOff, KeyRound, LoaderCircle, RefreshCw, Server, Trash2 } from "lucide-react"
 
-import type { ModelDescriptor, ModelListResult } from "@starseafolio/contracts"
+import { defaultJsonModeParameters, jsonModeParametersSchema, type ModelDescriptor, type ModelListResult } from "@starseafolio/contracts"
 
 import { getModelCredential, listModelCatalog } from "../../api/client.js"
 import { MobileBottomSheet } from "../../components/MobileBottomSheet.js"
@@ -149,6 +149,9 @@ export function ModelConfigurationDialog({ profiles, activeProfileId, onClose, o
     }
     if (!Number.isSafeInteger(profile.maxOutputTokens) || profile.maxOutputTokens <= 0) {
       return "单次输出上限必须是有效的正整数"
+    }
+    if (profile.jsonModeParameters?.trim() && !jsonModeParametersSchema.safeParse(profile.jsonModeParameters).success) {
+      return "JSON Mode 请求参数无效；请填写 JSON 对象，或清空以恢复默认。"
     }
     if (profile.apiKey.trim().length === 0 && !profile.hasApiKey) return "请输入 API Key"
     return undefined
@@ -423,9 +426,16 @@ export function ModelConfigurationDialog({ profiles, activeProfileId, onClose, o
               </select>
             </label>
             <div className="model-field">
-              <span>JSON Mode<small>默认开启，非强制；输出仍由业务 Schema 校验</small></span>
+              <span>JSON Mode<small>仅应用于结构化输出；业务 Schema 和图引用始终在本地校验</small></span>
               <button className={`model-toggle ${selectedProfile.jsonModeEnabled ? "enabled" : ""}`} type="button" role="switch" aria-checked={selectedProfile.jsonModeEnabled} onClick={() => { updateSelected({ jsonModeEnabled: !selectedProfile.jsonModeEnabled }); }}><i /><strong>{selectedProfile.jsonModeEnabled ? "已开启" : "已关闭"}</strong></button>
             </div>
+            <label className="model-field">
+              <span>JSON Mode 请求参数<small>填写要发送的 JSON 键和值。留空恢复当前协议默认；$phaseSchema 由程序按任务填入。</small></span>
+              <textarea className="model-enum-select" rows={3} spellCheck={false} maxLength={16384}
+                disabled={!selectedProfile.jsonModeEnabled}
+                value={selectedProfile.jsonModeParameters ?? defaultJsonModeParameters(selectedProfile.apiProtocol)}
+                onChange={(event) => { updateSelected({ jsonModeParameters: event.target.value }); }} />
+            </label>
             <div className={`model-test-status ${testState}`}>
               {testState === "testing" ? <LoaderCircle size={14} /> : testState === "success" ? <CheckCircle2 size={14} /> : <span />}
               <p>{message}</p>
@@ -479,6 +489,7 @@ export function normalizeProfile(profile: ModelProfile): ModelProfile {
   const apiKey = trimmedKey === SAVED_API_KEY_MASK ? "" : trimmedKey
   return {
     ...profile,
+    jsonModeParameters: profile.jsonModeParameters?.trim() || undefined,
     name: profile.name.trim(),
     baseUrl: profile.baseUrl.trim(),
     model: profile.model.trim(),

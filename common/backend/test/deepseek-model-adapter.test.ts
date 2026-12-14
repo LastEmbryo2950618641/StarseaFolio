@@ -22,6 +22,37 @@ import {
 
 const promptRoot = fileURLToPath(new URL("../../../common/packages/prompt-contracts/", import.meta.url))
 
+describe("incremental phase JSON repair", () => {
+  it("patches a single field without replaying the chapter or changing unrelated data", async () => {
+    const request = createRequest({ phase: "draft", input: { workflow: "query", readEvidence: [], artifacts: {} } })
+    const chapter = "不可重发的大段正文。".repeat(2_000)
+    const valid = draftModelResult(chapter) as Record<string, unknown>
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>()
+      .mockResolvedValueOnce({ content: JSON.stringify({ ...valid, outcome: "invalid" }), usage: { prompt_tokens: 120_000, completion_tokens: 8000 } })
+      .mockResolvedValueOnce(patchResponse([{ op: "set", path: ["outcome"], value: "continue" }], { prompt_tokens: 600, completion_tokens: 30 }))
+    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig, { getSecret: async () => "test-key" }, new NodePromptResourceAdapter(promptRoot), { complete })
+    const result = await adapter.execute(request)
+    expect(result.result.artifact).toMatchObject({ contentMarkdown: chapter })
+    const repair = complete.mock.calls[1]?.[0]
+    expect(repair?.messages).toHaveLength(1)
+    expect(repair?.messages[0]?.content.length).toBeLessThan(10_000)
+    expect(repair?.messages[0]?.content).not.toContain(chapter)
+    expect(repair?.tools).toEqual([expect.objectContaining({ function: expect.objectContaining({ name: "edit_phase_json" }) })])
+    expect(result.usage).toMatchObject({ modelCalls: 2, inputTokens: 120_600, outputTokens: 8030, lastRequestInputTokens: 120_000 })
+  })
+
+  it("rejects a full rewrite and carries measured usage out on failure", async () => {
+    const request = createRequest()
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>()
+      .mockResolvedValueOnce({ content: '{"outcome":', usage: { prompt_tokens: 50_000, completion_tokens: 7 } })
+      .mockResolvedValueOnce({ content: '{"outcome":"continue"}', usage: { prompt_tokens: 400, completion_tokens: 9 } })
+    const adapter = new DeepSeekAiModelAdapter({ ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 }, { getSecret: async () => "test-key" }, new NodePromptResourceAdapter(promptRoot), { complete })
+    await expect(adapter.execute(request)).rejects.toMatchObject({
+      kind: "schema", rawResponse: '{"outcome":', usage: { modelCalls: 2, inputTokens: 50_400, outputTokens: 16 },
+    })
+  })
+})
+
 describe("DeepSeekAiModelAdapter", () => {
   it("reviews only the supplied chapter materials in an independent tool-free request", async () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({
@@ -50,10 +81,24 @@ describe("DeepSeekAiModelAdapter", () => {
     await expect(adapter.reviewDraftStyle({ instructions, ...materials })).rejects.toThrow("有效的文风审核结果")
   })
 
+  it("repairs review JSON without replaying the draft and counts both requests", async () => {
+    const draft = "这一段草稿不应重发。".repeat(3000)
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>()
+      .mockResolvedValueOnce({ content: '{"verdict":"pass","issues":[]', usage: { prompt_tokens: 30_000, completion_tokens: 8 } })
+      .mockResolvedValueOnce(patchResponse([{ op: "replace_text", old: '"issues":[]', replacement: '"issues":[]}' }],
+        { prompt_tokens: 400, completion_tokens: 15 }))
+    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+      { getSecret: async () => "test-key" }, new NodePromptResourceAdapter(promptRoot), { complete })
+    await expect(adapter.reviewDraftStyle({ instructions: "审核 JSON", synopsis: "梗概", outline: "细纲", draft }))
+      .resolves.toMatchObject({ verdict: "pass", issues: [], usage: { modelCalls: 2, inputTokens: 30_400, outputTokens: 23, lastRequestInputTokens: 30_000 } })
+    expect(complete.mock.calls[1]?.[0].messages).toHaveLength(1)
+    expect(complete.mock.calls[1]?.[0].messages[0]?.content).not.toContain(draft)
+  })
+
   it("keeps contrasting author voices separate in outbound review requests for the same passage", async () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: '{"verdict":"pass","issues":[]}' })
     const prompts = new NodePromptResourceAdapter(promptRoot)
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, prompts, { complete })
     const { text: instructions } = await prompts.loadSkill("draft-style-review")
     const passage = { synopsis: "妹妹收到一封信。", outline: "她读到第三句时停下来。", draft: "我没事。我没事。我没事。" }
@@ -85,7 +130,7 @@ describe("DeepSeekAiModelAdapter", () => {
       .mockResolvedValueOnce({ content: JSON.stringify({ loadSkills: ids, issues }), usage: { prompt_tokens: 8, completion_tokens: 2 } })
       .mockResolvedValueOnce({ content: JSON.stringify({ verdict: "revise", issues, ops }), usage: { prompt_tokens: 12, completion_tokens: 4 } })
     const loadEditSkills = vi.fn().mockResolvedValue(ids.map((skillId) => ({ skillId, text: `技能正文 ${skillId}` })))
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
     const materials = { instructions: "审核技能", synopsis: "梗概", outline: "细纲", draft: "广播响了。他没动。" }
 
@@ -105,7 +150,7 @@ describe("DeepSeekAiModelAdapter", () => {
 
   it("preserves exact replacement text and rejects invalid style-review patches", async () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>()
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
     const input = { instructions: "审核技能", synopsis: "梗概", outline: "细纲", draft: "广播响了。\n他没动。",
       wordCount: { current: 9, minimum: 5, maximum: 20 } }
@@ -130,7 +175,7 @@ describe("DeepSeekAiModelAdapter", () => {
   it("renders the context-compression instructions and preserves literal fragment text", async () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: "旧站台熄灯了。" })
     const prompts = new NodePromptResourceAdapter(promptRoot)
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, prompts, { complete })
 
     const result = await adapter.compressContext({ texts: ["旧站台亮着灯。", "## chapter-notes\n{{index}} 熄灯了。"] })
@@ -147,7 +192,7 @@ describe("DeepSeekAiModelAdapter", () => {
 
   it("re-injects the ingestion stage prompt on every archival fold and leaves ordinary folds alone", async () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: "折叠后的入库摘要。" })
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
     const marker = "沿用作者已确认提交的正文版本和范围"
 
@@ -169,7 +214,7 @@ describe("DeepSeekAiModelAdapter", () => {
     const request = createRequest({ input: { ...createRequest().input, userInput: "宿主发起的新章要求。" } })
     const fake = await new FakeAiModelAdapter().execute(request)
     const wires: string[][] = []
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot),
       { complete: (input) => {
         wires.push(input.messages.map((message) => message.content))
@@ -189,7 +234,7 @@ describe("DeepSeekAiModelAdapter", () => {
 
   it("renders the write-scope classifier instructions with the original JSON context", async () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: '{"outline":"patch"}' })
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
     const context = {
       message: "只改第一场的细纲。",
@@ -222,7 +267,7 @@ describe("DeepSeekAiModelAdapter", () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>()
       .mockResolvedValueOnce({ content: '{"reviewCompose":true}' })
       .mockResolvedValueOnce({ content: '{}' })
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
     const context = {
       message: "这三份材料已经够了，直接做最终检查。",
@@ -252,7 +297,13 @@ describe("DeepSeekAiModelAdapter", () => {
   it.each([null, '{"synopsis":', '{"draft":"invalid"}', '{"reviewCompose":false}'])("retries invalid write-scope output %s", async (content) => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>()
       .mockResolvedValueOnce({ content, usage: { prompt_tokens: 10, completion_tokens: 2 } })
-      .mockResolvedValueOnce({ content: '{"synopsis":"rewrite","outline":"rewrite","draft":"write"}', usage: { prompt_tokens: 12, completion_tokens: 8 } })
+      .mockResolvedValueOnce(content === null
+        ? { content: '{"synopsis":"rewrite","outline":"rewrite","draft":"write"}', usage: { prompt_tokens: 12, completion_tokens: 8 } }
+        : patchResponse(content === '{"synopsis":'
+          ? [{ op: "replace_text", old: '"synopsis":', replacement: '"synopsis":"rewrite","outline":"rewrite","draft":"write"}' }]
+          : [...(content.includes("reviewCompose") ? [{ op: "remove", path: ["reviewCompose"] }] : []),
+              { op: "set", path: ["synopsis"], value: "rewrite" }, { op: "set", path: ["outline"], value: "rewrite" },
+              { op: "set", path: ["draft"], value: "write" }], { prompt_tokens: 12, completion_tokens: 8 }))
     const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
     const result = await adapter.classifyDiscussTurn({
@@ -266,7 +317,7 @@ describe("DeepSeekAiModelAdapter", () => {
 
   it.each([1, 2])("reports a write-scope error within a budget of %s calls", async (maxModelCalls) => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: "", finishReason: "length" })
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
     await expect(adapter.classifyDiscussTurn({
       message: "继续构思。", recentMessages: [], chapterSequence: 1, focusKind: "plot_synopsis",
@@ -279,7 +330,7 @@ describe("DeepSeekAiModelAdapter", () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>()
       .mockResolvedValue({ content: '{"draft":"write"}' })
     const prompts = new NodePromptResourceAdapter(promptRoot)
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, prompts, { complete })
     await adapter.classifyDiscussTurn({
       message: "只改草稿结尾。", recentMessages: [], chapterSequence: 1, focusKind: "plot_synopsis",
@@ -305,7 +356,7 @@ describe("DeepSeekAiModelAdapter", () => {
       ),
     }
     const prompts = new NodePromptResourceAdapter(promptRoot, library as never)
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, prompts, { complete })
     await adapter.classifyDiscussTurn({
       message: "只改草稿结尾。", recentMessages: [], chapterSequence: 1, focusKind: "plot_synopsis",
@@ -320,7 +371,7 @@ describe("DeepSeekAiModelAdapter", () => {
     const request = createRequest({ phase: "draft" })
     const fake = await new FakeAiModelAdapter().execute(request)
     let messages: readonly Readonly<{ role: string; content: string }>[] = []
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot),
       { complete: (input) => {
         messages = input.messages
@@ -413,7 +464,7 @@ describe("DeepSeekAiModelAdapter", () => {
     })
     await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve) })
     const { port } = server.address() as AddressInfo
-    const adapter = new DeepSeekAiModelAdapter({ ...defaultDeepSeekRuntimeConfig, apiProtocol: protocol,
+    const adapter = new FixtureDeepSeekAdapter({ ...defaultDeepSeekRuntimeConfig, apiProtocol: protocol,
       baseUrl: `http://127.0.0.1:${port}`, maxAttempts: 1, maxSchemaRepairAttempts: 0, reasoningEffort: "none" },
     { getSecret: () => Promise.resolve("test-key") }, prompts)
     const common = "沿用作者已确认提交的正文版本和范围"
@@ -478,7 +529,7 @@ describe("DeepSeekAiModelAdapter", () => {
       allowWorkspaceChapterReads: false, readEvidence: [], artifacts: {}, revision } })
     const fake = await new FakeAiModelAdapter().execute(request)
     let visibleRevision: unknown
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot),
       { complete: (input) => {
         const delta = input.messages.find((message) => message.content.startsWith("Worldseed context delta JSON:\n"))
@@ -495,7 +546,7 @@ describe("DeepSeekAiModelAdapter", () => {
     const request = createRequest({ committedReadIds: ["evidence_42"], input: { ...createRequest().input as object, workflow: "revision", readEvidence: [evidence] } })
     const fake = await new FakeAiModelAdapter().execute(request)
     let prompt = ""
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot),
       { complete: (input) => {
         prompt = input.messages.map((message) => message.content).join("\n")
@@ -539,7 +590,7 @@ describe("DeepSeekAiModelAdapter", () => {
     }
     const promptReads: string[] = []
     const systemRules = await new NodePromptResourceAdapter(promptRoot).loadTurnSystemRules()
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       {
@@ -659,7 +710,7 @@ describe("DeepSeekAiModelAdapter", () => {
     const request = createRequest()
     const fake = await new FakeAiModelAdapter(randomUUID).execute(request)
     let completionMessages: readonly { role: string; content: string }[] = []
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -763,7 +814,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -892,7 +943,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -979,7 +1030,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1052,7 +1103,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1130,7 +1181,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1165,7 +1216,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1224,7 +1275,7 @@ describe("DeepSeekAiModelAdapter", () => {
         usage: { prompt_tokens: 10, completion_tokens: 5 },
       }),
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1254,7 +1305,7 @@ describe("DeepSeekAiModelAdapter", () => {
         artifacts: {},
       },
     })
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1322,7 +1373,7 @@ describe("DeepSeekAiModelAdapter", () => {
     }
     let calls = 0
     let firstRequestTail = ""
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1397,7 +1448,7 @@ describe("DeepSeekAiModelAdapter", () => {
       proposalSettlements: readonly Record<string, unknown>[]
     }
     let calls = 0
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1470,7 +1521,7 @@ describe("DeepSeekAiModelAdapter", () => {
     })
     const validExecution = await fake.execute(request)
     let calls = 0
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1548,7 +1599,7 @@ describe("DeepSeekAiModelAdapter", () => {
       sceneSpacetimeBindings: readonly Record<string, unknown>[]
     }
     let calls = 0
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1593,7 +1644,7 @@ describe("DeepSeekAiModelAdapter", () => {
         artifacts: {},
       },
     })
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1697,7 +1748,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1749,7 +1800,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, jsonModeEnabled: false },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1812,7 +1863,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, jsonModeEnabled: false },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1843,7 +1894,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, jsonModeEnabled: true },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1868,13 +1919,13 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const enabled = new DeepSeekAiModelAdapter(
+    const enabled = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, reasoningEffort: "low" },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
       client,
     )
-    const disabled = new DeepSeekAiModelAdapter(
+    const disabled = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, thinkingModeEnabled: false, reasoningEffort: "max" },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1902,7 +1953,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, thinkingModeEnabled: true, reasoningEffort: "none" },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1925,7 +1976,7 @@ describe("DeepSeekAiModelAdapter", () => {
         usage: { prompt_tokens: 10, completion_tokens: 5 },
       }),
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1952,7 +2003,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0, maxAttempts: 2 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1979,7 +2030,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0, maxAttempts: 2 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -1996,7 +2047,7 @@ describe("DeepSeekAiModelAdapter", () => {
     const server = createServer((request) => { request.resume() })
     await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve) })
     const address = server.address() as AddressInfo
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       {
         ...defaultDeepSeekRuntimeConfig,
         baseUrl: `http://127.0.0.1:${String(address.port)}`,
@@ -2066,7 +2117,7 @@ describe("DeepSeekAiModelAdapter", () => {
     })
     await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve) })
     const address = server.address() as AddressInfo
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, baseUrl: `http://127.0.0.1:${String(address.port)}`, maxAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2112,7 +2163,7 @@ describe("DeepSeekAiModelAdapter", () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({
       content: null, toolCalls: [{ name: "request_read", arguments: args }],
     })
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 2 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2134,7 +2185,7 @@ describe("DeepSeekAiModelAdapter", () => {
         return { content: "构思结果。", reasoningContent: "先检查已有材料。", finishReason: "stop" }
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2151,7 +2202,7 @@ describe("DeepSeekAiModelAdapter", () => {
       content: "<compose-synopsis>梗概</compose-synopsis><compose-outline>细纲</compose-outline><compose-draft>草稿</compose-draft>",
       finishReason: "length",
     })
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 2 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2169,7 +2220,7 @@ describe("DeepSeekAiModelAdapter", () => {
       content: '{"outcome":"continue","artifact":{"assistantMessage":"旧协议"}}',
       finishReason: "stop",
     })
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2197,7 +2248,7 @@ describe("DeepSeekAiModelAdapter", () => {
     const after = "# 作者消息后\n\n保留这个 `收束标记`。"
     vi.spyOn(prompts, "loadUserMessageBrackets").mockResolvedValueOnce({ before, after })
       .mockResolvedValueOnce({ before: "新版前文", after: "新版后文" })
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") }, prompts, { complete })
     const opts = { authorMessage: author, outputMode: "text" as const, discussToolNames: ["write_file" as const] }
     const first = (await adapter.execute(request, opts)).contextExchange!
@@ -2228,7 +2279,7 @@ describe("DeepSeekAiModelAdapter", () => {
       }],
       finishReason: "stop",
     })
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, jsonModeEnabled: false },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2268,7 +2319,7 @@ describe("DeepSeekAiModelAdapter", () => {
         }],
         finishReason: "stop",
       })
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, jsonModeEnabled: false, maxSchemaRepairAttempts: 2 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2331,7 +2382,7 @@ describe("DeepSeekAiModelAdapter", () => {
     })
     await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve) })
     const { port } = server.address() as AddressInfo
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, apiProtocol: "openai_responses", baseUrl: `http://127.0.0.1:${String(port)}`, maxAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2399,7 +2450,7 @@ describe("DeepSeekAiModelAdapter", () => {
     })
     await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve) })
     const { port } = server.address() as AddressInfo
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, apiProtocol: "openai_responses", baseUrl: `http://127.0.0.1:${String(port)}`, maxAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2421,6 +2472,35 @@ describe("DeepSeekAiModelAdapter", () => {
       await new Promise<void>((resolve, reject) => {
         server.close((error) => { if (error === undefined) resolve(); else reject(error) })
       })
+    }
+  })
+
+  it.each(["incomplete", "failed", "completed"])("keeps terminal Responses usage on rejected %s streams", async (status) => {
+    const server = createServer((request, response) => {
+      request.resume()
+      request.on("end", () => {
+        const type = `response.${status}`
+        const terminal = { type, response: {
+          status, id: "resp_rejected",
+          usage: { input_tokens: 49000, output_tokens: 70, input_tokens_details: { cached_tokens: 1000 } },
+          output: status === "completed" ? [{ type: "function_call", status, arguments: "{}" }] : [],
+        } }
+        response.writeHead(200, { "content-type": "text/event-stream" })
+        response.end(`event: ${type}\ndata: ${JSON.stringify(terminal)}\n\n`)
+      })
+    })
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve) })
+    const { port } = server.address() as AddressInfo
+    const adapter = new DeepSeekAiModelAdapter({ ...defaultDeepSeekRuntimeConfig, apiProtocol: "openai_responses",
+      baseUrl: `http://127.0.0.1:${port}`, maxAttempts: 1, maxSchemaRepairAttempts: 0 },
+    { getSecret: async () => "test-key" }, new NodePromptResourceAdapter(promptRoot))
+    try {
+      await expect(adapter.execute(createRequest(), { onPartial: vi.fn() })).rejects.toMatchObject({
+        kind: "schema", usage: { modelCalls: 1, inputTokens: 49000, outputTokens: 70, cacheHitInputTokens: 1000 },
+      })
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => { server.close(() => { resolve() }) })
     }
   })
 
@@ -2456,7 +2536,7 @@ describe("DeepSeekAiModelAdapter", () => {
     })
     await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve) })
     const { port } = server.address() as AddressInfo
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, apiProtocol: "openai_responses", baseUrl: `http://127.0.0.1:${String(port)}`, maxAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot),
     )
@@ -2498,7 +2578,7 @@ describe("DeepSeekAiModelAdapter", () => {
     await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve) })
     const { port } = server.address() as AddressInfo
     try {
-      const adapter = new DeepSeekAiModelAdapter(
+      const adapter = new FixtureDeepSeekAdapter(
         { ...defaultDeepSeekRuntimeConfig, apiProtocol: "openai_responses", baseUrl: `http://127.0.0.1:${String(port)}`,
           maxAttempts: 1, thinkingModeEnabled: true, reasoningEffort: effort },
         { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot),
@@ -2527,7 +2607,7 @@ describe("DeepSeekAiModelAdapter", () => {
     })
     await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve) })
     const { port } = server.address() as AddressInfo
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, apiProtocol: "openai_responses", baseUrl: `http://127.0.0.1:${String(port)}`, maxAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot),
     )
@@ -2597,7 +2677,7 @@ describe("DeepSeekAiModelAdapter", () => {
     })
     await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve) })
     const address = server.address() as AddressInfo
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       {
         ...defaultDeepSeekRuntimeConfig,
         apiProtocol: "openai_responses",
@@ -2674,7 +2754,7 @@ describe("DeepSeekAiModelAdapter", () => {
     })
     await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve) })
     const address = server.address() as AddressInfo
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       {
         ...defaultDeepSeekRuntimeConfig,
         apiProtocol: "openai_responses",
@@ -2714,7 +2794,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2744,7 +2824,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2776,7 +2856,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2786,10 +2866,9 @@ describe("DeepSeekAiModelAdapter", () => {
     await adapter.execute(request)
 
     expect(calls).toBe(2)
-    expect(repairInput?.messages).toHaveLength(10)
-    expect(repairInput?.messages.filter((message) => message.role === "assistant")).toHaveLength(0)
-    expect(repairInput?.messages.at(-1)?.content).toContain("Regenerate one complete result")
-    expect(repairInput?.messages.at(-1)?.content).toContain("provider's configured output limit")
+    expect(repairInput?.messages).toHaveLength(1)
+    expect(repairInput?.messages.at(-1)?.content).toContain("replace_text")
+    expect(repairInput?.messages.at(-1)?.content).toContain("不要输出整份结果")
   })
 
   it("repairs a complete-looking response when the provider reports output truncation", async () => {
@@ -2808,7 +2887,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2818,9 +2897,8 @@ describe("DeepSeekAiModelAdapter", () => {
     await adapter.execute(request)
 
     expect(calls).toBe(2)
-    expect(repairInput?.messages.at(-1)?.content).toContain("Regenerate one complete result")
-    expect(repairInput?.messages.at(-1)?.content).toContain("compact JSON")
-    expect(repairInput?.messages.at(-1)?.content).toContain("provider's configured output limit")
+    expect(repairInput?.messages.at(-1)?.content).toContain("edit_phase_json")
+    expect(repairInput?.messages.at(-1)?.content).toContain("Provider stopped before completing")
   })
 
   it("repairs reasoning-only responses without parsing an empty final content string", async () => {
@@ -2835,7 +2913,7 @@ describe("DeepSeekAiModelAdapter", () => {
           : { content: JSON.stringify(toModelResult(fake.result)), usage: { prompt_tokens: 10, completion_tokens: 5 } })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2868,7 +2946,7 @@ describe("DeepSeekAiModelAdapter", () => {
             })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2900,7 +2978,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2937,7 +3015,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -2958,8 +3036,8 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(initialSchema).toContain('"current_turn_new"')
     expect(initialSchema).not.toContain('"$schema"')
     expect(initialReminder).toContain("CURRENT REQUEST REQUIREMENTS")
-    expect(repairReminder).toContain("original mandatory output contract is already in the preceding request message")
-    expect(repairReminder).toContain("Regenerate one complete result")
+    expect(completionInputs[1]?.messages).toHaveLength(1)
+    expect(repairReminder).toContain("edit_phase_json")
     expect(repairReminder).not.toContain("complete model-facing result schema")
     expect(repairReminder).not.toContain('"$schema"')
   })
@@ -2984,7 +3062,7 @@ describe("DeepSeekAiModelAdapter", () => {
         usage: { prompt_tokens: 10, completion_tokens: 5 },
       }),
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -3020,7 +3098,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -3044,15 +3122,16 @@ describe("DeepSeekAiModelAdapter", () => {
       requests.push([...messages])
       return { content: requests.length === 1 ? "{" : JSON.stringify(draftModelResult("依据已读事实回答。")) }
     }
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig, { getSecret: async () => "test-key" },
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig, { getSecret: async () => "test-key" },
       new NodePromptResourceAdapter(promptRoot), { complete })
 
     await adapter.execute(request)
 
     expect(requests).toHaveLength(2)
+    expect(requests[0]?.[0]?.role).toBe("system")
+    expect(requests[0]?.[0]?.content).toContain("# 查询事实规则")
+    expect(requests[1]).toHaveLength(1)
     for (const messages of requests) {
-      expect(messages[0]?.role).toBe("system")
-      expect(messages[0]?.content).toContain("# 查询事实规则")
       expect(messages.map(({ content }) => content).join("\n")).not.toMatch(
         /局部改稿保真|本轮选用的笔风规则|本作品描写｜当前正文系统规则|FICTION DELIVERY/iu,
       )
@@ -3071,7 +3150,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -3112,7 +3191,7 @@ describe("DeepSeekAiModelAdapter", () => {
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({
       content: JSON.stringify(draftModelResult("她把笑声咽了回去。")),
     })
-    const adapter = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig, { getSecret: async () => "test-key" },
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig, { getSecret: async () => "test-key" },
       new NodePromptResourceAdapter(promptRoot), { complete })
     await adapter.execute(request, { contextMessages: [{
       messageId: randomUUID(), sequence: 1, role: "user", kind: "phase_request", taskId: "old-task",
@@ -3161,7 +3240,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -3179,7 +3258,7 @@ describe("DeepSeekAiModelAdapter", () => {
 
   it("fails the draft contract after a refused response exhausts repair attempts", async () => {
     const request = createRequest({ phase: "draft" })
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -3223,7 +3302,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -3271,13 +3350,13 @@ describe("DeepSeekAiModelAdapter", () => {
     const requestedReadsIndex = encoded.indexOf(',"requestedReads"')
     const malformed = `${encoded.slice(0, requestedReadsIndex)}}${encoded.slice(requestedReadsIndex)}`
     const client: DeepSeekCompletionClient = {
-      complete: () => Promise.resolve({
+      complete: (input) => Promise.resolve(input.tools === undefined ? {
         content: malformed,
         usage: { prompt_tokens: 10, completion_tokens: 5 },
-      }),
+      } : patchResponse([{ op: "replace_text", old: '}},"requestedReads"', replacement: '},"requestedReads"' }])),
     }
     const adapter = new DeepSeekAiModelAdapter(
-      { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
+      { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
       client,
@@ -3292,7 +3371,7 @@ describe("DeepSeekAiModelAdapter", () => {
   it("recovers misplaced discussion self-review without consuming a model retry", async () => {
     const request = createRequest({ phase: "synopsis_discuss" })
     let calls = 0
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot),
       { complete: () => {
@@ -3376,7 +3455,7 @@ describe("DeepSeekAiModelAdapter", () => {
         referenceRefs: ["第八章·橄榄林散步", "雅典娜教徒连走高跟鞋"],
       }],
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot),
       { complete: (input) => {
@@ -3404,8 +3483,8 @@ describe("DeepSeekAiModelAdapter", () => {
     })
     expect(repair).toContain("Graph references must be owner IDs")
     expect(repair).toContain("第八章·橄榄林散步")
-    expect(repair).toContain("Never put chapter titles")
-    expect(repair).toContain("Read-evidence to graph-owner alias map")
+    expect(repair).toContain("不要使用章节标题")
+    expect(repair).toContain("证据 ID -> 图实体 ID")
     expect(repair).toMatch(/node-\d+|node_/)
   })
 
@@ -3487,7 +3566,7 @@ describe("DeepSeekAiModelAdapter", () => {
       reason: "审计完成",
       selfReview: "已检查",
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot),
       { complete: () => {
@@ -3530,7 +3609,7 @@ describe("DeepSeekAiModelAdapter", () => {
     } })
     let calls = 0
     let repair = ""
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot),
       { complete: (input) => {
@@ -3544,12 +3623,12 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(result.usage).toMatchObject({ modelCalls: 3, inputTokens: 30, outputTokens: 15, lastRequestInputTokens: 10 })
     expect(result.result.citedReadIds).toEqual(["evidence_42"])
     expect(repair).toContain("evidence_42")
-    expect(repair).toContain("Never infer")
+    expect(repair).toContain("不要编造")
   })
 
   it("never accepts unknown discussion citations even after the dedicated repair", async () => {
     let calls = 0
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot),
       { complete: () => {
@@ -3565,7 +3644,7 @@ describe("DeepSeekAiModelAdapter", () => {
     const request = createRequest({ phase: "synopsis_discuss" })
     const controller = new AbortController()
     let calls = 0
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot),
       { complete: () => {
@@ -3623,7 +3702,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -3659,7 +3738,7 @@ describe("DeepSeekAiModelAdapter", () => {
         usage: { prompt_tokens: 10, completion_tokens: 5 },
       }),
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -3693,7 +3772,7 @@ describe("DeepSeekAiModelAdapter", () => {
         usage: { prompt_tokens: 10, completion_tokens: 5 },
       }),
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -3731,7 +3810,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -3767,7 +3846,7 @@ describe("DeepSeekAiModelAdapter", () => {
         usage: { prompt_tokens: 10, completion_tokens: 5 },
       }),
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -3792,7 +3871,7 @@ describe("DeepSeekAiModelAdapter", () => {
         usage: { prompt_tokens: 10, completion_tokens: 5 },
       }),
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -3825,7 +3904,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -3884,7 +3963,7 @@ describe("DeepSeekAiModelAdapter", () => {
         usage: { prompt_tokens: 10, completion_tokens: 5 },
       }),
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -3941,7 +4020,7 @@ describe("DeepSeekAiModelAdapter", () => {
         return Promise.resolve({ content: "{}", usage: { prompt_tokens: 10, completion_tokens: 5 } })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -4019,7 +4098,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -4094,7 +4173,7 @@ describe("DeepSeekAiModelAdapter", () => {
         usage: { prompt_tokens: 10, completion_tokens: 5 },
       }),
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -4171,7 +4250,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -4238,7 +4317,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -4311,7 +4390,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -4374,7 +4453,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -4476,7 +4555,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -4531,7 +4610,7 @@ describe("DeepSeekAiModelAdapter", () => {
     })
     let calls = 0
     let firstRequestTail = ""
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -4614,7 +4693,7 @@ describe("DeepSeekAiModelAdapter", () => {
       },
     })
     let calls = 0
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 1 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -4751,7 +4830,7 @@ describe("DeepSeekAiModelAdapter", () => {
         })
       },
     }
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -4831,7 +4910,7 @@ describe("DeepSeekAiModelAdapter", () => {
       },
     })
     let finalMessage = ""
-    const adapter = new DeepSeekAiModelAdapter(
+    const adapter = new FixtureDeepSeekAdapter(
       { ...defaultDeepSeekRuntimeConfig, maxSchemaRepairAttempts: 0 },
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(promptRoot),
@@ -4877,6 +4956,44 @@ describe("DeepSeekAiModelAdapter", () => {
   })
 
 })
+
+class FixtureDeepSeekAdapter extends DeepSeekAiModelAdapter {
+  constructor(config: ConstructorParameters<typeof DeepSeekAiModelAdapter>[0], secrets: ConstructorParameters<typeof DeepSeekAiModelAdapter>[1],
+    prompts: ConstructorParameters<typeof DeepSeekAiModelAdapter>[2], client?: DeepSeekCompletionClient) {
+    super(config, secrets, prompts, client === undefined ? undefined : { complete: phaseRepairFixture(client.complete) })
+  }
+}
+
+function patchResponse(edits: unknown[], usage = { prompt_tokens: 10, completion_tokens: 5 }) {
+  return { content: null, toolCalls: [{ name: "edit_phase_json", arguments: JSON.stringify({ edits }) }], usage }
+}
+
+function phaseRepairFixture(complete: DeepSeekCompletionClient["complete"]): DeepSeekCompletionClient["complete"] {
+  let previous = ""
+  return async (input) => {
+    const result = await complete(input)
+    const next = result.content ?? ""
+    if (!JSON.stringify(input.tools ?? []).includes("edit_phase_json")) { previous = next; return result }
+    const edits: unknown[] = []
+    const diff = (before: unknown, after: unknown, path: (string | number)[]): void => {
+      if (JSON.stringify(before) === JSON.stringify(after)) return
+      if (Array.isArray(before) && Array.isArray(after) && before.length === after.length) {
+        before.forEach((item, index) => diff(item, after[index], [...path, index])); return
+      }
+      if (before !== null && after !== null && typeof before === "object" && typeof after === "object" && !Array.isArray(before) && !Array.isArray(after)) {
+        const a = before as Record<string, unknown>, b = after as Record<string, unknown>
+        for (const key of Object.keys(a)) if (!Object.hasOwn(b, key)) edits.push({ op: "remove", path: [...path, key] })
+        for (const key of Object.keys(b)) diff(a[key], b[key], [...path, key])
+        return
+      }
+      edits.push({ op: "set", path, value: after })
+    }
+    try { diff(JSON.parse(previous), JSON.parse(next), []) } catch { edits.push({ op: "replace_text", old: previous, replacement: next }) }
+    if (edits.length === 0) edits.push({ op: "set", path: ["selfReview"], value: `Rechecked ${String(input.messages.at(-1)?.content.length)}` })
+    previous = next
+    return { ...result, ...patchResponse(edits), usage: result.usage }
+  }
+}
 
 function createRequest(overrides: Partial<PhaseRequestEnvelope> = {}): PhaseRequestEnvelope {
   const projectId = randomUUID()

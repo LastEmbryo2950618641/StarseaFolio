@@ -50,6 +50,7 @@ export class SqliteModelProfileStore implements ModelProfileStorePort {
         thinking_mode_enabled: profile.thinkingModeEnabled ? 1 : 0,
         reasoning_effort: profile.reasoningEffort,
         json_mode_enabled: profile.jsonModeEnabled ? 1 : 0,
+        json_mode_parameters: profile.jsonModeParameters ?? null,
         disable_response_storage: profile.disableResponseStorage ? 1 : 0,
         service_tier: profile.serviceTier,
       }))).execute()
@@ -103,6 +104,7 @@ function mapProfile(row: RegistryDatabase["model_profiles"]): ModelProfile {
     thinkingModeEnabled: row.thinking_mode_enabled === 1,
     reasoningEffort: readReasoningEffort(row.reasoning_effort),
     jsonModeEnabled: row.json_mode_enabled === 1,
+    ...(row.json_mode_parameters == null ? {} : { jsonModeParameters: row.json_mode_parameters }),
     disableResponseStorage: row.disable_response_storage === 1,
     serviceTier: readServiceTier(row.service_tier),
   }

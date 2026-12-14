@@ -247,13 +247,21 @@ export class SqliteTurnPersistence implements TurnPersistencePort {
 
   public async readLatestContextInputTokens(chainId: string): Promise<number | undefined> {
     const row = await this.database.selectFrom("model_context_messages")
-      .innerJoin("phase_runs", "phase_runs.id", "model_context_messages.origin_phase_run_id")
-      .select("phase_runs.usage_json")
-      .where("model_context_messages.chain_id", "=", chainId)
-      .where("model_context_messages.kind", "=", "phase_response")
-      .orderBy("model_context_messages.sequence_no", "desc").executeTakeFirst()
-    if (row === undefined) return undefined
-    const usage = decodeJson(row.usage_json) as { lastRequestInputTokens?: unknown }
+      .select(["kind", "content_text", "origin_phase_run_id"])
+      .where("chain_id", "=", chainId)
+      .where("hidden_at", "is", null)
+      .where((eb) => eb.or([
+        eb("kind", "=", "phase_response"),
+        eb.and([eb("kind", "=", "phase_instruction"),
+          eb("content_text", "like", '{"protocol":"context-fold-summary-v1",%')]),
+      ]))
+      .orderBy("sequence_no", "desc").executeTakeFirst()
+    // A fold changes the outgoing context. Use a new provider measurement only after the next response.
+    if (row?.kind !== "phase_response" || row.origin_phase_run_id === null) return undefined
+    const run = await this.database.selectFrom("phase_runs").select("usage_json")
+      .where("id", "=", row.origin_phase_run_id).executeTakeFirst()
+    if (run === undefined) return undefined
+    const usage = decodeJson(run.usage_json) as { lastRequestInputTokens?: unknown }
     return typeof usage.lastRequestInputTokens === "number" && Number.isFinite(usage.lastRequestInputTokens)
       ? usage.lastRequestInputTokens : undefined
   }
@@ -267,6 +275,7 @@ export class SqliteTurnPersistence implements TurnPersistencePort {
         "model_context_messages.sequence_no as sequence_no",
       ])
       .where("model_context_messages.chain_id", "=", chainId)
+      .where("model_context_messages.kind", "=", "phase_request")
       .where("model_context_messages.hidden_at", "is", null)
       .orderBy("model_context_messages.sequence_no")
       .execute()
@@ -678,7 +687,7 @@ export class SqliteTurnPersistence implements TurnPersistencePort {
         || (usage.latencyMs ?? 0) > 0
         || usage.cacheHitInputTokens !== undefined
         || usage.cacheMissInputTokens !== undefined
-      if (input.status === "completed" && hasModelUsage) {
+      if (hasModelUsage) {
         await transaction.insertInto("kv_usage").values({
           id: this.createId(),
           project_id: phaseRun.project_id,
@@ -693,7 +702,7 @@ export class SqliteTurnPersistence implements TurnPersistencePort {
           provider: usage.provider ?? "fake",
           model: usage.model ?? "fake",
           created_at: input.finishedAtMs,
-        }).executeTakeFirstOrThrow()
+        }).onConflict((conflict) => conflict.columns(["task_id", "phase_run_id"]).doNothing()).execute()
         const summary = await summarizeKvUsage(transaction, phaseRun.context_id)
         await transaction.updateTable("turn_contexts").set({
           kv_usage_json: encodeJson(summary),

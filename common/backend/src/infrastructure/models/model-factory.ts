@@ -24,6 +24,7 @@ export type DeepSeekModelSelection = Readonly<{
   thinkingModeEnabled?: boolean
   reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
   jsonModeEnabled?: boolean
+  jsonModeParameters?: string
   disableResponseStorage?: boolean
   serviceTier?: "auto" | "default" | "flex" | "priority" | "fast"
   timeoutMs?: number
@@ -80,6 +81,7 @@ export function createModelFromSelection(
     thinkingModeEnabled: selection.thinkingModeEnabled ?? defaultDeepSeekRuntimeConfig.thinkingModeEnabled,
     reasoningEffort: selection.reasoningEffort ?? defaultDeepSeekRuntimeConfig.reasoningEffort,
     jsonModeEnabled: selection.jsonModeEnabled ?? defaultDeepSeekRuntimeConfig.jsonModeEnabled,
+    ...(selection.jsonModeParameters === undefined ? {} : { jsonModeParameters: selection.jsonModeParameters }),
     disableResponseStorage: selection.disableResponseStorage ?? defaultDeepSeekRuntimeConfig.disableResponseStorage,
     serviceTier: selection.serviceTier ?? defaultDeepSeekRuntimeConfig.serviceTier,
     timeoutMs: selection.timeoutMs ?? defaultDeepSeekRuntimeConfig.timeoutMs,

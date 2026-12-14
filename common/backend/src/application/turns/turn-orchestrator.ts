@@ -3291,7 +3291,7 @@ export class TurnOrchestrator {
         modelRequestDeadlineRemainingMs: (request.remainingBudget.modelRequestDeadlineAtMs ?? request.remainingBudget.deadlineAtMs) - this.dependencies.now(),
       })
 
-      let execution: PhaseModelExecution
+      let execution: PhaseModelExecution | undefined
       try {
         const persistedContextMessages = await this.dependencies.persistence.listModelContextMessages(input.modelContextChainId)
         const hydratedMessages = await this.chapterContext.hydrateNarrativeMessages(input.input.projectId, persistedContextMessages)
@@ -3402,7 +3402,7 @@ export class TurnOrchestrator {
             error: error instanceof Error ? error.message : String(error),
             ...(isRecordWithRawResponse(error) ? { rawModelOutput: error.rawResponse } : {}),
           },
-          usage: {},
+          usage: execution?.usage ?? readFailedModelUsage(error),
           finishedAtMs: this.dependencies.now(),
         })
         throw error
@@ -6117,6 +6117,13 @@ function addPhaseUsage(left: PhaseUsage, right: PhaseUsage): PhaseUsage {
     cacheHits: left.cacheHits + right.cacheHits,
     cacheMisses: left.cacheMisses + right.cacheMisses,
   }
+}
+
+function readFailedModelUsage(error: unknown): Partial<PhaseModelExecution["usage"]> {
+  if (typeof error !== "object" || error === null || !("usage" in error)) return {}
+  const usage = error.usage
+  if (typeof usage !== "object" || usage === null || !("modelCalls" in usage) || typeof usage.modelCalls !== "number") return {}
+  return usage as PhaseModelExecution["usage"]
 }
 
 function isRecordWithRawResponse(error: unknown): error is { rawResponse: string } {

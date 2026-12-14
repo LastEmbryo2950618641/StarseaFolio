@@ -36,6 +36,7 @@ export type ModelProfileRow = {
   thinking_mode_enabled: number
   reasoning_effort: string
   json_mode_enabled: number
+  json_mode_parameters?: string | null | undefined
   disable_response_storage: number
   service_tier: string
 }

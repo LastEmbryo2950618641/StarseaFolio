@@ -2090,6 +2090,7 @@ function toDeepSeekModelSelection(selection: ModelSelection): import("../infrast
     thinkingModeEnabled: selection.thinkingModeEnabled,
     reasoningEffort: selection.reasoningEffort,
     jsonModeEnabled: selection.jsonModeEnabled,
+    ...(selection.jsonModeParameters === undefined ? {} : { jsonModeParameters: selection.jsonModeParameters }),
     disableResponseStorage: selection.disableResponseStorage,
     serviceTier: selection.serviceTier,
     ...(selection.timeoutMs === undefined ? {} : { timeoutMs: selection.timeoutMs }),

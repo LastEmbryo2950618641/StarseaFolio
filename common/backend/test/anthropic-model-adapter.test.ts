@@ -17,7 +17,7 @@ import {
 const promptRoot = fileURLToPath(new URL("../../../common/packages/prompt-contracts/", import.meta.url))
 
 describe("AnthropicMessagesModelAdapter", () => {
-  it("posts Messages API payloads and assembles a phase result with usage", async () => {
+  it.each([undefined, '{"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{},"additionalProperties":true}}}}'])("posts Messages API JSON parameters (%s) and assembles a phase result with usage", async (jsonModeParameters) => {
     const request = createRequest()
     const fake = await new FakeAiModelAdapter().execute(request)
     const modelJson = JSON.stringify({
@@ -64,6 +64,7 @@ describe("AnthropicMessagesModelAdapter", () => {
       {
         ...defaultDeepSeekRuntimeConfig,
         apiProtocol: "anthropic_messages",
+        jsonModeParameters,
         baseUrl: "https://api.anthropic.com",
         model: "claude-sonnet-4-5",
         maxAttempts: 1,
@@ -82,6 +83,12 @@ describe("AnthropicMessagesModelAdapter", () => {
     expect(typeof capturedBody?.max_tokens).toBe("number")
     expect(Array.isArray(capturedBody?.messages)).toBe(true)
     expect(typeof capturedBody?.system).toBe("string")
+    if (jsonModeParameters === undefined) {
+      expect(capturedBody?.output_config).toMatchObject({ format: { type: "json_schema", schema: expect.any(Object) } })
+    } else {
+      expect(capturedBody?.output_config).toEqual(JSON.parse(jsonModeParameters).output_config)
+    }
+    expect(capturedBody).not.toHaveProperty("response_format")
   })
 
   it.each([false, true])("offers and assembles native request_read over Anthropic Messages (stream=%s)", async (stream) => {
