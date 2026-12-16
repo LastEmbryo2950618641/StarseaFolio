@@ -21,6 +21,7 @@ import {
   synopsisConversationStreamEditSchema,
   synopsisConversationStreamRunSchema,
   synopsisConversationStreamSearchSchema,
+  synopsisTurnUsageSchema,
   synopsisConversationThinkingRoundSchema,
   synopsisConversationTodoSchema,
 } from "@starseafolio/contracts"
@@ -441,6 +442,7 @@ export class SqliteSynopsisConversationRepository {
     inputOrigin?: NonNullable<SynopsisConversationMessage["inputOrigin"]>
     content: string
     reasoningContent?: string
+    turnUsage?: SynopsisConversationMessage["turnUsage"]
     thinkingRounds?: SynopsisConversationMessage["thinkingRounds"]
     searching?: SynopsisConversationMessage["searching"]
     editing?: SynopsisConversationMessage["editing"]
@@ -459,6 +461,7 @@ export class SqliteSynopsisConversationRepository {
       input_origin: input.inputOrigin ?? null,
       content_text: input.content,
       reasoning_content: input.reasoningContent ?? null,
+      turn_usage_json: input.turnUsage ? encodeJson(input.turnUsage) : null,
       thinking_rounds_json: input.thinkingRounds === undefined ? null : encodeJson(input.thinkingRounds),
       searching_json: input.searching === undefined ? null : encodeJson(input.searching),
       editing_json: input.editing === undefined ? null : encodeJson(input.editing),
@@ -477,6 +480,7 @@ export class SqliteSynopsisConversationRepository {
       ...(input.inputOrigin === undefined ? {} : { inputOrigin: input.inputOrigin }),
       content: input.content,
       ...(input.reasoningContent === undefined ? {} : { reasoningContent: input.reasoningContent }),
+      ...(input.turnUsage ? { turnUsage: input.turnUsage } : {}),
       ...(input.thinkingRounds === undefined ? {} : { thinkingRounds: input.thinkingRounds }),
       ...(input.searching === undefined ? {} : { searching: input.searching }),
       ...(input.editing === undefined ? {} : { editing: input.editing }),
@@ -859,6 +863,7 @@ function mapMessage(row: {
   editing_json: string | null
   tool_runs_json: string | null
   todos_json: string | null
+  turn_usage_json: string | null
   thinking_rounds_json: string | null
   choices_json: string | null
   error_text: string | null
@@ -895,6 +900,7 @@ function mapMessage(row: {
     ...(row.reasoning_content === null || row.reasoning_content.length === 0
       ? {}
       : { reasoningContent: row.reasoning_content }),
+    ...(row.turn_usage_json ? { turnUsage: synopsisTurnUsageSchema.parse(decodeJson(row.turn_usage_json)) } : {}),
     ...(thinkingRounds === undefined ? {} : { thinkingRounds }),
     ...(searching === undefined ? {} : { searching }),
     ...(editing === undefined ? {} : { editing }),

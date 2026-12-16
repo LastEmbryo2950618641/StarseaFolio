@@ -1357,4 +1357,7 @@ export const projectMigrations = Object.freeze([
   defineSqlMigration<ProjectDatabase>(62, "062_compose_gate_required", [
     "ALTER TABLE chapter_artifact_states ADD COLUMN compose_gate_required INTEGER NOT NULL DEFAULT 0",
   ]),
+  defineSqlMigration<ProjectDatabase>(63, "063_synopsis_turn_usage", [
+    "ALTER TABLE synopsis_conversation_messages ADD COLUMN turn_usage_json TEXT",
+  ]),
 ])

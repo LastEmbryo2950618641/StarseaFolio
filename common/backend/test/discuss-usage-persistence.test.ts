@@ -38,6 +38,27 @@ async function invoke<T>(harness: ChapterHarness, method: string, payload: Recor
 }
 
 describe("discuss usage persistence", () => {
+  it("separates sends from project totals and never mixes partial billing with provider totals", () => {
+    const hub = synopsisConversationStreamHub, id = randomUUID()
+    try {
+      hub.begin(id, "session", 1)
+      hub.addUsage(id, { lastRequestInputTokens: 8000 }, 2)
+      expect(hub.peek(id).turnUsage).toBeUndefined()
+      hub.addUsage(id, { inputTokens: 100, outputTokens: 5, cacheHitInputTokens: 75, cacheMissInputTokens: 25, providerUsd: 0.01, model: "a" }, 3)
+      hub.addUsage(id, { inputTokens: 200, outputTokens: 9, providerUsd: 0.02, model: "a" }, 4)
+      expect(hub.peek(id).turnUsage).toMatchObject({ requests: 2, inputTokens: 300, outputTokens: 14, providerUsd: 0.03 })
+      hub.addUsage(id, { modelCalls: 2, compression: true, inputTokens: 30, outputTokens: 5, model: "b" }, 5)
+      hub.addUsage(id, { inputTokens: 10, outputTokens: 1, providerUsd: 0.01, model: "a" }, 6)
+      expect(hub.peek(id).turnUsage).toEqual({ requests: 5, compressions: 2, inputTokens: 340, outputTokens: 20,
+        cacheHitInputTokens: 75, cacheMissInputTokens: 25, model: "mixed" })
+      hub.begin(id, "session", 7)
+      expect(hub.peek(id).turnUsage).toBeUndefined()
+      hub.addUsage(id, { inputTokens: 0, outputTokens: 0 }, 8)
+      expect(hub.peek(id).turnUsage).toMatchObject({ requests: 1, incomplete: true, inputTokens: 0 })
+      expect(hub.peek(id).usage?.inputTokens).toBe(340)
+    } finally { hub.clear(id); hub.resetCumulativeUsage(id) }
+  })
+
   it("persists cumulative discuss usage across hub clear and list hydrate", async () => {
     await withHarness(async (harness) => {
       const base = {

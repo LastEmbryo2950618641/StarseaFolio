@@ -11,6 +11,7 @@ type FixtureContext = {
   messageId: string
   questionId: string | undefined
   busy: boolean
+  turnUsage?: SynopsisConversationMessage["turnUsage"]
   stream?: SynopsisConversationStreamSnapshot
   running: boolean
   emptyChoices: boolean
@@ -107,7 +108,7 @@ function Fixture(): React.JSX.Element {
       }),
       synopsisContentState: "empty", outlineContentState: "empty", draftContentState: "empty",
     }}
-    messages={[{ ...message, messageId: "message-1", choices: context.emptyChoices ? [] : choices }, message]}
+    messages={[{ ...message, messageId: "message-1", choices: context.emptyChoices ? [] : choices }, { ...message, ...(context.turnUsage ? { turnUsage: context.turnUsage } : {}) }]}
     busy={context.busy} stream={context.stream} running={context.running} focusLocked={context.focusLocked}
     chapterWorkflowEnabled={context.chapterWorkflowEnabled} draftRestore={draftRestore}
     onSend={(text, options) => { window.choiceFixture.sent.push({ message: text, options }); return Promise.resolve() }}

@@ -274,7 +274,10 @@ it.each([
       const reopened = new BackendFacade(await BackendContainer.open({ applicationDataRoot: h.applicationDataRoot, promptPackageRoot }))
       facades.add(reopened)
       const restored = { ...h, facade: reopened }
-      expect((await rpc(reopened, restored, "synopsis.conversation.list")).messages.at(-1)?.toolRuns).toMatchObject([{ name: "ask_question", resultSummary: summary }])
+      const persisted = (await rpc(reopened, restored, "synopsis.conversation.list")).messages.at(-1)
+      expect(persisted?.toolRuns).toMatchObject([{ name: "ask_question", resultSummary: summary }])
+      expect(persisted?.turnUsage).toMatchObject({ requests: 2, compressions: 0 })
+      expect(persisted?.turnUsage).toEqual(result.messages.at(-1)?.turnUsage)
       expect(nativeRows(h, sessionId)).toEqual(rows)
       expect((await peekQuestion(restored, sessionId)).pendingQuestion).toBeUndefined()
       await expect(answerQuestion(restored, { sessionId, questionId, answer })).rejects.toThrow("已失效")
@@ -400,6 +403,7 @@ it.each(["continue", "stop", "compressor fails"] as const)("folds complete Pi ex
   expect(calls).toBe(4)
   expect(compressionCalls).toBe(1)
   expect(result?.usage?.outputTokens).toBeGreaterThan(19)
+  expect(result?.messages.at(-1)?.turnUsage?.compressions).toBeGreaterThan(0)
   await h.facade.close()
   facades.delete(h.facade)
   let resumedCalls = 0

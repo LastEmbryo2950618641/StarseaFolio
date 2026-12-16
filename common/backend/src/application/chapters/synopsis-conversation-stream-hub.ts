@@ -69,6 +69,7 @@ type MutableSnapshot = {
   carriedTodoIds: Set<string>
   /** Per-turn usage while a send is running. */
   usage: MutableUsage
+  turnUsage?: SynopsisConversationStreamSnapshot["turnUsage"]
   compacting: boolean
   networkRetry?: SynopsisConversationStreamSnapshot["networkRetry"]
   proceedProgress?: DiscussProceedProgress
@@ -318,6 +319,10 @@ export class SynopsisConversationStreamHub {
       cacheHitInputTokens?: number
       cacheMissInputTokens?: number
       lastRequestInputTokens?: number
+      modelCalls?: number
+      compression?: boolean
+      providerUsd?: number
+      model?: string
     }>,
     nowMs: number,
   ): void {
@@ -326,6 +331,21 @@ export class SynopsisConversationStreamHub {
     const current = this.byProject.get(projectId)
     if (current === undefined) return
     addUsageInto(current.usage, usage)
+    // Estimate-only updates do not represent provider calls. Never substitute project totals.
+    if (usage.inputTokens !== undefined || usage.outputTokens !== undefined) {
+      const previous = current.turnUsage
+      const calls = Math.max(1, usage.modelCalls ?? 1)
+      const model = previous?.model && usage.model && previous.model !== usage.model ? "mixed" : usage.model ?? previous?.model
+      current.turnUsage = { requests: (previous?.requests ?? 0) + calls,
+        compressions: (previous?.compressions ?? 0) + (usage.compression ? calls : 0),
+        ...(model ? { model } : {}),
+        ...(previous?.incomplete || !(usage.inputTokens || usage.outputTokens) ? { incomplete: true } : {}),
+        inputTokens: current.usage.inputTokens, outputTokens: current.usage.outputTokens,
+        cacheHitInputTokens: current.usage.cacheHitInputTokens, cacheMissInputTokens: current.usage.cacheMissInputTokens,
+        ...(usage.providerUsd !== undefined && (!previous || previous.providerUsd !== undefined)
+          ? { providerUsd: (previous?.providerUsd ?? 0) + usage.providerUsd } : {}),
+      }
+    }
     current.updatedAtMs = nowMs
   }
 
@@ -542,6 +562,7 @@ export class SynopsisConversationStreamHub {
       ...(current.networkRetry === undefined ? {} : { networkRetry: current.networkRetry }),
       status: current.status,
       thinking: current.thinking,
+      ...(current.turnUsage ? { turnUsage: { ...current.turnUsage } } : {}),
       thinkingRounds: mapThinkingRounds(current.thinkingRounds),
       content: current.content,
       searching: mapSearching(current.searching),

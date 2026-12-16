@@ -6671,6 +6671,34 @@ a.project-rail-download {
   font-weight: 500;
   color: var(--accent);
 }
+.agent-turn-usage {
+  margin: 6px 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.75;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.agent-turn-usage > summary { cursor: pointer; }
+.agent-turn-usage > summary:hover, .agent-turn-usage[open] > summary { color: var(--accent); }
+.agent-turn-usage > summary span { display: inline-block; max-width: 100%; }
+.agent-turn-prices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(88px, 100%), 1fr));
+  gap: 8px;
+  max-width: 360px;
+}
+.agent-turn-prices input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 5px;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--text-muted);
+  border-radius: 5px;
+}
 .agent-stream-count {
   margin-left: 4px;
   font-size: 11px;

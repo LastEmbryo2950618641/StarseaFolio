@@ -44,6 +44,7 @@ describe("synopsis interrupted turn", () => {
   it("builds an interrupted assistant payload with error marker", () => {
     const fields = buildInterruptedAssistantMessageFields({
       status: "failed",
+      turnUsage: { requests: 2, compressions: 0, inputTokens: 50, outputTokens: 12, cacheHitInputTokens: 40, cacheMissInputTokens: 10 },
       thinking: "准备写 Todo",
       thinkingRounds: [{ round: 1, text: "准备写 Todo" }],
       content: "先创建本轮任务清单。",
@@ -56,6 +57,7 @@ describe("synopsis interrupted turn", () => {
     }, "模型调用失败")
     expect(fields.content).toContain("先创建本轮任务清单")
     expect(fields.error).toBe("模型调用失败")
+    expect(fields.turnUsage).toMatchObject({ requests: 2, inputTokens: 50, outputTokens: 12 })
     expect(fields.todos?.[0]?.id).toBe("1")
     expect(fields.thinkingRounds?.[0]?.text).toContain("Todo")
   })

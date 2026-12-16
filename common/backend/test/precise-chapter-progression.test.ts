@@ -590,7 +590,8 @@ describe("precise chapter progression", () => {
             if (mode === "vary") { expect(receipts.filter(r => r.code === "old_text_not_found")).toHaveLength(3); return corrected() }
             // fall through: the previous native call performed the recovery.
           case 6:
-            expect(last).toMatchObject({ status: mode === "full-write" ? "draft_written" : "draft_edited", result: { body: after } })
+            expect(last).toMatchObject({ status: mode === "full-write" ? "draft_written" : "draft_edited", result: { saved: true, baseDigest: digest(after) } })
+            expect(last.result).not.toHaveProperty("body")
             return fauxAssistantMessage("已调整原文。")
           default: throw new Error("Unexpected request after the accepted edit")
         }
@@ -1593,11 +1594,11 @@ describe("precise chapter progression", () => {
       const last = piReceipts(context).at(-1)
       switch (++round) {
         case 1: return piCall("write_file", { path, content: `# ${heading}\r\n\r\n${body}\n` })
-        case 2: expect(last.result.body).toBe(body); return piCall("read_file", { path })
+        case 2: expect(last.result.baseDigest).toBe(digest(body)); return piCall("read_file", { path })
         case 3:
           expect(last.result).toMatchObject({ baseDigest: digest(body), content: body })
           return piCall("edit_file", { path, baseDigest: last.result.baseDigest, ops: [{ oldText: "蓝色", newText: "绿色" }] })
-        case 4: expect(last.result.body).toBe(edited); return fauxAssistantMessage("已核对并修改。")
+        case 4: expect(last.result.baseDigest).toBe(digest(edited)); expect(last.result).not.toHaveProperty("body"); return fauxAssistantMessage("已核对并修改。")
         default: throw new Error("Unexpected request after patch")
       }
     })
@@ -1771,6 +1772,176 @@ describe("precise chapter progression", () => {
     }
   })
 
+  it.each(["read", "invalid", "ordinary", "editing", "tokens"] as const)("stops native runaway requests (%s)", async mode => {
+    const limit = mode === "ordinary" ? 24 : mode === "editing" ? 12 : mode === "tokens" ? 1 : 3
+    let calls = 0
+    const model = piAuthorFixture(composeSeed({ next: () => {
+      if (++calls > limit) throw new Error("extra request")
+      if (mode === "invalid") return piCall("edit_draft", { action: "invoke", ops: [] })
+      if (mode === "read") return piCall("read_file", { path: "工作草稿/第1章.md" })
+      if (mode === "ordinary") return piCall("read_file", { action: "describe" })
+      return piCall("edit_draft", { action: "describe" })
+    } }))
+    // The faux provider recomputes usage from actual input at four characters/token.
+    const binding = model.authorModel!
+    let inflate = false
+    const h = await openChapterHarness("Budget guard", { model: { ...model, authorModel: { ...binding,
+      streamFn(selected, context, options) {
+        return binding.streamFn(selected, inflate ? { ...context, messages: [...context.messages,
+          { role: "user", content: "x".repeat(2400000), timestamp: Date.now() }] } : context, options)
+      },
+    } } })
+    try {
+      await prepareChapterPlanning(h)
+      await send(h, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      inflate = mode === "tokens"
+      const result = await send(h, { message: "核对草稿", proceedMode: "precise" })
+      expect(result.messages.at(-1)?.content).toContain("已暂停自动执行")
+      if (inflate) expect(result.messages.at(-1)?.turnUsage?.inputTokens).toBeGreaterThanOrEqual(600000)
+      expect(result.messages.at(-1)?.turnUsage?.requests).toBe(limit)
+      expect(calls).toBe(limit)
+    } finally { await closeHarness(h) }
+  })
+
+  it("keeps book references readable but rejects file creation and edits on a draft-only turn", async () => {
+    const path = "暂存区/站台记录.md", content = "站台是蓝色。"
+    let step = 0
+    const model = piAuthorFixture(composeSeed({ next: context => {
+      const receipt = piReceipts(context).at(-1)
+      const tools = getCurrentTools(context.messages).map(t => t.name)
+      for (const name of ["character_update", "rename_chapter", "memory_write", "original_work_download", "restage_chapter"]) {
+        expect(tools).not.toContain(name)
+      }
+      switch (++step) {
+        case 1: return piCall("read_file", { path })
+        case 2:
+          expect(receipt).toMatchObject({ status: "file_read", result: { content } })
+          return piCall("edit_file", { path, baseDigest: receipt.result.baseDigest, ops: [{ oldText: "蓝色", newText: "红色" }] })
+        case 3:
+          expect(receipt.code).toBe("file_not_allowed")
+          return piCall("write_file", { mode: "create", path: "暂存区/新记录.md", content })
+        case 4:
+          expect(receipt.code).toBe("file_not_allowed")
+          return fauxAssistantMessage("已核对站台记录，未修改资料。")
+        default: throw new Error("unexpected request")
+      }
+    } }))
+    const h = await openChapterHarness("Draft-only file permissions", { model })
+    try {
+      await prepareChapterPlanning(h)
+      await send(h, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      await h.workspace.saveUserMarkdown(h.workspaceRootRef, path, content)
+      await send(h, { message: "参考站台记录，只改正文。", proceedMode: "precise" })
+      expect(step).toBe(4)
+      expect(await h.workspace.readMarkdown(h.workspaceRootRef, path)).toBe(content)
+    } finally { await closeHarness(h) }
+  })
+
+  it("batches two local edits with a stable prefix and compact receipt on a 4800-character draft", async () => {
+    const draft = composeDraft.padEnd(4800, "雨"), revised = draft.replace("三遍", "两遍").replace("车票", "纸票")
+    let calls = 0, prefix = ""
+    const model = piAuthorFixture(composeSeed({ draft, next: context => {
+      const tools = getCurrentTools(context.messages).map(t => t.name)
+      for (const name of ["bash", "write_outline", "write_synopsis"]) expect(tools).not.toContain(name)
+      const current = getCurrentSystemPrompt(context.messages)
+      if (++calls === 1) {
+        prefix = current
+        const snapshot = context.messages.findLast(m => m.role === "user" && String(m.content).startsWith("以下是本书当前材料快照"))
+        const { draftMetrics } = JSON.parse(String(snapshot?.content).split("\n").slice(1).join("\n"))
+        expect(draftMetrics).toMatchObject({ baseDigest: digest(draft), charCount: 4800 })
+        return piCall("edit_draft", { action: "invoke", baseDigest: draftMetrics.baseDigest,
+          ops: [{ oldText: "三遍", newText: "两遍" }, { oldText: "车票", newText: "纸票" }] })
+      }
+      expect(current).toBe(prefix)
+      const receipt = piReceipts(context).at(-1)
+      expect(receipt.result).toMatchObject({ saved: true, baseDigest: digest(revised), appliedCount: 2 })
+      expect(receipt.result).not.toHaveProperty("body")
+      const { saved: _saved, baseDigest: _digest, charCount: _count, minChars: _min, maxChars: _max, remainingChars: _rem, ...meta } = receipt.result
+      const oldSize = JSON.stringify({ ...receipt, result: { ...meta, body: revised } }).length
+      const size = JSON.stringify(receipt).length
+      expect(size).toBeLessThan(oldSize / 4)
+      console.info("Draft receipt characters (reconstructed full / compact):", oldSize, size)
+      return fauxAssistantMessage("已改好两处。")
+    } }))
+    const h = await openChapterHarness("Bounded local edit", { model })
+    try {
+      await prepareChapterPlanning(h)
+      await send(h, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      const result = await send(h, { message: "只改正文，把三遍和车票改成两遍和纸票。", proceedMode: "precise" })
+      expect(result.messages.at(-1)?.turnUsage?.requests).toBe(2)
+      expect(result.messages.at(-1)?.toolRuns).toHaveLength(1)
+      expect(calls).toBe(2)
+      const version = await invoke<RevisionDraftVersion>(h, "chapter.revision.draftVersion.read", { versionId: result.appendedDraft?.draftVersionId })
+      expect(version.body).toBe(revised)
+    } finally { await closeHarness(h) }
+  })
+
+  it.each(["in-place", "new-version", "next-turn"] as const)("rejects obsolete repair candidates (%s)", async mode => {
+    let key = "", step = 0
+    let changeBase: () => Promise<void>
+    const model = piAuthorFixture(composeSeed({ next: async context => {
+      const last = piReceipts(context).at(-1)
+      if (++step === 1) return piCall("edit_draft", { action: "invoke", baseDigest: digest(composeDraft), ops: [{ oldText: "三遍", newText: "足足三遍" }] })
+      if (step === 2) {
+        key = last.candidate.baseDigest
+        if (mode === "next-turn") return fauxAssistantMessage("候选稿未保存。")
+        await changeBase()
+      }
+      if (last.code === "base_digest_mismatch") return fauxAssistantMessage("已拒绝过期候选。")
+      if (step > 3 || last.status === "draft_edited") throw new Error("Candidate accepted or lost mismatch error")
+      return piCall("edit_draft", { action: "invoke", baseDigest: key, ops: [{ oldText: "足足三遍", newText: "一遍" }] })
+    } }))
+    const h = await openChapterHarness("Stale candidate", { model })
+    try {
+      await prepareChapterPlanning(h)
+      const first = await send(h, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      const revisions = h.container.getCurrentRuntime()!.createChapterRevisionService()
+      const base = await revisions.readDraftVersion(first.appendedDraft!.draftVersionId)
+      changeBase = async () => {
+        if (mode === "in-place") await revisions.updateDraftVersion(base.revisionTaskId, base.versionId, base.heading, revisedDraft)
+        else await revisions.appendDraftVersion({ revisionTaskId: base.revisionTaskId, source: "manual", heading: base.heading, body: revisedDraft })
+      }
+      const result = await send(h, { message: "只改草稿", proceedMode: "precise", presentation: { minimumWordCount: 1, maximumWordCount: composeDraft.length } })
+      const final = mode === "next-turn" ? await send(h, { message: "再试一次", proceedMode: "precise" }) : result
+      expect(final.messages.at(-1)?.content).toContain("已拒绝过期候选")
+      expect((await revisions.listDraftVersions(base.revisionTaskId)).versions.at(-1)?.body).toBe(mode === "next-turn" ? composeDraft : revisedDraft)
+    } finally { await closeHarness(h) }
+  })
+
+  it.each([false, true])("repairs an overlong candidate without resubmitting edits or looping (stop=%s)", async (stop) => {
+    let step = 0
+    const model = piAuthorFixture(composeSeed({ next: context => {
+      const last = piReceipts(context).at(-1)
+      if (++step === 1) return piCall("edit_draft", { action: "invoke", baseDigest: digest(composeDraft),
+        ops: [{ oldText: "三遍", newText: "足足三遍" }, { oldText: "车票", newText: "纸票" }] })
+      if (step === 2 || stop) {
+        expect(last).toMatchObject({ code: "draft_length", saved: false, candidate: { baseDigest: expect.any(String) } })
+        if (step > 3) throw new Error("continued after repeated failures")
+        return piCall("edit_draft", { action: "invoke", baseDigest: last.candidate.baseDigest,
+          ops: [{ oldText: "足足三遍", newText: stop ? "又足足三遍" : "三遍" }] })
+      }
+      expect(last.result).toMatchObject({ saved: true, baseDigest: digest(composeDraft.replace("车票", "纸票")), remainingChars: 0 })
+      expect(last.result).not.toHaveProperty("body")
+      return fauxAssistantMessage("已改稿。")
+    } }))
+    const h = await openChapterHarness("Draft candidate guard", { model })
+    try {
+      await prepareChapterPlanning(h)
+      const first = await send(h, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      const result = await send(h, { message: "把车票改成纸票", proceedMode: "precise",
+        presentation: { minimumWordCount: 1, maximumWordCount: composeDraft.length } })
+      expect(step).toBe(3)
+      expect(result.messages.at(-1)?.turnUsage?.requests).toBe(3)
+      if (stop) {
+        expect(result.messages.at(-1)?.content).toContain("已暂停自动执行")
+        expect(result.appendedDraft).toBeUndefined()
+      } else {
+        const version = await invoke<RevisionDraftVersion>(h, "chapter.revision.draftVersion.read", { versionId: result.appendedDraft?.draftVersionId })
+        expect(version).toMatchObject({ body: composeDraft.replace("车票", "纸票"), parentVersionId: first.appendedDraft?.draftVersionId })
+      }
+    } finally { await closeHarness(h) }
+  })
+
   it.each([false, true])("applies only single or small linked material edits (linked=%s)", async (linked) => {
     let editStep = 0
     const synopsisAnchor = "追上失踪者留下的线索", outlineAnchor = "林烬发现车票背面有字"
@@ -1781,14 +1952,14 @@ describe("precise chapter progression", () => {
       if (linked) {
         if (editStep === 0) { editStep++; return piCall("write_synopsis", { action: "describe" }) }
         if (editStep === 1) { editStep++; expect(last.status).toBe("described"); return piCall("write_synopsis", { action: "invoke", mode: "patch", ops: [{ oldText: synopsisAnchor, newText: "记下失踪者留下的线索" }] }) }
-        if (editStep === 2) { editStep++; expect(last.result.markdown).toBe(composeSynopsis.replace(synopsisAnchor, "记下失踪者留下的线索")); return piCall("write_outline", { action: "describe" }) }
+        if (editStep === 2) { editStep++; expect(last.result.baseDigest).toBe(digest(composeSynopsis.replace(synopsisAnchor, "记下失踪者留下的线索"))); expect(last.result).not.toHaveProperty("markdown"); return piCall("write_outline", { action: "describe" }) }
         if (editStep === 3) { editStep++; expect(last.status).toBe("described"); return piCall("write_outline", { action: "invoke", mode: "patch", ops: [{ oldText: outlineAnchor, newText: "林烬抄下车票背面的字" }] }) }
         if (editStep === 4) expect(last.result.baseDigest).toBe(digest(composeOutline.replace(outlineAnchor, "林烬抄下车票背面的字")))
       }
       switch (editStep++ - (linked ? 4 : 0)) {
         case 0: return piCall("edit_draft", { action: "describe" })
         case 1: expect(last.status).toBe("described"); return piCall("edit_draft", { action: "invoke", ops: [{ oldText: composeDraft, newText: revisedDraft }] })
-        case 2: expect(last).toMatchObject({ status: "draft_edited", result: { body: revisedDraft } }); return fauxAssistantMessage("已更新指定内容。")
+        case 2: expect(last).toMatchObject({ status: "draft_edited", result: { baseDigest: digest(revisedDraft), saved: true } }); expect(last.result).not.toHaveProperty("body"); return fauxAssistantMessage("已更新指定内容。")
         default: throw new Error("Unexpected request after editing the requested materials")
       }
     } }))
@@ -1831,7 +2002,7 @@ describe("precise chapter progression", () => {
       const last = piReceipts(context).at(-1)
       if (++step === 1) return piCall("edit_draft", { action: "describe" })
       if (step === 2) { expect(last.status).toBe("described"); return piCall("edit_draft", { action: "invoke", ops: [{ oldText: composeDraft, newText: revisedDraft }] }) }
-      expect(last).toMatchObject({ status: "draft_edited", result: { body: revisedDraft } })
+      expect(last).toMatchObject({ status: "draft_edited", result: { baseDigest: digest(revisedDraft), saved: true } }); expect(last.result).not.toHaveProperty("body")
       return fauxAssistantMessage("已修订草稿结尾。")
     } }))
     const harness = await openChapterHarness("Precise legacy planning recovery", { model })

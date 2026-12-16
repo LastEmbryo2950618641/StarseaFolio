@@ -35,15 +35,15 @@ describe("SQLite migrations", () => {
     const migrations = await first.selectFrom("schema_migrations").selectAll().execute()
 
     expect(tables.rows.map((row) => row.name)).toEqual(["model_profiles", "registered_projects", "schema_migrations"])
-    expect(migrations).toHaveLength(5)
+    expect(migrations).toHaveLength(7)
     await first.destroy()
 
     const reopened = await openRegistryDatabase(path)
-    expect(await reopened.selectFrom("schema_migrations").selectAll().execute()).toHaveLength(5)
+    expect(await reopened.selectFrom("schema_migrations").selectAll().execute()).toHaveLength(7)
     await reopened.destroy()
   })
 
-  it("applies project migrations through 062 with required SQLite pragmas", async () => {
+  it("applies project migrations through 063 with required SQLite pragmas", async () => {
     const path = temporaryDatabasePath("project.sqlite")
     const database = await openProjectDatabase(path)
     const migrations = await database.selectFrom("schema_migrations").selectAll().orderBy("version").execute()
@@ -60,7 +60,9 @@ describe("SQLite migrations", () => {
     const workStyleGateColumns = await sql<{ name: string }>`PRAGMA table_info(work_style_gate_states)`.execute(database)
     const creativeSetupColumns = await sql<{ name: string; pk: number }>`PRAGMA table_info(creative_setup_states)`.execute(database)
 
-    expect(migrations.map((migration) => migration.version)).toEqual(Array.from({ length: 62 }, (_, index) => index + 1))
+    expect(migrations.map((migration) => migration.version)).toEqual(Array.from({ length: 63 }, (_, index) => index + 1))
+    const messages = await sql<{ name: string; notnull: number }>`PRAGMA table_info(synopsis_conversation_messages)`.execute(database)
+    expect(messages.rows).toContainEqual(expect.objectContaining({ name: "turn_usage_json", notnull: 0 }))
     expect(tableNames).toEqual(expect.objectContaining(new Set([
       "projects",
       "project_manifests",
@@ -224,7 +226,7 @@ describe("SQLite migrations", () => {
     const upgraded = await openProjectDatabase(path)
     try {
       expect(await upgraded.selectFrom("schema_migrations").select("version").where("version", ">", 60).orderBy("version").execute())
-        .toEqual([{ version: 61 }, { version: 62 }])
+        .toEqual([{ version: 61 }, { version: 62 }, { version: 63 }])
       expect(await upgraded.selectFrom("chapter_artifact_states").selectAll().executeTakeFirstOrThrow()).toMatchObject({
         project_id: "p", chapter_sequence: 1, synopsis_digest: "synopsis", outline_digest: "outline",
         draft_version_id: "v1", draft_digest: "draft", updated_at_ms: 20,

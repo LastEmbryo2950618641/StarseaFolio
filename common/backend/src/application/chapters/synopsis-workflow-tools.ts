@@ -248,6 +248,7 @@ type SynopsisChapterFile = Readonly<{
 export type SynopsisWorkflowToolCallbacks = Readonly<{
   /** Book-local Markdown uses directory policy, separately from chapter workflow paths. */
   bookFiles?: Readonly<{
+    readOnly?: boolean
     paths: readonly string[]
     read: (path: string, signal?: AbortSignal) => Promise<{ content: string; baseDigest: string; exists: true }>
     create: (path: string, content: string, signal?: AbortSignal) => Promise<{ baseDigest: string }>
@@ -349,6 +350,10 @@ export type SynopsisDraftReference = Readonly<{
 }>
 
 const protocol = "synopsis-tools-v1"
+export class DraftRepairRequired extends Error {
+  constructor(message: string, readonly candidate: Readonly<Record<string, unknown>>) { super(message) }
+}
+
 export const DESCRIBE_REQUIRED_MESSAGE = renderRuntimePrompt("discuss-tools", "describe-required")
 const chapterFilePathParameter = "使用该工具 files 或 book 中公开的路径。新建 .md 须遵循 book.createDirectories 各目录的层级限制。"
 const descriptions = {
@@ -565,9 +570,14 @@ function callbackForTool(
   return callbacks.downloadOriginalWork
 }
 
+function accessibleBookFiles(name: SynopsisChapterFileToolName, callbacks: SynopsisWorkflowToolCallbacks) {
+  const book = callbacks.bookFiles
+  return book?.readOnly && name !== "read_file" ? undefined : book
+}
+
 export function isSynopsisToolAvailable(name: SynopsisToolName, callbacks: SynopsisWorkflowToolCallbacks): boolean {
   return isChapterFileTool(name)
-    ? callbacks.bookFiles !== undefined || chapterFilesForTool(name, callbacks).length > 0
+    ? accessibleBookFiles(name, callbacks) !== undefined || chapterFilesForTool(name, callbacks).length > 0
     : callbackForTool(name, callbacks) !== undefined
 }
 
@@ -587,9 +597,9 @@ function bookFilesForTool(name: SynopsisChapterFileToolName, book: SynopsisWorkf
 export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, archiveNotice?: string, nativeOnly = false): string {
   const chapterFileTools = (["read_file", "write_file", "edit_file"] as const).flatMap((name) => {
     const files = chapterFilesForTool(name, callbacks)
-    if (files.length === 0 && callbacks.bookFiles === undefined) return []
+    const book = bookFilesForTool(name, accessibleBookFiles(name, callbacks))
+    if (files.length === 0 && book === undefined) return []
     const { parameters, writingGuide } = descriptions[name]
-    const book = bookFilesForTool(name, callbacks.bookFiles)
     return [{ name, displayName: chapterFileToolLabels[name], definition: writingGuide, parameters, files,
       ...(book === undefined ? {} : { book }) }]
   })
@@ -999,9 +1009,10 @@ export async function executeSynopsisTool(input: Readonly<{
       return { ...envelope, status: "error", code: "tool_unavailable", message }
     }
     if (request.action === "describe") {
+      const book = isChapterFileTool(request.name) ? accessibleBookFiles(request.name, callbacks) : undefined
       return { ...envelope, status: "described", ...descriptions[request.name],
         ...(isChapterFileTool(request.name) ? { files: chapterFilesForTool(request.name, callbacks),
-          ...(callbacks.bookFiles === undefined ? {} : { book: bookFilesForTool(request.name, callbacks.bookFiles) }) } : {}),
+          ...(book === undefined ? {} : { book: bookFilesForTool(request.name, book) }) } : {}),
         ...(request.name === "load_skill" ? { skills: listPlatformSkills().map(({ id, name, summary }) => ({ id, name, summary })) } : {}),
         ...(request.name === "todo_write" && input.nativeAuthorTurn
           ? { writingGuide: renderRuntimePrompt("discuss-tools", "author-todo-guide", {}, undefined, true) } : {}),
@@ -1023,7 +1034,7 @@ export async function executeSynopsisTool(input: Readonly<{
       const args = parseArguments(request.arguments, Object.keys(descriptions[request.name].parameters))
       if (typeof args.path !== "string" || args.path.trim().length === 0) throw new Error("path 必须为非空字符串")
       path = args.path
-      const book = callbacks.bookFiles
+      const book = accessibleBookFiles(request.name, callbacks)
       if (book !== undefined && authorBookMarkdownDirectory(path) !== undefined) {
         if (request.name === "write_file") {
           if (args.mode !== "create" || args.chunkIndex !== undefined || args.done !== undefined) {
@@ -1052,7 +1063,8 @@ export async function executeSynopsisTool(input: Readonly<{
       return { ...envelope, path, ...outcome }
     }
     // Self-describing graph reads and todo updates validate parameters directly.
-    if (request.name !== "todo_write" && request.name !== "graph_search" && !hasVisibleToolDescription(input.visibleMessages, request.name)) {
+    const directDraftEdit = input.nativeAuthorTurn && request.name === "edit_draft"
+    if (!directDraftEdit && request.name !== "todo_write" && request.name !== "graph_search" && !hasVisibleToolDescription(input.visibleMessages, request.name)) {
       return { ...envelope, status: "error", code: "describe_required", message: DESCRIBE_REQUIRED_MESSAGE }
     }
     if (writeTool && !(await authorize())) return refused
@@ -1333,6 +1345,10 @@ export async function executeSynopsisTool(input: Readonly<{
       return { ...envelope, path: error.path, status: "error", code: "base_digest_mismatch", message: errorMessage,
         ...(error.currentDigest === null ? {} : { baseDigest: error.currentDigest }),
         recovery: { read: { name: "read_file", arguments: { path: error.path } } } }
+    }
+    if (error instanceof DraftRepairRequired) {
+      return { ...envelope, status: "error", code: "draft_length", message: errorMessage,
+        saved: false, candidate: error.candidate }
     }
     if (error instanceof ChapterPatchError) {
       const { code, ...details } = error.details

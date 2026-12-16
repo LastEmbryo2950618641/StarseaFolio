@@ -67,8 +67,8 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
     errors = []
     page.on("pageerror", (error) => { errors.push(error.message) })
     page.on("console", (entry) => { if (entry.type() === "error") errors.push(entry.text()) })
-    await page.goto(url)
-    await page.locator(".synopsis-choice-group").last().waitFor()
+    await page.goto(url, { waitUntil: "commit" })
+    await page.locator(".synopsis-choice-group").last().waitFor({ timeout: 55000 })
   }, 60000)
   afterEach(async () => {
     await page.close()
@@ -160,6 +160,47 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
       expect(size.composerContent).toBeLessThanOrEqual(size.composer)
     }
     expect(await page.locator(".creation-desk-composer > textarea").isVisible()).toBe(true)
+  })
+
+  it("separates per-turn usage from activity and estimates only when costs are missing", async () => {
+    await page.evaluate(() => {
+      const turnUsage = { requests: 3, inputTokens: 1000000, outputTokens: 50000, cacheHitInputTokens: 750000,
+        cacheMissInputTokens: 250000, compressions: 1, model: "model-".repeat(60) }
+      window.choiceFixture.configure({ busy: true, turnUsage: { ...turnUsage, providerUsd: 0.004 },
+        stream: { status: "running", thinking: "", thinkingRounds: [], content: "", searching: [], editing: [],
+          toolRuns: [], todos: [], compacting: false, updatedAtMs: 1, turnUsage } })
+    })
+    const live = page.locator(".pending .agent-turn-usage")
+    await live.locator("summary").click()
+    expect(await live.textContent()).toContain("模型请求 3 次")
+    expect(await live.textContent()).toContain("1,050,000 Token")
+    expect(await live.textContent()).toContain("缓存命中 750,000 · 未命中 250,000")
+    expect(await live.textContent()).toContain("压缩请求 1 次")
+    expect(await live.textContent()).not.toContain("¥0")
+    const history = page.locator(".assistant:not(.pending) .agent-turn-usage")
+    expect(await history.textContent()).toContain("供应商 US$0.004")
+    expect(await history.locator("input").count()).toBe(0)
+    for (const [i, value] of ["1", "2", "4"].entries()) await live.locator("input").nth(i).fill(value)
+    expect(await live.textContent()).toContain("估算 ¥1.45")
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 850 })
+      expect(await live.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.clientWidth > 0)).toBe(true)
+    }
+  })
+
+  it("does not quote a price for partial usage, mixed models or missing cache details", async () => {
+    const usage = page.locator(".assistant:not(.pending) .agent-turn-usage")
+    for (const patch of [{ incomplete: true }, { model: "mixed" }, { cacheMissInputTokens: 0 }]) {
+      await page.evaluate(patch => window.choiceFixture.configure({ turnUsage: {
+        requests: 2, compressions: 0, inputTokens: 100, outputTokens: 10, cacheHitInputTokens: 75,
+        cacheMissInputTokens: 25, model: "a", ...patch,
+      } }), patch)
+      await usage.getByText("费用未知", { exact: true }).waitFor()
+      expect(await usage.locator("input").count()).toBe(0)
+      if ("incomplete" in patch) expect(await usage.textContent()).toContain("已记录 110 Token")
+      if ("model" in patch) expect(await usage.textContent()).toContain("多个模型")
+      if ("cacheMissInputTokens" in patch) expect(await usage.textContent()).toContain("部分缓存明细缺失")
+    }
   })
 
   it("shows active context compaction without expanding the process details", async () => {

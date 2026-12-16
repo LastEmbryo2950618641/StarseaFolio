@@ -381,6 +381,7 @@ export type SynopsisConversationMessageRow = {
   tool_runs_json: string | null
   todos_json: string | null
   thinking_rounds_json: string | null
+  turn_usage_json: string | null
   choices_json: string | null
   error_text: string | null
   hidden: number

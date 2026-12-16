@@ -68,13 +68,28 @@ function restoreHistory(rows: readonly ModelContextMessage[], model: AuthorModel
     } else if (row.kind === "pi_message") {
       const m = nativeMessage(row)
       if (!m) continue
-      if (m.role === "toolResult" && !m.isError && (m.toolName === "load_skill" || m.toolName === "conversation_archive")) {
+      if (m.role === "toolResult" && !m.isError && ["edit_draft", "write_draft", "edit_file", "write_file", "write_outline", "write_synopsis", "read_file", "bash"].includes(m.toolName)
+        && m.content.some(block => block.type === "text" && block.text.length > 800)) {
+        // Project old payloads only. Keep the paired call id and the full local archive unchanged.
+        const block = m.content[0]
+        let receipt: Record<string, unknown> = {}
+        try { if (block?.type === "text") receipt = record(JSON.parse(block.text)) } catch { /* legacy text */ }
+        const { path, status, chapterSequence } = receipt
+        const { draftLabel, charCount, appliedCount } = record(receipt.result)
+        messages.push({ ...m, details: {}, content: [{ type: "text", text: JSON.stringify({ name: m.toolName, status,
+          chapterSequence, path, draftLabel, charCount, appliedCount, historical: true, notice: "旧版本已省略，以当前材料快照为准。" }) }] })
+      } else if (m.role === "toolResult" && !m.isError && (m.toolName === "load_skill" || m.toolName === "conversation_archive")) {
         // Preserve pairing, not earlier turns' full skill instructions or recalled archive pages.
         messages.push({ ...m, content: [{ type: "text", text: `历史工具 ${m.toolName} 的正文仅在调用轮有效，需要时请重新读取。` }] })
       } else if (m.role === "assistant") {
         // Earlier Pi versions also stored model-written legacy blocks verbatim. Leave the
         // stored message and all native calls and Thinking intact; project only its text.
         const content = m.content.flatMap((block): AssistantMessage["content"] => {
+          if (block.type === "toolCall" && ["edit_draft", "write_draft", "write_synopsis", "write_outline", "write_file", "edit_file"].includes(block.name)
+            && JSON.stringify(block.arguments).length > 800) {
+            const { path, action, mode, ops } = block.arguments
+            return [{ ...block, arguments: { ...(path ? { path } : {}), ...(action ? { action } : {}), ...(mode ? { mode } : {}), historical: true, ...(Array.isArray(ops) ? { edits: ops.length } : {}) } }]
+          }
           if (block.type !== "text") return [block]
           const text = omitHistoricalToolRequests(block.text)
           if (text === block.text) return [block]
@@ -214,6 +229,13 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
   }
   check()
   let round = 0, last: AssistantMessage | undefined
+  let halted: string | undefined
+  let failedKey = "", failedRound = 0, failures = 0, draftEditing = false, consumed = 0
+  let priorRead = "", repeats = 0
+  const ordinary = input.entry.source === "author"
+  const stop = (why: string) => {
+    halted ??= `已暂停自动执行：${why}。已保存的改动仍有效，未通过校验的改动未保存。请核对后再决定是否继续。`
+  }
   let ranWorkTool = false
   let discussionOnly = false
   let followUp: { summary: string; skipped: boolean } | undefined
@@ -353,11 +375,8 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
     const fixedInputTokens = Math.max(0, localEstimate - projectedWeight)
     hub.setCompacting(projectId, true, now())
     try {
-      const folded = await foldContextMessages({ model: { async compressContext(request) {
-        const result = await config.compressContext(request)
-        config.onUsage(result.usage)
-        return result
-      } }, messages: projection, currentTurnId: turnId, windowTokens, targetRatio: config.targetRatio,
+      const folded = await foldContextMessages({ model: config, onCompressionUsage: config.onUsage,
+        messages: projection, currentTurnId: turnId, windowTokens, targetRatio: config.targetRatio,
         observedInputTokens: estimate, fixedInputTokens, maxFolds: 3, requireReduction: true,
         sourceMessageIds: message => groupIds.get(message.messageId)!, createMessageId: randomUUID,
         ...(config.foldNotice === undefined ? {} : { foldNotice: config.foldNotice }), signal: operationSignal })
@@ -441,8 +460,12 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
     },
     async beforeToolCall({ toolCall, args, assistantMessage }) {
       check()
-      const reason = input.declined()
+      const reason = input.declined() ?? halted
       if (reason) return { block: true, reason }
+      if (draftEditing && input.entry.source === "author" && toolCall.name === "bash"
+        && !/脚本|命令行|终端|shell|bash|python|powershell|批处理/iu.test(input.entry.text)) {
+        return { block: true, reason: "改稿期间不执行未指定的脚本。字数和版本见草稿回执，查证内容用文件读取工具。" }
+      }
       const isPublication = toolCall.name === "publish_draft" && record(args).action === "invoke"
       const isFollowUp = toolCall.name === "ask_question" && record(args).purpose === "follow_up"
       if (assistantMessage.content.some(block => block.type === "toolCall" && block.name === "switch_focus")
@@ -463,7 +486,12 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
       }
     },
     finishTurn(turn) {
-      if (input.declined()) return { action: "end" }
+      if (ordinary && (turn.toolResults.length || turn.message.stopReason === "length") && !followUp?.skipped && !input.declined()) {
+        const maxRounds = draftEditing ? 12 : 24
+        if (round >= maxRounds) stop(`本次已达到 ${maxRounds} 轮模型请求上限`)
+        if (draftEditing && consumed >= 600_000) stop(`本次改稿累计用量已达到 ${consumed} Token`)
+      }
+      if (input.declined() || halted) return { action: "end" }
       if (turn.message.stopReason !== "length") return
       const { usage } = turn.message
       outputCap = nextOutputCap({ current: outputCap, observedOutput: usage.output,
@@ -509,6 +537,7 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
       if (m.role === "assistant") {
         last = m
         const measured = m.usage.input + m.usage.cacheRead + m.usage.cacheWrite
+        consumed += measured + m.usage.output
         if (measured > 0) previousMeasured = measured
         await input.onUsage(m)
         const thinking = m.content.flatMap(block => block.type === "thinking" && !block.redacted ? [block.thinking] : []).join("\n")
@@ -516,6 +545,31 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
       } else {
         const run = runs.get(m.toolCallId) ?? { name: m.toolName, action: "invoke" as const }
         const summary = record(m.details).summary ?? m.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n")
+        if (ordinary) {
+          const block = m.content[0]
+          let receipt: Record<string, unknown> = {}
+          try { if (block?.type === "text") receipt = record(JSON.parse(block.text)) } catch { /* Pi validation error */ }
+          if (m.toolName === "edit_draft" || receipt.status === "draft_edited" || receipt.code === "draft_length") draftEditing = true
+          if (m.isError || receipt.status === "error") {
+            const code = receipt.code === "tool_failed" ? String(summary).slice(0, 60) : receipt.code ?? "invalid_call"
+            // A batch is one model decision. Trying a different source fragment is a
+            // legitimate recovery, whereas an out-of-range candidate changes on every retry.
+            const target = code === "old_text_not_found" && "arguments" in run ? run.arguments : receipt.path ?? ""
+            const key = `${m.toolName}:${String(code)}:${String(target)}`
+            failures = failedKey === key ? failures + Number(failedRound !== round) : 1
+            failedRound = round
+            failedKey = key
+            priorRead = ""
+            if (failures >= 3) stop(`${m.toolName} 连续三次遇到同类错误：${String(summary).slice(0, 120)}`)
+          } else if (receipt.status !== "described") {
+            failures = 0
+            const read = ["read_file", "request_read", "bash", "graph_search"].includes(m.toolName) && "arguments" in run
+              ? `${m.toolName}:${run.arguments}` : ""
+            repeats = read && priorRead === read ? repeats + 1 : 1
+            priorRead = read
+            if (repeats >= 3) stop("连续三次发起相同的读取或查询")
+          }
+        }
         hub.upsertToolRun(projectId, { ...run, runId: m.toolCallId, status: m.isError ? "failed" : "completed", resultSummary: String(summary).slice(0, 2000), round }, now())
       }
     }
@@ -548,6 +602,7 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
         ? `${reason}（已在该请求里自动调低单次输出上限，可在模型配置中改小后重试。）` : reason)
     }
     if (input.declined()) return { content: input.declined()! }
+    if (halted) return { content: halted }
     if (last?.stopReason === "length") {
       const kept = replyText(last)
       if (!kept) throw new Error("创作模型输出达到长度上限，未得到完整回复。")

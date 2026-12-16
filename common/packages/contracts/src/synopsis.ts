@@ -388,7 +388,20 @@ export const synopsisConversationTodoSchema = z.object({
 })
 export type SynopsisConversationTodo = z.infer<typeof synopsisConversationTodoSchema>
 
+export const synopsisTurnUsageSchema = z.object({
+  requests: z.number().int().positive(),
+  compressions: z.number().int().nonnegative(),
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  cacheHitInputTokens: z.number().int().nonnegative(),
+  cacheMissInputTokens: z.number().int().nonnegative(),
+  providerUsd: z.number().finite().nonnegative().optional(),
+  incomplete: z.boolean().optional(),
+  model: z.string().optional(),
+})
+
 export const synopsisConversationMessageSchema = z.object({
+  turnUsage: synopsisTurnUsageSchema.optional(),
   messageId: idSchema,
   sessionId: idSchema,
   projectId: idSchema,
@@ -464,6 +477,7 @@ export const synopsisConversationStreamSnapshotSchema = z.object({
   sessionId: idSchema.optional(),
   status: z.enum(["idle", "running", "completed", "failed"]),
   thinking: z.string().default(""),
+  turnUsage: synopsisTurnUsageSchema.optional(),
   thinkingRounds: z.array(synopsisConversationThinkingRoundSchema).default([]),
   content: z.string().default(""),
   searching: z.array(synopsisConversationStreamSearchSchema).default([]),

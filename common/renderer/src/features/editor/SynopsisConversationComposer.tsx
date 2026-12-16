@@ -561,6 +561,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
                             ? {}
                             : { onOpenSettingsLineage: props.onOpenSettingsLineage })}
                         />
+                        {props.stream?.turnUsage && <TurnUsage usage={props.stream.turnUsage} />}
                         {pendingQuestion && questionSessionId && props.onAnswerQuestion && <AuthorQuestionCard
                           key={pendingQuestion.questionId}
                           cardRef={questionCardRef}
@@ -1326,6 +1327,39 @@ function AuthorQuestionCard({ cardRef, question, onAnswer }: Readonly<{
   </section>
 }
 
+const tokenCount = new Intl.NumberFormat("zh-CN")
+const money = (value: number) => value > 0 && value < 0.000001 ? "<0.000001" : String(Number(value.toFixed(6)))
+
+function TurnUsage({ usage }: { usage: NonNullable<SynopsisConversationMessage["turnUsage"]> }) {
+  const [rates, setRates] = useState(["", "", ""])
+  const { requests, compressions, inputTokens, outputTokens, cacheHitInputTokens: hit, cacheMissInputTokens: miss, providerUsd, model } = usage
+  const classified = hit + miss === inputTokens
+  const complete = inputTokens + outputTokens > 0 && !usage.incomplete
+  const canEstimate = complete && classified && model !== "mixed" && providerUsd === undefined
+  const estimate = canEstimate && rates.every(rate => rate.trim() && Number.isFinite(Number(rate)) && Number(rate) >= 0)
+    ? (hit * Number(rates[0]) + miss * Number(rates[1]) + outputTokens * Number(rates[2])) / 1_000_000 : undefined
+  return <details className="agent-turn-usage">
+    <summary>
+      <span>模型请求 {requests} 次</span>{" · "}
+      <span>{complete ? "" : "已记录 "}{tokenCount.format(inputTokens + outputTokens)} Token</span>{" · "}
+      <span>{providerUsd !== undefined ? `供应商 US$${money(providerUsd)}`
+        : estimate !== undefined && Number.isFinite(estimate) ? `估算 ¥${money(estimate)}` : canEstimate ? "按单价估算" : "费用未知"}</span>
+    </summary>
+    <div>输入 {tokenCount.format(inputTokens)} · 输出 {tokenCount.format(outputTokens)} · 其中压缩请求 {compressions} 次</div>
+    <div>缓存命中 {tokenCount.format(hit)} · 未命中 {tokenCount.format(miss)}{!classified && "（部分缓存明细缺失）"}</div>
+    <div>{model === "mixed" ? "多个模型 · " : model ? `${model} · ` : ""}按模型回包统计，不含网络重试。{!complete && "部分用量未返回。"}</div>
+    {canEstimate && <>
+      <div>供应商未返回完整费用。输入单价估算本轮费用（元 / 百万 Token），仅供参考。</div>
+      <div className="agent-turn-prices">
+        {["命中输入", "未命中输入", "输出"].map((label, index) => <label key={label}>{label}
+          <input type="number" inputMode="decimal" min="0" step="any" value={rates[index]} placeholder="单价"
+            onChange={event => { const value = event.currentTarget.value; setRates(previous => previous.map((rate, i) => i === index ? value : rate)) }} />
+        </label>)}
+      </div>
+    </>}
+  </details>
+}
+
 const CreationDeskMessage = memo(function CreationDeskMessage(props: Readonly<{
   message: SynopsisConversationMessage
   workspaceRootRef: string | undefined
@@ -1428,6 +1462,7 @@ const CreationDeskMessage = memo(function CreationDeskMessage(props: Readonly<{
       {message.role === "assistant" && message.error !== undefined
         ? <p className="creation-desk-message-error" role="status">{message.error}</p>
         : null}
+      {message.role === "assistant" && message.turnUsage && <TurnUsage usage={message.turnUsage} />}
       {message.role === "assistant" && props.isLatestAssistant
         && directChoices.length > 0
         ? <div className="synopsis-conversation-choices" data-testid="creation-desk-direct-choices">
@@ -1557,7 +1592,7 @@ const AgentStructuredBody = memo(function AgentStructuredBody({
             {streaming
               ? <em>{processActive ? "进行中" : "完成"}</em>
               : processSummary.stepCount > 0
-                ? <span className="agent-stream-count">{processSummary.stepCount}</span>
+                ? <span className="agent-stream-count">{processSummary.stepCount} 条活动</span>
                 : null}
           </>}
         >

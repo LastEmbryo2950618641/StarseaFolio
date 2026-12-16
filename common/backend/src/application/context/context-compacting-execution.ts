@@ -342,6 +342,7 @@ export function buildContextBudgetContent(input: {
 
 export async function foldContextMessages(input: {
   model: Pick<AIModelPort, "compressContext">
+  onCompressionUsage?(usage: PhaseModelExecution["usage"]): void
   messages: readonly VisibleModelContextMessage[]
   currentTurnId: string
   windowTokens: number
@@ -400,7 +401,18 @@ export async function foldContextMessages(input: {
       texts,
       ...(input.businessStage === undefined ? {} : { businessStage: input.businessStage }),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
+    }).catch((error: unknown) => {
+      if (input.onCompressionUsage && error && typeof error === "object" && "usage" in error) {
+        const usage = error.usage as Partial<PhaseModelExecution["usage"]> | undefined
+        if (typeof usage?.inputTokens === "number" && typeof usage.outputTokens === "number") {
+          input.onCompressionUsage(usage as PhaseModelExecution["usage"])
+          // Avoid counting this as a second, failed business call in the outer catch.
+          throw new Error(error instanceof Error ? error.message : String(error), { cause: error })
+        }
+      }
+      throw error
     })
+    input.onCompressionUsage?.(compressed.usage)
     input.signal?.throwIfAborted()
     const foldedIds = chunk.map((message) => message.messageId)
     const sourceIds = input.sourceMessageIds === undefined ? foldedIds : chunk.flatMap(input.sourceMessageIds)
@@ -471,6 +483,8 @@ export async function executeWithContextCompaction(input: {
   triggerRatio: number
   targetRatio: number
   foldNotice?: string
+  onCompressionUsage?(usage: PhaseModelExecution["usage"]): void
+  onOverflow?(error: unknown): void
   onReadyToCall?(): void
   /** Fired around each compaction attempt so the UI can show a `compression` badge. */
   onCompacting?(active: boolean): void
@@ -486,6 +500,7 @@ export async function executeWithContextCompaction(input: {
     try {
       const folded = await foldContextMessages({
         model: input.model,
+        ...(input.onCompressionUsage ? { onCompressionUsage: input.onCompressionUsage } : {}),
         messages,
         currentTurnId: input.request.turnId,
         ...(asRecord(input.request.input).workflow === "revision" ? { businessStage: "ingestion" as const } : {}),
@@ -535,6 +550,7 @@ export async function executeWithContextCompaction(input: {
       input.options.signal?.throwIfAborted()
       const overflow = readContextLengthError(error)
       if (overflow === undefined) throw error
+      input.onOverflow?.(error)
       if (overflow.limitTokens !== undefined && overflow.limitTokens > 0) windowTokens = Math.min(windowTokens, overflow.limitTokens)
       if (retry >= 2 || !await compact("context_length_error", overflow.inputTokens)) {
         throw new Error("上下文超限：分段折叠后仍过大，系统规则、当前轮次或本次资料超过模型窗口。请缩小本次输入或更换更大上下文模型后重试。", { cause: error })

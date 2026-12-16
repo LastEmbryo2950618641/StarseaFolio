@@ -122,7 +122,7 @@ import {
   canProceedPastWorkStyleGate,
 } from "../../core/workspace/work-style-gate-state.js"
 import type { GoalProposalPayload } from "@starseafolio/contracts"
-import type { AIModelPort, DraftVoiceReferences, PromptResourcePort, TurnPhaseInput, TurnReadEvidence, TurnRetrievalGap } from "../turns/ports/ai-model-port.js"
+import { type AIModelPort, type DraftVoiceReferences, type PhaseModelUsage, type PromptResourcePort, type TurnPhaseInput, type TurnReadEvidence, type TurnRetrievalGap } from "../turns/ports/ai-model-port.js"
 import { WorkspaceVersionConflictError, type WorkspacePort, type InternalStorePort } from "../workspace/index.js"
 import type { WorkspaceCatalogPort } from "../retrieval/ports/workspace-catalog.js"
 import type { WebResearchPort } from "../retrieval/ports/web-research-port.js"
@@ -215,6 +215,7 @@ import {
   executeSynopsisTool,
   isSynopsisToolAvailable,
   DESCRIBE_REQUIRED_MESSAGE,
+  DraftRepairRequired,
   synopsisToolCatalog,
   type SynopsisEditDraftOp,
   type SynopsisEditDraftResult,
@@ -280,10 +281,27 @@ import {
   readOriginalWorkEvidenceStage,
 } from "./original-work-evidence-gate.js"
 
+function discussFailedModelUsage(error: unknown): PhaseModelUsage | undefined {
+  if (typeof error !== "object" || error === null || !("usage" in error)) return undefined
+  const usage = error.usage
+  if (typeof usage !== "object" || usage === null || !("inputTokens" in usage) || !("outputTokens" in usage)
+    || typeof usage.inputTokens !== "number" || typeof usage.outputTokens !== "number") return undefined
+  return usage as PhaseModelUsage
+}
+
 export class SynopsisInvalidStateError extends Error {}
 class FocusHandoffSkippedError extends Error {}
 
 class VolumeRolloverConflictError extends SynopsisInvalidStateError {}
+
+// In-memory only. A candidate is never a revision and expires with this author turn.
+type DraftRepairSlot = { current?: { key: string; versionId: string; sourceDigest: string; chapter: number; body: string; heading: string; applied: number } }
+
+function draftMetrics(body: string, presentation: SynopsisToolContext["presentation"]) {
+  const charCount = countDraftBodyCharacters(body)
+  return { baseDigest: digest(body), charCount, ...(presentation ? { minChars: presentation.minimumWordCount,
+    maxChars: presentation.maximumWordCount, remainingChars: presentation.maximumWordCount - charCount } : {}) }
+}
 
 class DiscussDraftLengthError extends SynopsisInvalidStateError {
   constructor(chapterSequence: number, readonly count: number, readonly minimum: number, readonly maximum: number) {
@@ -3289,17 +3307,8 @@ export class SynopsisConversationService {
         } : {}),
         signal,
       }).catch((error: unknown) => {
-        if (typeof error === "object" && error !== null && "usage" in error) {
-          const usage = error.usage
-          if (typeof usage === "object" && usage !== null && "inputTokens" in usage && typeof usage.inputTokens === "number"
-            && "outputTokens" in usage && typeof usage.outputTokens === "number") {
-            synopsisConversationStreamHub.addUsage(input.projectId, {
-              inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
-              ...("cacheHitInputTokens" in usage && typeof usage.cacheHitInputTokens === "number" ? { cacheHitInputTokens: usage.cacheHitInputTokens } : {}),
-              ...("cacheMissInputTokens" in usage && typeof usage.cacheMissInputTokens === "number" ? { cacheMissInputTokens: usage.cacheMissInputTokens } : {}),
-            }, this.dependencies.now())
-          }
-        }
+        const usage = discussFailedModelUsage(error)
+        if (usage) synopsisConversationStreamHub.addUsage(input.projectId, usage, this.dependencies.now())
         throw error
       })
       synopsisConversationStreamHub.addUsage(input.projectId, result.usage, this.dependencies.now())
@@ -3454,6 +3463,7 @@ export class SynopsisConversationService {
       role: "assistant",
       content: fields.content,
       ...(fields.reasoningContent === undefined ? {} : { reasoningContent: fields.reasoningContent }),
+      ...(fields.turnUsage ? { turnUsage: fields.turnUsage } : {}),
       ...(fields.thinkingRounds === undefined ? {} : { thinkingRounds: fields.thinkingRounds }),
       ...(fields.searching === undefined ? {} : { searching: fields.searching }),
       ...(fields.editing === undefined ? {} : { editing: fields.editing }),
@@ -4198,6 +4208,9 @@ export class SynopsisConversationService {
         ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
         ...(selectedProsePath === undefined ? {} : { selectedProsePath }),
       })]
+    const recordCompressionUsage = ({ lastRequestInputTokens: _compressionWindow, ...usage }: PhaseModelUsage) => {
+      synopsisConversationStreamHub.addUsage(input.projectId, { ...usage, compression: true }, this.dependencies.now())
+    }
     const selectedProse = selectedProsePath !== undefined && isProseStyleRulePath(selectedProsePath)
       ? readEvidence.find(item => item.ownerKind === "workspace:presentation" && item.ownerId === selectedProsePath)
       : undefined
@@ -4517,8 +4530,9 @@ export class SynopsisConversationService {
       return { ...stageCompositionDraft(heading, body, request.signal), chapterSequence: request.chapterSequence,
         notices: ["已暂存当前完整正文；双审通过且提交匹配终态后，才会保存草稿版本。"] }
     }
+    const repair: DraftRepairSlot = {}
     const editDraft = async (request: Parameters<SynopsisConversationService["executeEditDraftTool"]>[0]): Promise<SynopsisEditDraftResult> => {
-      if (compositionRevisions === undefined) return this.executeEditDraftTool(request)
+      if (compositionRevisions === undefined) return this.executeEditDraftTool(request, authorTurn ? repair : undefined)
       const base = temporaryDraft
       if (base === undefined) throw new ChapterPatchError("本轮没有可修订的临时稿，请先写入完整正文。", { code: "edit_base_missing" })
       if (request.baseDigest !== undefined && request.baseDigest !== base.baseDigest) {
@@ -4828,7 +4842,7 @@ export class SynopsisConversationService {
       if (outline !== undefined) planningPaths = { synopsis: boundSession.synopsisPath, outline }
     }
     let draftPath = `工作草稿/第${chapterSequence}章.md`
-    const withChapterFiles = (callbacks: SynopsisWorkflowToolCallbacks): SynopsisWorkflowToolCallbacks => {
+    const withChapterFiles = (callbacks: SynopsisWorkflowToolCallbacks, readOnlyBook = false): SynopsisWorkflowToolCallbacks => {
       if (authorTurn) {
         const root = input.workspaceRootRef
         const read = async (path: string, signal?: AbortSignal) => {
@@ -4863,6 +4877,7 @@ export class SynopsisConversationService {
           return { baseDigest: digest(saved) }
         }
         callbacks = { ...callbacks, bookFiles: {
+          readOnly: readOnlyBook,
           paths: [...new Set([
             ...catalog.entries.filter(entry => entry.entryKind === "file"
               && authorBookMarkdownDirectory(entry.relativePath) !== undefined).map(entry => entry.relativePath),
@@ -4954,7 +4969,11 @@ export class SynopsisConversationService {
         writeMemory: _memory, downloadOriginalWork: _download, ...composeCallbacks } = authorCallbacks
       const interactive = piTurn.source === "author" && piTurn.interactiveQuestions === true && input.focusLocked !== true
       const canSwitchFocus = interactive && input.agentMode !== "plan" && !fullCompose
+      // Limit writes only for explicit draft-only requests, not linked changes or publication.
+      const draftOnly = piTurn.source === "author" && /(?:只|仅)(?:需要|要)?(?:修改|改|润色|校对)(?:本章|这章|当前章)?(?:正文|草稿)/u.test(input.userMessage)
+        && !/联动|同步|同时|另外|顺便|脚本|命令行|终端|shell|bash|python|powershell/iu.test(input.userMessage)
       const canRequestPublication = interactive && input.agentMode !== "plan" && publishDraft !== undefined
+        && (!draftOnly || /发布|入库/u.test(input.userMessage))
       const activeFocus = async () => {
         const session = await this.dependencies.conversation.findActiveSession(input.projectId)
         return session?.sessionId === input.sessionId && session.chapterSequence === chapterSequence ? session : undefined
@@ -4998,9 +5017,10 @@ export class SynopsisConversationService {
         return draft ? [{ ...draft, heading: session.title }] : []
       }
       let publishDecision: SynopsisAuthorAnswer | undefined
+      const { writeOutline: _outline, writeSynopsis: _synopsis, ...draftCallbacks } = composeCallbacks
       const callbacks = () => withChapterFiles(fullCompose ? composeCallbacks : {
-        ...authorCallbacks, ...(canRequestPublication && publishAndAdvance ? { publishDraft: publishAndAdvance } : {}),
-      })
+        ...(draftOnly ? draftCallbacks : authorCallbacks), ...(canRequestPublication && publishAndAdvance ? { publishDraft: publishAndAdvance } : {}),
+      }, draftOnly)
       const catalogText = () => synopsisToolCatalog(callbacks(), DISCUSS_ARCHIVE_NOTICE, true)
       // The shared writing guide also describes the legacy artifact and external script hosts.
       // Pi receives the current stage, book materials and its own native tool catalog instead.
@@ -5008,6 +5028,7 @@ export class SynopsisConversationService {
         ? await this.dependencies.prompts.loadUserMessageBrackets?.({ phase: "synopsis_discuss", workflow: "synopsis" })
         : undefined
       let catalogChanged = false, advisorySent = false, declined: string | undefined
+      let sentCatalog = catalogText()
       let focusHeading = input.heading
       let focusChanged = false
       let focusKind = input.focusKind ?? "plot_synopsis"
@@ -5066,7 +5087,8 @@ export class SynopsisConversationService {
         if (current?.sessionId !== input.sessionId || current.chapterSequence !== target || current.synopsisPath !== focused.synopsisPath) {
           return error("focus_changed", "加载材料期间焦点已变化，请以界面当前焦点为准。")
         }
-        const discardedChunks = draftChunkBuffer !== undefined
+        const discardedChunks = draftChunkBuffer !== undefined || repair.current !== undefined
+        delete repair.current
         chapterSequence = target
         focusHeading = focused.title
         focusKind = focused.focusKind ?? "plot_synopsis"
@@ -5095,7 +5117,10 @@ export class SynopsisConversationService {
       const focusCheckPrompt = () => renderRuntimePrompt("discuss-tools", "author-focus-check", {
         focus: JSON.stringify(chapterFocus()),
       }, undefined, true)
+      const activeDraft = authorTurn && focusedDraftMarkdown ? await this.readLatestEditableDraft(input.projectId, chapterSequence) : undefined
       const material = {
+        ...(activeDraft && focusedDraftMarkdown === assembleChapterDocument(activeDraft.heading, activeDraft.body)
+          ? { draftMetrics: { ...draftMetrics(activeDraft.body, input.presentation), draftLabel: activeDraft.label } } : {}),
         work: { title: currentWorkDisplayName, description: currentWorkDescription },
         focus: focusMaterials(),
         activeGoals: input.activeGoals, chapterProgress: input.chapterProgress, presentation: input.presentation,
@@ -5141,18 +5166,17 @@ export class SynopsisConversationService {
           replace: (replaceMessageIds, messages, signal) => this.dependencies.conversation.appendDiscussContextMessages({
             sessionId: input.sessionId, projectId: input.projectId, createdAtMs: this.dependencies.now(), messages, replaceMessageIds, signal,
           }),
-          onUsage: ({ inputTokens, outputTokens, cacheHitInputTokens, cacheMissInputTokens }) => {
-            synopsisConversationStreamHub.addUsage(input.projectId, { inputTokens, outputTokens,
-              ...(cacheHitInputTokens === undefined ? {} : { cacheHitInputTokens }),
-              ...(cacheMissInputTokens === undefined ? {} : { cacheMissInputTokens }),
-            }, this.dependencies.now())
-          },
+          onUsage: recordCompressionUsage,
         } }),
         declined: () => declined,
         summarize: summarizeSynopsisToolRunResult,
         nextNotice: rounds => {
           const notices: string[] = []
-          if (catalogChanged) { notices.push(catalogText()); catalogChanged = false }
+          if (catalogChanged) {
+            const next = catalogText()
+            if (next !== sentCatalog) { notices.push(next); sentCatalog = next }
+            catalogChanged = false
+          }
           if (focusChanged && !publicationCompleted) {
             notices.push(`本章焦点资料已更新。\n${focusCheckPrompt()}`)
             focusChanged = false
@@ -5164,7 +5188,9 @@ export class SynopsisConversationService {
         },
         onUsage: async message => {
           const usage = message.usage, inputTokens = usage.input + usage.cacheRead + usage.cacheWrite
-          synopsisConversationStreamHub.addUsage(input.projectId, { inputTokens, outputTokens: usage.output,
+          synopsisConversationStreamHub.addUsage(input.projectId, { inputTokens, outputTokens: usage.output, model: message.model,
+            ...(usage.cost.totalFromProvider === true && Number.isFinite(usage.cost.total) && usage.cost.total >= 0
+              ? { providerUsd: usage.cost.total } : {}),
             cacheHitInputTokens: usage.cacheRead, cacheMissInputTokens: usage.input + usage.cacheWrite,
             ...(inputTokens > 0 ? { lastRequestInputTokens: inputTokens } : {}) }, this.dependencies.now())
           latestBudgetAdvisory = recordSynopsisModelCall(input.projectId, advisoryThreshold) ?? latestBudgetAdvisory
@@ -5264,6 +5290,16 @@ export class SynopsisConversationService {
           if (["chapter_renamed", "restaged", "file_written", "file_edited", "reference_imported", "character_updated", "synopsis_written", "outline_written", "memory_written"].includes(String(result.status))) {
             catalog = await this.dependencies.catalog.createSnapshot({ projectId: input.projectId, workspaceRootRef: input.workspaceRootRef,
               snapshotId: this.dependencies.createId(), generatedAtMs: this.dependencies.now() }); catalogChanged = true
+          }
+          if (authorTurn && result.result && typeof result.result === "object") {
+            const { body, markdown, ...meta } = result.result as Record<string, unknown>
+            if (typeof body === "string" && ["draft_written", "draft_created", "draft_edited"].includes(String(result.status)) && meta.draftVersionId) {
+              delete repair.current
+              return { ...result, result: { ...meta, saved: true, ...draftMetrics(body, input.presentation) } }
+            }
+            if (typeof markdown === "string" && meta.persisted === true && ["synopsis_written", "outline_written"].includes(String(result.status))) {
+              return { ...result, result: meta }
+            }
           }
           return result
         },
@@ -5596,11 +5632,40 @@ export class SynopsisConversationService {
       const thinkingRound = attempt + 1
       let compactedEstimate: number | undefined
       let execution
+      const recordModelUsage = async (usage: PhaseModelUsage) => {
+        const calls = Math.max(1, usage.modelCalls ?? 1)
+        turnModelCalls += calls
+        if (hasExplicitCallLimit) remainingCalls = Math.max(0, remainingCalls - calls)
+        const measuredContextTokens = contextTokensAfterProviderUsage(
+          compactedEstimate ?? sendCompactedEstimate, usage.lastRequestInputTokens,
+        )
+        if (measuredContextTokens !== undefined) lastRequestInputTokens = measuredContextTokens
+        const { inputTokens, outputTokens, cacheHitInputTokens, cacheMissInputTokens } = usage
+        synopsisConversationStreamHub.addUsage(input.projectId, {
+          inputTokens, outputTokens, modelCalls: calls,
+          ...(usage.model ? { model: usage.model } : {}),
+          ...(cacheHitInputTokens === undefined ? {} : { cacheHitInputTokens }),
+          ...(cacheMissInputTokens === undefined ? {} : { cacheMissInputTokens }),
+          ...(measuredContextTokens === undefined ? {} : { lastRequestInputTokens: measuredContextTokens }),
+        }, this.dependencies.now())
+        const cumulativeUsage = synopsisConversationStreamHub.readCumulativeUsage(input.projectId)
+        if (cumulativeUsage !== undefined) {
+          await this.dependencies.conversation.saveDiscussUsage({
+            projectId: input.projectId, usage: cumulativeUsage, updatedAtMs: this.dependencies.now(),
+          })
+        }
+        latestBudgetAdvisory = recordSynopsisModelCall(input.projectId, advisoryThreshold) ?? latestBudgetAdvisory
+      }
       try {
         const composeIntent = scopedComposeIntent(input.writeScope)
           ?? (input.writeScope !== undefined && Object.keys(input.writeScope).length === 0 ? {} : undefined)
         execution = await executeWithContextCompaction({
           model: input.model,
+          onCompressionUsage: recordCompressionUsage,
+          onOverflow: error => {
+            const usage = discussFailedModelUsage(error)
+            if (usage) synopsisConversationStreamHub.addUsage(input.projectId, usage, this.dependencies.now())
+          },
           request,
           ...(lastRequestInputTokens === undefined ? {} : { lastRequestInputTokens }),
           triggerRatio: settings?.execution.contextCompactionThresholdRatio
@@ -5969,48 +6034,45 @@ export class SynopsisConversationService {
           }
         }
       } catch (error) {
-          const message = error instanceof Error ? error.message : String(error)
-          if (error instanceof SynopsisInvalidStateError && message.includes("模型未返回有效的讨论文本")
-            && missingArtifactRetries < 2 && remainingCalls > 1) {
+        const message = error instanceof Error ? error.message : String(error)
+        const failedUsage = execution?.usage ?? discussFailedModelUsage(error)
+        if (failedUsage !== undefined) await recordModelUsage(failedUsage)
+        const canRetry = () => remainingCalls > (failedUsage === undefined ? 1 : 0)
+        const countUnmeasuredRetry = () => {
+          if (failedUsage !== undefined) return
+          turnModelCalls += 1
+          if (hasExplicitCallLimit) remainingCalls -= 1
+        }
+        if (error instanceof SynopsisInvalidStateError && message.includes("模型未返回有效的讨论文本")
+          && missingArtifactRetries < 2 && canRetry()) {
+          missingArtifactRetries += 1
+          countUnmeasuredRetry()
+          await noteDiscussBlock("missing_artifact", "请直接输出纯文本讨论回复。")
+          attempt += 1
+          continue
+        }
+        if (isRecoverableDiscussPhaseContractError(error)) {
+          await recordStepOutcome("model_contract", message)
+          if (missingArtifactRetries < 2 && canRetry()) {
             missingArtifactRetries += 1
-            turnModelCalls += 1
-            if (hasExplicitCallLimit) remainingCalls -= 1
-            await noteDiscussBlock("missing_artifact", "请直接输出纯文本讨论回复。")
+            countUnmeasuredRetry()
+            await noteDiscussBlock("phase_contract", discussPhaseContractRepairHint(error))
             attempt += 1
             continue
           }
-          if (isRecoverableDiscussPhaseContractError(error)) {
-            await recordStepOutcome("model_contract", message)
-            if (missingArtifactRetries < 2 && remainingCalls > 1) {
-              missingArtifactRetries += 1
-              turnModelCalls += 1
-              if (hasExplicitCallLimit) remainingCalls -= 1
-              await noteDiscussBlock("phase_contract", discussPhaseContractRepairHint(error))
-              attempt += 1
-              continue
-            }
-          }
-          if (error instanceof ComposeProtocolError && !message.includes("未授权")
-            && textProtocolRetries < 1 && remainingCalls > 1) {
-            textProtocolRetries += 1
-            turnModelCalls += 1
-            if (hasExplicitCallLimit) remainingCalls -= 1
-            await noteDiscussBlock(
-              "text_protocol",
-              `${message} 查证资料使用原生 request_read，参数为 {"reads":[...]}。章节文件操作以本轮工具目录为准。使用 <tool-request> 文本块时，每行一个字段，用半角冒号，name 和 action 值不加引号，arguments 为单行 JSON。`,
-            )
-            attempt += 1
-            continue
-          }
-          await noteDiscussBlock("model_result_rejected", message)
-          throw error
-
+        }
+        if (error instanceof ComposeProtocolError && !message.includes("未授权")
+          && textProtocolRetries < 1 && canRetry()) {
+          textProtocolRetries += 1
+          countUnmeasuredRetry()
+          await noteDiscussBlock("text_protocol", `${message} 查证资料使用原生 request_read，参数为 {"reads":[...]}。章节文件操作以本轮工具目录为准。使用 <tool-request> 文本块时，每行一个字段，用半角冒号，name 和 action 值不加引号，arguments 为单行 JSON。`)
+          attempt += 1
+          continue
+        }
+        await noteDiscussBlock("model_result_rejected", message)
+        throw error
       }
-      const measuredContextTokens = contextTokensAfterProviderUsage(
-        compactedEstimate ?? sendCompactedEstimate,
-        execution.usage.lastRequestInputTokens,
-      )
-      if (measuredContextTokens !== undefined) lastRequestInputTokens = measuredContextTokens
+      await recordModelUsage(execution.usage)
       if (execution.contextExchange !== undefined) {
         // 讨论链只追加：重复的同文提示也保留，只有压缩能缩短历史。
         const exchangeMessages = filterNovelContextExchangeMessages(storedContext, [
@@ -6040,29 +6102,6 @@ export class SynopsisConversationService {
           issues: (execution.schemaRepairs ?? []).map((item, index) => `${String(index + 1)}. ${item}`).join("\n"),
         }))
       }
-      const modelCalls = Math.max(1, execution.usage.modelCalls ?? 1)
-      turnModelCalls += modelCalls
-      if (hasExplicitCallLimit) remainingCalls = Math.max(0, remainingCalls - modelCalls)
-      synopsisConversationStreamHub.addUsage(input.projectId, {
-        inputTokens: execution.usage.inputTokens,
-        outputTokens: execution.usage.outputTokens,
-        ...(execution.usage.cacheHitInputTokens === undefined
-          ? {}
-          : { cacheHitInputTokens: execution.usage.cacheHitInputTokens }),
-        ...(execution.usage.cacheMissInputTokens === undefined
-          ? {}
-          : { cacheMissInputTokens: execution.usage.cacheMissInputTokens }),
-        ...(measuredContextTokens === undefined
-          ? {}
-          : { lastRequestInputTokens: measuredContextTokens }),
-      }, this.dependencies.now())
-      const cumulativeUsage = synopsisConversationStreamHub.readCumulativeUsage(input.projectId)
-      if (cumulativeUsage !== undefined) {
-        await this.dependencies.conversation.saveDiscussUsage({
-          projectId: input.projectId, usage: cumulativeUsage, updatedAtMs: this.dependencies.now(),
-        })
-      }
-      latestBudgetAdvisory = recordSynopsisModelCall(input.projectId, advisoryThreshold) ?? latestBudgetAdvisory
       const parsedResult = phaseResultEnvelopeSchema.parse(execution.result)
       const strippedByGate = consumeDiscussToolExclusiveStrip() ?? []
       await recordStepOutcome("model_contract", strippedByGate.length > 0
@@ -8154,7 +8193,7 @@ export class SynopsisConversationService {
     ops: readonly SynopsisEditDraftOp[]
     heading?: string
     baseDigest?: string
-  }): Promise<SynopsisEditDraftResult> {
+  }, repair?: DraftRepairSlot): Promise<SynopsisEditDraftResult> {
     const revisions = this.dependencies.revisions
     if (revisions === undefined) throw new SynopsisInvalidStateError("草稿修订能力不可用")
     const latest = await this.readLatestEditableDraft(input.projectId, input.chapterSequence)
@@ -8162,20 +8201,32 @@ export class SynopsisConversationService {
       throw new ChapterPatchError("当前章还没有可编辑的草稿。", { code: "edit_base_missing" })
     }
     const base = { baseDigest: digest(latest.body), draftVersionId: latest.versionId, draftLabel: latest.label }
-    if (input.baseDigest !== undefined && base.baseDigest !== input.baseDigest) {
+    const candidate = repair?.current
+    const sourceDigest = digest({ heading: latest.heading, body: latest.body })
+    const pending = candidate && candidate.key === input.baseDigest && candidate.chapter === input.chapterSequence
+      && candidate.versionId === latest.versionId && candidate.sourceDigest === sourceDigest ? candidate : undefined
+    if (!pending && input.baseDigest !== undefined && base.baseDigest !== input.baseDigest) {
       throw new ChapterPatchError("草稿已变化（baseDigest 不匹配）。", { ...base, code: "base_digest_mismatch" })
     }
-    const applied = await editChapterFileResult(this.dependencies.chapterFileTools, latest.body, input.ops, input.signal)
+    const applied = await editChapterFileResult(this.dependencies.chapterFileTools, pending?.body ?? latest.body, input.ops, input.signal)
     if (!applied.ok) {
       const { ok: _ok, reason, ...details } = applied
       throw new ChapterPatchError(reason, { ...base, ...details })
     }
     const heading = input.heading?.trim()
       ? normalizeChapterHeading(input.heading.trim().replace(/^第[零一二三四五六七八九十百千\d]+章\s*/u, "").trim() || input.heading.trim())
-      : latest.heading
+      : pending?.heading ?? latest.heading
     const body = applied.content
     if (body.trim().length === 0) throw new SynopsisInvalidStateError("修订后的正文为空，未写入草稿。")
-    assertDiscussDraftLength(input.chapterSequence, body, input.presentation)
+    const appliedCount = (pending?.applied ?? 0) + applied.appliedCount
+    try { assertDiscussDraftLength(input.chapterSequence, body, input.presentation) } catch (error) {
+      if (!repair || !(error instanceof DiscussDraftLengthError)) throw error
+      const key = digest({ version: latest.versionId, sourceDigest, heading, body })
+      repair.current = { key, chapter: input.chapterSequence, versionId: latest.versionId, sourceDigest, body, heading, applied: appliedCount }
+      const delta = error.count > error.maximum ? `至少精简 ${error.count - error.maximum} 字` : `至少补写 ${error.minimum - error.count} 字`
+      throw new DraftRepairRequired(`${error.message}。已暂存本轮候选，未保存版本。${delta}。用 edit_draft 传 candidate.baseDigest，仅补交候选上的增量替换，不重交旧操作。`,
+        { ...draftMetrics(body, input.presentation), baseDigest: key, appliedCount, tail: body.slice(-240) })
+    }
     const stored = await revisions.appendDraftVersion({
       revisionTaskId: latest.revisionTaskId,
       source: "agent",
@@ -8192,8 +8243,8 @@ export class SynopsisConversationService {
       heading: stored.heading,
       body: stored.body,
       chapterSequence: input.chapterSequence,
-      appliedCount: applied.appliedCount,
-      notices: [`已在现有草稿上应用 ${String(applied.appliedCount)} 处修订，并追加版本 ${stored.label}。`],
+      appliedCount,
+      notices: [`已在现有草稿上应用 ${String(appliedCount)} 处修订，并追加版本 ${stored.label}。`],
     }
   }
 
@@ -9736,6 +9787,7 @@ function discussThinkingFields(stream: SynopsisConversationStreamSnapshot, final
   const reasoningContent = normalizeThinkingDisplayText(finalThinking ?? stream.thinking)
   return {
     ...(reasoningContent === undefined ? {} : { reasoningContent }),
+    ...(stream.turnUsage ? { turnUsage: stream.turnUsage } : {}),
     ...(stream.thinkingRounds.length === 0 ? {} : { thinkingRounds: stream.thinkingRounds }),
   }
 }

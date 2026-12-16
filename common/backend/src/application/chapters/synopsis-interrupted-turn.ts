@@ -9,9 +9,10 @@ import { normalizeThinkingDisplayText } from "./synopsis-thinking-text.js"
 export function streamHasVisibleProgress(
   peek: Readonly<Pick<
     SynopsisConversationStreamSnapshot,
-    "thinking" | "thinkingRounds" | "content" | "searching" | "editing" | "toolRuns" | "todos"
+    "thinking" | "thinkingRounds" | "content" | "searching" | "editing" | "toolRuns" | "todos" | "turnUsage"
   >>,
 ): boolean {
+  if (peek.turnUsage) return true
   if (peek.thinking.trim().length > 0) return true
   if (peek.content.trim().length > 0) return true
   if (peek.thinkingRounds.some((round) => round.text.trim().length > 0)) return true
@@ -32,6 +33,7 @@ export function buildInterruptedAssistantMessageFields(
 ): Readonly<{
   content: string
   reasoningContent?: string
+  turnUsage?: SynopsisConversationMessage["turnUsage"]
   thinkingRounds?: SynopsisConversationMessage["thinkingRounds"]
   searching?: SynopsisConversationMessage["searching"]
   editing?: SynopsisConversationMessage["editing"]
@@ -46,6 +48,7 @@ export function buildInterruptedAssistantMessageFields(
   return {
     content,
     ...(thinking === undefined ? {} : { reasoningContent: thinking }),
+    ...(peek.turnUsage ? { turnUsage: peek.turnUsage } : {}),
     ...(peek.thinkingRounds.length === 0 ? {} : { thinkingRounds: peek.thinkingRounds }),
     ...(peek.searching.length === 0 ? {} : { searching: peek.searching }),
     ...(peek.editing.length === 0 ? {} : { editing: peek.editing }),
