@@ -158,7 +158,7 @@ describe("DeepSeekAiModelAdapter", () => {
     complete.mockResolvedValueOnce({ content: JSON.stringify({ verdict: "revise", issues: ["补足停顿"], ops }) })
     expect(await adapter.reviewDraftStyle(input)).toMatchObject({ verdict: "revise", ops })
     expect(complete.mock.calls[0]?.[0]).toMatchObject({
-      maxTokens: 4_096,
+      maxTokens: defaultDeepSeekRuntimeConfig.maxOutputTokens,
       messages: [expect.anything(), { role: "user", content: expect.stringContaining(JSON.stringify(input.wordCount)) }],
     })
 
@@ -170,6 +170,34 @@ describe("DeepSeekAiModelAdapter", () => {
       complete.mockResolvedValueOnce({ content: JSON.stringify(invalid) })
       await expect(adapter.reviewDraftStyle(input)).rejects.toThrow("有效的文风审核结果")
     }
+  })
+
+  it("governs every auxiliary request with the configured single-call output ceiling", async () => {
+    const ceiling = 16_384
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: "压缩摘要。" })
+    const adapter = new FixtureDeepSeekAdapter({ ...defaultDeepSeekRuntimeConfig, maxOutputTokens: ceiling },
+      { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
+
+    await adapter.compressContext({ texts: ["正文片段。"] })
+    expect(complete.mock.calls[0]?.[0].maxTokens).toBe(ceiling)
+
+    // The write-scope judge must use the same ceiling, not its old private 512/1024 constants.
+    const judge = vi.fn<DeepSeekCompletionClient["complete"]>()
+      .mockResolvedValueOnce({ content: "{}" })
+    const judgeAdapter = new FixtureDeepSeekAdapter({ ...defaultDeepSeekRuntimeConfig, maxOutputTokens: ceiling },
+      { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete: judge })
+    await judgeAdapter.classifyDiscussTurn({
+      message: "只改第一场的细纲。",
+      recentMessages: [],
+      chapterSequence: 2,
+      focusKind: "chapter",
+      synopsisReady: true,
+      outlineReady: true,
+      proceedMode: "manual",
+      chapterAutomation: false,
+    })
+    expect(judge).toHaveBeenCalledOnce()
+    expect(judge.mock.calls[0]?.[0].maxTokens).toBe(ceiling)
   })
 
   it("renders the context-compression instructions and preserves literal fragment text", async () => {

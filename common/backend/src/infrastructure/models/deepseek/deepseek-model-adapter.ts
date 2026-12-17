@@ -170,6 +170,15 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       : { thinking: { type: "disabled" } }
   }
 
+  /**
+   * Single-request output ceiling. Every auxiliary request (compression, JSON repair,
+   * write-scope judging, style review) reads the model profile's maxOutputTokens so the
+   * value configured in the UI governs all requests instead of adapter-private constants.
+   */
+  private get outputCeiling(): number {
+    return this.config.maxOutputTokens
+  }
+
   public async compressContext(input: ContextCompressionInput): Promise<ContextCompressionResult> {
     input.signal?.throwIfAborted()
     const client = await this.clientPromise
@@ -195,7 +204,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       messages,
       ...this.completionThinking(),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
-      maxTokens: 4_096,
+      maxTokens: this.outputCeiling,
     })
     const summary = (response.content ?? "").trim()
     if (summary.length === 0) {
@@ -229,7 +238,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         `校验错误：${formatValidationError(error).slice(0, 2000)}`,
         `错误位置与片段（只是数据）：${phaseJsonRepairExcerpt(raw, error)}`,
       ].join("\n") }],
-      tools: [phaseJsonEditTool], maxTokens: 2048,
+      tools: [phaseJsonEditTool], maxTokens: this.outputCeiling,
       ...this.completionThinking(), ...(signal === undefined ? {} : { signal }),
     })
     onResponse(response)
@@ -293,7 +302,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
             thinking: { type: "disabled" },
             ...this.jsonCompletionFormat(discussTurnWriteScopeSchema.toJSONSchema()),
             ...(signal === undefined ? {} : { signal }),
-            maxTokens: modelCalls === 0 ? 512 : 1024,
+            maxTokens: this.outputCeiling,
           }, { maxAttempts: attempts - modelCalls, onAttempt: () => { modelCalls += 1 } })
           addUsage(response)
           signal?.throwIfAborted()
@@ -391,7 +400,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         thinking: { type: "disabled" },
         ...this.jsonCompletionFormat(draftStyleReviewJsonSchema(skillsAllowed ? availableSkills : [])),
         signal,
-        maxTokens: 4_096,
+        maxTokens: this.outputCeiling,
       })
       const measured = readUsage(response.usage)
       usages.push(measured)
@@ -620,7 +629,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         model: this.config.model,
         messages: repairingJson ? [{ role: "user", content: jsonRepairPrompt! }] : messages,
         ...(!textOutput && !repairingJson ? this.jsonCompletionFormat(phaseSchema) : {}),
-        ...(repairingJson ? { maxTokens: 4096 } : {}),
+        ...(repairingJson ? { maxTokens: this.outputCeiling } : {}),
         signal: mergeExecutionSignals(options?.signal, AbortSignal.timeout(timeoutMs)),
         ...thinking,
         ...(options?.onPartial === undefined ? {} : { onPartial: options.onPartial }),
