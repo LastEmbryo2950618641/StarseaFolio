@@ -1288,7 +1288,9 @@ export class TurnOrchestrator {
       workflow === "revision" && isAdaptiveRevisionMode(input.adaptiveGraphGovernance),
       input.outputMode,
     )
-    if (task.status !== "awaiting_user_decision" && task.status !== "paused" && task.status !== "waiting_for_review") {
+    const stoppedRevision = workflow === "revision" && (task.status === "cancelled" || task.status === "failed")
+      && (await this.dependencies.taskScopes.findScope(task.scopeId))?.visibility === "pending"
+    if (!stoppedRevision && task.status !== "awaiting_user_decision" && task.status !== "paused" && task.status !== "waiting_for_review") {
       throw new Error(`Task cannot resume from status: ${task.status}`)
     }
     if (task.status === "waiting_for_review" && this.dependencies.settingsExtraction !== undefined) {

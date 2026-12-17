@@ -78,7 +78,7 @@ async function runPoll(project: Readonly<{ projectId: string; workspaceRootRef: 
   if (poll === undefined || poll.disposed) return
   try {
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return
-    const listed = await invokeBackend<readonly GraphRevisionTask[]>("chapter.graphRevision.list", project)
+    const listed = await invokeBackend<readonly GraphRevisionTask[]>("chapter.graphRevision.list", { ...project, query: { kind: "active" } })
     const current = sharedPolls.get(key)
     if (current === undefined || current.disposed) return
     const running = listed.find((item) => item.status === "running" || item.status === "pending")

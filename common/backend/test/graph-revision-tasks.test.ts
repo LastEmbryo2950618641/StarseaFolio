@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import Database from "better-sqlite3"
 import { readFileSync, unlinkSync, writeFileSync } from "node:fs"
 import { rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
@@ -49,6 +50,44 @@ describe("graph revision progress", () => {
 })
 
 describe("graph revision task operations", () => {
+  it("pages 32 revisions with tied timestamps and only tracks the watched final update", async () => {
+    const harness = await openChapterHarness("Revision pages", { model: new FakeAiModelAdapter() })
+    try {
+      await seedCommittedChapter(harness)
+      const db = new Database(join(harness.applicationDataRoot, "projects", harness.projectId, "project.sqlite"))
+      try {
+        db.pragma("foreign_keys = OFF") // Synthetic history rows need no model task.
+        const insert = db.prepare(`INSERT INTO chapter_revision_tasks
+          (id,project_id,chapter_id,base_source_id,proposed_source_id,content_ref,content_digest,decision,graph_sync_status,status,created_at,updated_at)
+          VALUES (?,?,'fixture','base','proposed','ref','digest','submit','completed','completed',?,?)`)
+        const now = Date.now()
+        for (let i = 0; i < 31; i++) insert.run(randomUUID(), harness.projectId, now, now)
+      } finally { db.close() }
+      const list = async <T>(query: unknown) => {
+        const response = await harness.facade.handle({ protocolVersion: PROTOCOL_VERSION, requestId: randomUUID(), method: "chapter.graphRevision.list",
+          payload: { projectId: harness.projectId, workspaceRootRef: harness.workspaceRootRef, query } })
+        if (!response.ok) throw new Error(response.error.message)
+        return response.data as T
+      }
+      const seen = new Set<string>()
+      let before
+      for (const count of [10, 10, 10, 2]) {
+        const page = await list<{tasks: GraphRevisionTask[]; hasMore: boolean}>({ kind: "page", before })
+        expect(page.tasks).toHaveLength(count)
+        expect(page.hasMore).toBe(count === 10)
+        for (const task of page.tasks) seen.add(task.revisionTaskId)
+        const last = page.tasks.at(-1)!
+        before = { updatedAtMs: last.updatedAtMs, revisionTaskId: last.revisionTaskId }
+      }
+      expect(seen.size).toBe(32)
+      expect(await list({ kind: "active" })).toEqual([])
+      expect(await list({ kind: "active", watch: [before!.revisionTaskId] })).toHaveLength(1)
+    } finally {
+      await harness.container.close()
+      await rm(harness.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  }, 30000)
+
   it("lists lightweight progress, aborts a live request, and retries without publishing the chapter twice", async () => {
     const fake = new FakeAiModelAdapter()
     let hold = false
@@ -101,11 +140,12 @@ describe("graph revision task operations", () => {
       await call("chapter.graphRevision.cancel", revision)
       expect(aborted).toBe(true)
       expect(await call("chapter.read", { chapterId: chapter.chapterId })).toMatchObject(before)
-      expect((await call<GraphRevisionTask[]>("chapter.graphRevision.list"))[0]).toMatchObject({ status: "cancelled", canCancel: false, canRetry: true, canContinue: false, blocksTurn: true })
+      expect((await call<GraphRevisionTask[]>("chapter.graphRevision.list"))[0]).toMatchObject({ status: "cancelled", canCancel: false, canRetry: true, canContinue: true, blocksTurn: true })
       await harness.container.getCurrentRuntime()?.close()
       expect((await call<GraphRevisionTask[]>("chapter.graphRevision.list"))[0]).toMatchObject({ status: "cancelled", canRetry: true })
       hold = false
-      await Promise.all([call("chapter.graphRevision.retry", revision), call("chapter.graphRevision.retry", revision)])
+      await call("chapter.graphRevision.retry", { ...revision, mode: "continue" })
+      expect((await call<GraphRevisionTask[]>("chapter.graphRevision.list"))[0]?.graphSyncTaskId).toBe(tasks[0]?.graphSyncTaskId)
       await expect.poll(async () => (await call<GraphRevisionTask[]>("chapter.graphRevision.list"))[0]?.status, { timeout: 15000 }).toBe("completed")
       expect(revisionCalls).toBe(2)
       const after = await call<{ sourceId: string; body: string }>("chapter.read", { chapterId: chapter.chapterId })

@@ -151,7 +151,7 @@ describe("synopsis chapter_ingest stream blocks", () => {
     expect(html).toContain("data-testid=\"agent-stream-activity\"")
     expect(html).toContain("agent-stream-activity-meta\">compression · chapter_ingest")
     expect(html).not.toContain("agent-stream-compression")
-    expect(html).not.toContain("上下文压缩中")
+    expect(html).toContain('data-testid="context-compaction-status">上下文压缩中</span>')
     expect(html).not.toContain("agent-stream-chapter-ingest")
   })
 })

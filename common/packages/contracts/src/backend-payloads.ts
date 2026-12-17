@@ -298,6 +298,14 @@ export const workspaceImportFolderPayloadSchema = projectSettingsReadPayloadSche
 export type WorkspaceImportFolderPayload = z.infer<typeof workspaceImportFolderPayloadSchema>
 
 export const chapterListPayloadSchema = projectSettingsReadPayloadSchema
+export type GraphRevisionListQuery = z.infer<typeof graphRevisionListPayloadSchema>["query"]
+const revisionCursor = z.object({ updatedAtMs: z.number().int().nonnegative(), revisionTaskId: z.string().min(1) })
+export const graphRevisionListPayloadSchema = chapterListPayloadSchema.extend({
+  query: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("page"), before: revisionCursor.optional() }),
+    z.object({ kind: z.literal("active"), watch: z.array(z.string().min(1)).optional(), after: revisionCursor.optional() }),
+  ]).optional(),
+})
 export const chapterReadPayloadSchema = projectSettingsReadPayloadSchema.extend({
   chapterId: z.string().min(1),
 })
@@ -909,7 +917,7 @@ export const backendPayloadSchemas = {
   "chapter.updateRevision": chapterUpdateRevisionPayloadSchema,
   "chapter.reviewRevision": chapterReviewRevisionPayloadSchema,
   "chapter.submitRevision": chapterSubmitRevisionPayloadSchema,
-  "chapter.graphRevision.list": chapterListPayloadSchema,
+  "chapter.graphRevision.list": graphRevisionListPayloadSchema,
   "chapter.graphRevision.cancel": chapterRetireRevisionPayloadSchema,
   "chapter.graphRevision.retry": chapterGraphRevisionRetryPayloadSchema,
   "chapter.retireRevision": chapterRetireRevisionPayloadSchema,

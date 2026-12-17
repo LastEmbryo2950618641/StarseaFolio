@@ -843,7 +843,7 @@ async function demoInvoke(method: BackendMethod, payload: unknown): Promise<unkn
       } satisfies DeductionGoalsSnapshot
     }
     case "chapter.graphRevision.list":
-      return []
+      return (payload as { query?: { kind: string } }).query?.kind === "page" ? { tasks: [], hasMore: false } : []
     case "chapter.findActiveRevision":
       return demoChapterRevision === undefined ? undefined : structuredClone(demoChapterRevision)
     case "chapter.readRevision":

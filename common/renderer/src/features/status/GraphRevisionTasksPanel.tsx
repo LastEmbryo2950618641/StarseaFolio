@@ -69,6 +69,7 @@ function graphRevisionTasksEqual(
       || a.canContinue !== b.canContinue
       || a.blocksTurn !== b.blocksTurn
       || a.heading !== b.heading
+      || (a.progress !== b.progress && JSON.stringify(a.progress) !== JSON.stringify(b.progress))
       || !graphRevisionActivityEqual(a.activity, b.activity)
     ) {
       return false
@@ -136,7 +137,8 @@ export function StageRecordPanel({
         const next = await invokeBackend<TaskSnapshot>("turn.status", { taskId: syncTaskId })
         if (disposed) return
         setLoadedTask((previous) => taskSnapshotEqual(previous, next) ? previous : next)
-        if (next.status === "completed" || next.status === "failed" || next.status === "cancelled") return
+        if (task.status !== "running" && task.status !== "pending") return
+        if (!["running", "waiting_for_read", "waiting_for_model", "committing"].includes(next.status)) return
         timer = setTimeout(() => { void poll() }, 1500)
       } catch {
         if (!disposed) setLoadedTask(undefined)
@@ -144,7 +146,7 @@ export function StageRecordPanel({
     }
     void poll()
     return () => { disposed = true; clearTimeout(timer) }
-  }, [syncTaskId, monitorIsSyncTask])
+  }, [syncTaskId, monitorIsSyncTask, task.status])
   const detailTask = syncTaskId === undefined || monitorIsSyncTask ? monitorTask : loadedTask
   const { progress } = task
   return <div className="graph-revision-stage-record" data-testid="graph-revision-stage-record">
@@ -179,6 +181,10 @@ export function GraphRevisionTasksPanel({ project, model, monitorTask, onResetMe
 }): React.JSX.Element {
   const [tasks, setTasks] = useState<readonly GraphRevisionTask[]>([])
   const [loading, setLoading] = useState(true)
+  const [hasMore, setHasMore] = useState(false)
+  const [paging, setPaging] = useState(false)
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const more = useRef<() => void>(() => {})
   const [error, setError] = useState<string>()
   const [loadError, setLoadError] = useState<string>()
   const [pending, setPending] = useState<Record<string, string>>({})
@@ -202,7 +208,42 @@ export function GraphRevisionTasksPanel({ project, model, monitorTask, onResetMe
     previousBusyRef.current = false
     let disposed = false
     let timer: ReturnType<typeof setTimeout> | undefined
+    setHasMore(false)
+    setPaging(false)
+    setExpanded(new Set())
     let lastKnownBusy = false
+    let initial = true
+    let fetchingPage = false
+    let visibleLimit = 0
+    let rows: readonly GraphRevisionTask[] = []
+    let tail: GraphRevisionTask | undefined
+    const cursor = (task: GraphRevisionTask) => ({ revisionTaskId: task.revisionTaskId, updatedAtMs: task.updatedAtMs })
+    const active = (task: GraphRevisionTask) => task.status === "running" || task.status === "pending"
+    const readPage = async () => {
+      if (!project || fetchingPage || disposed) return
+      fetchingPage = true
+      setPaging(true)
+      try {
+        const page = await invokeBackend<{ tasks: GraphRevisionTask[]; hasMore: boolean }>("chapter.graphRevision.list", {
+          ...project, query: { kind: "page", ...(tail ? { before: cursor(tail) } : {}) },
+        })
+        if (disposed) return
+        visibleLimit += 10
+        const seen = new Set(rows.map(task => task.revisionTaskId))
+        rows = [...rows, ...page.tasks.filter(task => !seen.has(task.revisionTaskId))]
+        tail = rows.at(-1)
+        initial = false
+        setTasks(rows)
+        setHasMore(page.hasMore)
+        setLoadError(undefined)
+      } finally {
+        fetchingPage = false
+        if (!disposed) setPaging(false)
+      }
+    }
+    more.current = () => { void readPage().catch(cause => {
+      if (!disposed) setLoadError(cause instanceof Error ? cause.message : String(cause))
+    }) }
     const poll = async (): Promise<void> => {
       try {
         if (typeof document !== "undefined" && document.visibilityState === "hidden") {
@@ -212,33 +253,24 @@ export function GraphRevisionTasksPanel({ project, model, monitorTask, onResetMe
           if (!disposed && generation.current === current) setTasks([])
           lastKnownBusy = false
         } else {
-          // Read-only refresh. Do not call folio.host.ensure on every tick — ensure
-          // rewrites .folio/ui-state.json and saturates IPC while the panel is open.
-          const [ui, listed] = await Promise.all([
-            invokeBackend<{
-              panels: { graphRevision: { tasks: readonly GraphRevisionTask[] } }
-            }>("folio.uiState.read", project).catch(() => undefined),
-            invokeBackend<readonly GraphRevisionTask[]>("chapter.graphRevision.list", project),
-          ])
-          // Folio keeps panel order; authoritative list wins for live status/progress.
-          const fromFolio = ui?.panels.graphRevision.tasks ?? []
-          const listedById = new Map(listed.map((task) => [task.revisionTaskId, task]))
-          const mergedFromFolio = fromFolio.map((task) => {
-            const authority = listedById.get(task.revisionTaskId)
-            if (authority === undefined) return task
-            return {
-              ...task,
-              ...authority,
-              heading: authority.heading.length > 0 ? authority.heading : task.heading,
+          if (initial) await readPage()
+          else {
+            const updates = await invokeBackend<readonly GraphRevisionTask[]>("chapter.graphRevision.list", {
+              ...project, query: { kind: "active", watch: rows.filter(active).map(task => task.revisionTaskId),
+                ...(rows[0] ? { after: cursor(rows[0]) } : {}) },
+            })
+            if (disposed) return
+            if (updates.length) {
+              const merged = new Map(rows.map(task => [task.revisionTaskId, task]))
+              for (const task of updates) merged.set(task.revisionTaskId, task)
+              const sorted = [...merged.values()].sort((a, b) => b.updatedAtMs - a.updatedAtMs || (a.revisionTaskId < b.revisionTaskId ? 1 : a.revisionTaskId > b.revisionTaskId ? -1 : 0))
+              if (sorted.length > visibleLimit) setHasMore(true)
+              rows = sorted.slice(0, visibleLimit)
+              tail = rows.at(-1)
             }
-          })
-          const folioIds = new Set(fromFolio.map((task) => task.revisionTaskId))
-          const next = fromFolio.length > 0
-            ? [
-              ...mergedFromFolio,
-              ...listed.filter((task) => !folioIds.has(task.revisionTaskId)),
-            ]
-            : listed
+          }
+          if (disposed) return
+          const next = rows
           lastKnownBusy = next.some((task) => task.status === "running" || task.status === "pending")
           // When ingest finishes, refresh workspace so left progress leaves「章节入库中」.
           if (previousBusyRef.current && !lastKnownBusy) {
@@ -268,11 +300,6 @@ export function GraphRevisionTasksPanel({ project, model, monitorTask, onResetMe
     return () => { disposed = true; clearTimeout(timer) }
   }, [project?.projectId, project?.workspaceRootRef, refresh])
 
-  useEffect(() => {
-    if (project === undefined) return
-    // One-shot host sync when the panel mounts or the user forces refresh.
-    void invokeBackend("folio.host.ensure", { ...project, host: "starseafolio" }).catch(() => undefined)
-  }, [project?.projectId, project?.workspaceRootRef, refresh])
 
   useEffect(() => {
     for (const task of tasks) {
@@ -355,9 +382,17 @@ export function GraphRevisionTasksPanel({ project, model, monitorTask, onResetMe
         </div>}
         {task.blocksTurn ? <p className="graph-revision-blocker">章节入库尚未完成，暂不能开始新推演</p> : null}
         {task.error === undefined ? null : <ExpandableErrorAlert message={task.error} className="graph-revision-error" title="章节入库任务错误" testId={`graph-revision-task-error-${task.revisionTaskId}`} />}
-        {progress.phases.length > 0 ? <details className="graph-revision-stages">
+        {progress.phases.length > 0 ? <details className="graph-revision-stages" onToggle={event => {
+          const open = event.currentTarget.open
+          setExpanded(previous => {
+            const next = new Set(previous)
+            if (open) next.add(task.revisionTaskId)
+            else next.delete(task.revisionTaskId)
+            return next
+          })
+        }}>
           <summary>阶段记录</summary>
-          <StageRecordPanel task={task} monitorTask={monitorTask} onResetMetrics={onResetMetrics} />
+          {expanded.has(task.revisionTaskId) && <StageRecordPanel task={task} monitorTask={monitorTask} onResetMetrics={onResetMetrics} />}
         </details> : null}
         <footer><time dateTime={new Date(task.updatedAtMs).toISOString()}>{new Date(task.updatedAtMs).toLocaleString("zh-CN", { hour12: false })}</time><div>
           <button type="button" disabled={!task.canCancel || busy !== undefined} onClick={() => { void act(task, "cancel") }}><X size={12} aria-hidden="true" />{busy === "cancel" ? "取消中" : "取消"}</button>
@@ -372,6 +407,9 @@ export function GraphRevisionTasksPanel({ project, model, monitorTask, onResetMe
         </div></footer>
       </article>
     })}
+    {hasMore && <button type="button" className="graph-revision-more" disabled={paging} onClick={() => more.current()}>
+      <RefreshCw size={14} />{paging ? "正在加载…" : "加载更早的 10 条"}
+    </button>}
   </section>
   {repairPrompt === undefined ? null : <GraphReferenceRepairLimitDialog
     heading={repairPrompt.task.heading}

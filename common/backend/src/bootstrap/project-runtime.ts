@@ -114,6 +114,8 @@ import {
   summarizeGraphNodeContent,
 } from "../application/world/world-evolution-projections.js"
 
+import { canResumeGraphSync } from "../application/chapters/chapter-revision-service.js"
+
 export class ProjectRuntime {
   private closed = false
   private historyWriteTail: Promise<void> = Promise.resolve()
@@ -236,17 +238,39 @@ export class ProjectRuntime {
     }
   }
 
-  public async listGraphRevisionTasks(): Promise<readonly GraphRevisionTask[]> {
-    const rows = await this.database.selectFrom("chapter_revision_tasks as r")
+  public async listGraphRevisionTasks(query?: import("@starseafolio/contracts").GraphRevisionListQuery): Promise<readonly GraphRevisionTask[]> {
+    let selection = this.database.selectFrom("chapter_revision_tasks as r")
       .select(["r.id", "r.chapter_id", "r.heading", "r.graph_sync_task_id", "r.graph_sync_status",
         "r.status as revision_status", "r.decision", "r.updated_at"])
       .where("r.project_id", "=", this.projectId)
       .where((eb) => eb.or([eb("r.decision", "=", "submit"), eb("r.graph_sync_task_id", "is not", null)]))
-      .orderBy("r.updated_at", "desc").execute()
+      .orderBy("r.updated_at", "desc").orderBy("r.id", "desc")
+    if (query?.kind === "page") {
+      const cursor = query.before
+      if (cursor) selection = selection.where(eb => eb.or([
+        eb("r.updated_at", "<", cursor.updatedAtMs),
+        eb.and([eb("r.updated_at", "=", cursor.updatedAtMs), eb("r.id", "<", cursor.revisionTaskId)]),
+      ]))
+      selection = selection.limit(11)
+    } else if (query?.kind === "active") {
+      const ids = [...this.revisionJobs.keys()]
+      const cursor = query.after
+      selection = selection.where(eb => eb.or([
+        ...(query.watch?.length ? [eb("r.id", "in", query.watch)] : []),
+        ...(ids.length ? [eb.and([eb("r.id", "in", ids), eb("r.status", "not in", ["completed", "retired"])])] : []),
+        eb("r.status", "=", "graph_sync_pending"),
+        ...(cursor ? [eb("r.updated_at", ">", cursor.updatedAtMs),
+          eb.and([eb("r.updated_at", "=", cursor.updatedAtMs), eb("r.id", ">", cursor.revisionTaskId)])] : []),
+      ]))
+    }
+    const rows = await selection.execute()
     const syncIds = rows.flatMap((row) => row.graph_sync_task_id === null ? [] : [row.graph_sync_task_id])
     const taskRows = rows.length === 0 ? [] : await this.database.selectFrom("tasks")
-      .select(["id", "status", "error_json"]).where("project_id", "=", this.projectId)
-      .where("id", "in", [...rows.map((row) => row.id), ...syncIds]).execute()
+      .leftJoin("artifact_scopes as s", "s.id", "tasks.scope_id")
+      .leftJoin("turn_contexts as c", "c.task_id", "tasks.id")
+      .select(["tasks.id", "tasks.status", "tasks.error_json", "s.visibility", "c.id as contextId"])
+      .where("tasks.project_id", "=", this.projectId)
+      .where("tasks.id", "in", [...rows.map((row) => row.id), ...syncIds]).execute()
     const byId = new Map(taskRows.map((task) => [task.id, task]))
     const runs = syncIds.length === 0 ? [] : await this.database.selectFrom("phase_runs")
       .select(["task_id", "phase", "status", "attempt"])
@@ -274,7 +298,7 @@ export class ProjectRuntime {
       const taskRuns = runs.filter((run) => run.task_id === row.graph_sync_task_id)
       const progress = graphRevisionProgress(taskRuns, complete)
       const activity = this.revisionJobs.get(row.id)?.activity
-      const resumable = row.task_status === "awaiting_user_decision" || row.task_status === "paused" || row.task_status === "waiting_for_review"
+      const resumable = canResumeGraphSync(row.task_status) && task?.visibility === "pending" && task.contextId !== null
       return {
         revisionTaskId: row.id, chapterId: row.chapter_id, heading: row.heading,
         ...(row.graph_sync_task_id === null ? {} : { graphSyncTaskId: row.graph_sync_task_id }),
@@ -554,9 +578,11 @@ export class ProjectRuntime {
         const oldTask = await this.taskScopes.findTask(previous.graphSyncTaskId)
         const resumable = input.resumeInterruptedGraphSync === true
           && oldTask !== undefined
-          && (oldTask.status === "awaiting_user_decision" || oldTask.status === "paused" || oldTask.status === "waiting_for_review")
+          && canResumeGraphSync(oldTask.status)
           && (await this.listPhaseRuns(oldTask.taskId)).some((run) => run.status !== "superseded")
-        // A failed checkpoint stays in place so retry reruns that phase. Cancelled or empty work starts over.
+        if (input.resumeInterruptedGraphSync && !resumable && oldTask?.status !== "completed") {
+          throw new Error("原入库检查点不可用，未启动全量重跑。")
+        }
         if (oldTask !== undefined && oldTask.status !== "completed" && !resumable) {
           const scope = await this.taskScopes.findScope(oldTask.scopeId)
           if (scope?.visibility === "pending") await new SqliteScopeCommitRepository(this.database).retire(oldTask.scopeId, Date.now())
@@ -659,9 +685,11 @@ export class ProjectRuntime {
     if (mode === "continue") {
       const oldTask = revision.graphSyncTaskId === undefined ? undefined : await this.taskScopes.findTask(revision.graphSyncTaskId)
       const resumable = oldTask !== undefined
-        && (oldTask.status === "awaiting_user_decision" || oldTask.status === "paused" || oldTask.status === "waiting_for_review")
+        && canResumeGraphSync(oldTask.status)
+        && (await this.taskScopes.findScope(oldTask.scopeId))?.visibility === "pending"
+        && (await new SqliteTurnPersistence(this.database).findContextByTask(oldTask.taskId)) !== undefined
         && (await this.listPhaseRuns(oldTask.taskId)).some((run) => run.status !== "superseded")
-      if (!resumable) throw new Error("没有可继续的失败阶段，请重跑全部阶段")
+      if (!resumable) throw new Error("原入库检查点不可用，未启动全量重跑。")
     }
     const focus = revision.isInitialPublication === true && revision.status !== "completed"
       ? await new SqliteSynopsisConversationRepository(this.database).findActiveSession(this.projectId)
@@ -1421,7 +1449,7 @@ export class ProjectRuntime {
           await orchestrator.resume({
             ...orchestratorInput,
             adaptiveGraphGovernance: tookFullRoute ? false : tookCompactRoute ? "compact" : true,
-          }, "retry_phase", { ...(input.signal === undefined ? {} : { signal: input.signal }) })
+          }, "continue", { ...(input.signal === undefined ? {} : { signal: input.signal }) })
         }
       },
     })

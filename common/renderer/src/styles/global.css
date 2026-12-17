@@ -2952,6 +2952,7 @@ a.project-rail-download {
   line-height: 1.3;
 }
 .graph-revision-panel button:disabled { opacity: .4; cursor: default; }
+.graph-revision-panel .graph-revision-more { width: 100%; justify-content: center; padding: 9px; margin-top: 8px; }
 .graph-revision-task footer > div { justify-content: flex-end; gap: 6px; }
 .graph-revision-task footer button svg { width: 12px; height: 12px; }
 .graph-revision-task { padding: 15px 0; border-bottom: 1px solid var(--border-subtle); min-width: 0; }

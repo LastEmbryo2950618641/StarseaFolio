@@ -143,6 +143,11 @@ type AppendDraftVersionInput = Readonly<{
   reuseUnchanged?: true
 }>
 
+export function canResumeGraphSync(status: string | undefined): boolean {
+  return status === "awaiting_user_decision" || status === "paused" || status === "waiting_for_review"
+    || status === "cancelled" || status === "failed"
+}
+
 export class ChapterRevisionService {
   private static readonly publications = new Map<string, Promise<ChapterRevision>>()
   private static readonly draftWrites = new Map<string, Promise<unknown>>()
@@ -957,10 +962,12 @@ export class ChapterRevisionService {
     if (oldTask?.status === "running" || oldTask?.status === "committing") {
       throw new RevisionInvalidStateError("Graph synchronization is already running")
     }
+    const resumeExisting = input.resumeInterruptedGraphSync === true
+    if (resumeExisting && (!oldTask || !canResumeGraphSync(oldTask.status)
+      || (await this.dependencies.taskScopes.findScope(oldTask.scopeId))?.visibility !== "pending")) {
+      throw new RevisionInvalidStateError("原入库检查点已不可用，未启动全量重跑。")
+    }
     await this.stageContent(withDecision)
-    const resumeExisting = input.resumeInterruptedGraphSync === true && (
-      oldTask?.status === "awaiting_user_decision" || oldTask?.status === "paused" || oldTask?.status === "waiting_for_review"
-    )
     const graphSyncTaskId = oldTask === undefined
       ? revision.graphSyncTaskId ?? this.dependencies.createId()
       : resumeExisting ? oldTask.taskId : this.dependencies.createId()

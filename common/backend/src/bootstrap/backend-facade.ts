@@ -46,6 +46,7 @@ import {
   historyRetentionPreviewPayloadSchema,
   historySaveManualPayloadSchema,
   chapterListPayloadSchema,
+  graphRevisionListPayloadSchema,
   chapterResolvePayloadSchema,
   chapterResolveByPathPayloadSchema,
   chapterReadPayloadSchema,
@@ -579,9 +580,10 @@ export class BackendFacade {
         }, this.resolveModel(payload.model))
       }
       case "chapter.graphRevision.list": {
-        const payload = chapterListPayloadSchema.parse(request.payload)
+        const payload = graphRevisionListPayloadSchema.parse(request.payload)
         const runtime = await this.container.getRuntime(payload.projectId, payload.workspaceRootRef)
-        return runtime.listGraphRevisionTasks()
+        const tasks = await runtime.listGraphRevisionTasks(payload.query)
+        return payload.query?.kind === "page" ? { tasks: tasks.slice(0, 10), hasMore: tasks.length > 10 } : tasks
       }
       case "chapter.graphRevision.cancel": {
         const payload = chapterRetireRevisionPayloadSchema.parse(request.payload)
