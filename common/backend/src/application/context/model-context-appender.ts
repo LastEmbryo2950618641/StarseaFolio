@@ -2,6 +2,15 @@ import type { PhaseRequestEnvelope, VisibleModelContextMessage } from "@starseaf
 
 export const MODEL_CONTEXT_DELTA_HEADER = "Worldseed context delta JSON:"
 
+// Match the persisted field as well as the explicit marker for pre-upgrade checkpoints.
+export function protectedRevisionBody(message: VisibleModelContextMessage, turnId: string): string | undefined {
+  if (message.turnId !== turnId || message.kind !== "phase_request") return undefined
+  const delta = asRecord(parseDelta(message.content)[0])
+  const input = asRecord(delta.input)
+  return (delta.protectedInput === "revision_body" || input.workflow === "revision") && typeof input.userInput === "string"
+    ? input.userInput : undefined
+}
+
 export class ModelContextAppender {
   public createDelta(
     request: PhaseRequestEnvelope,
@@ -37,10 +46,18 @@ export class ModelContextAppender {
     const artifacts = selectChangedArtifacts(input.artifacts, previousDeltas)
     const workspaceCatalogAlreadyVisible = previousInputs.some((previous) => previous.workspaceCatalog !== undefined)
     const coreInput = firstRequestInTurn ? selectCoreTurnInput(input, previousInputs) : {}
+    const original = asRecord(request.input)
+    const revisionBody = original.workflow === "revision" && typeof original.userInput === "string"
+      ? original.userInput : undefined
+    // A surviving output reminder alone does not mean the body is visible.
+    if (revisionBody !== undefined && !previousMessages.some(message => protectedRevisionBody(message, request.turnId) === revisionBody)) {
+      coreInput.workflow = "revision"
+      coreInput.userInput = revisionBody
+    }
     const chapterProse = resolveVisibleChapterProse(coreInput, previousInputs)
     // The active author message has its own slot between the editable Markdown documents.
     // A revision body or host handoff with a different value stays in the structured input.
-    if (separateAuthorMessage !== undefined && asRecord(request.input).userInput === separateAuthorMessage) delete coreInput.userInput
+    if (revisionBody === undefined && separateAuthorMessage !== undefined && original.userInput === separateAuthorMessage) delete coreInput.userInput
     if (separateAuthorMessage !== undefined && asRecord(request.input).userRequirements === separateAuthorMessage) delete coreInput.userRequirements
     const slimmedArtifacts = slimDuplicateDraftProse(
       slimGovernanceSettlementsForContext(artifacts),
@@ -64,6 +81,7 @@ export class ModelContextAppender {
     const committedReadIds = arrayOfStrings(source.committedReadIds).filter((readId) => readIds.has(readId))
     const visiblePendingIds = arrayOfStrings(source.visiblePendingIds).filter((readId) => readIds.has(readId))
     return {
+      ...(revisionBody !== undefined && coreInput.userInput === revisionBody ? { protectedInput: "revision_body" } : {}),
       phase: source.phase,
       protocolVersion: source.protocolVersion,
       committedReadIds,

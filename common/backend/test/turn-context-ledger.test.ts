@@ -69,7 +69,7 @@ describe("TurnContext read ledger", () => {
     }).toThrow(TurnContextLedgerError)
   })
 
-  it("rejects fabricated read segments and token overflow", () => {
+  it("rejects fabricated read segments", () => {
     expect(() => recordContextRead(context(), {
       requestId: ids.request,
       returned: [{
@@ -88,7 +88,10 @@ describe("TurnContext read ledger", () => {
       rejectedReadIds: [],
     })).toThrow(TurnContextLedgerError)
 
-    expect(() => appendContextSegments(context(5), [{
+  })
+
+  it("keeps accumulating estimates beyond the advisory threshold", () => {
+    const next = appendContextSegments(context(5), [{
       segmentId: ids.segment,
       kind: "user_input",
       ownerIds: [ids.turn],
@@ -96,6 +99,8 @@ describe("TurnContext read ledger", () => {
       canonicalDigest: "abc123",
       tokenEstimate: 6,
       sequence: 0,
-    }])).toThrow(TurnContextLedgerError)
+    }])
+    expect(next.budget).toEqual({ maxTokens: 5, usedTokens: 6 })
+    expect(() => appendContextSegments(next, next.segments)).toThrow(TurnContextLedgerError)
   })
 })

@@ -389,6 +389,70 @@ describe("TurnOrchestrator", () => {
     })).rejects.toThrow(`Graph governance references must be readable graph owners or declared local handles: ${unreadNodeId}`)
   })
 
+  it("retries only retrieval design after provider overflow with completed settlements", async () => {
+    const fixture = await createFixture()
+    const fake = new FakeAiModelAdapter(randomUUID)
+    const phases: string[] = []
+    const save = fixture.persistence.saveContext.bind(fixture.persistence)
+    vi.spyOn(fixture.persistence, "saveContext").mockImplementation((context, now) =>
+      save({ ...context, budget: { ...context.budget, maxTokens: 1 } }, now))
+    const model: AIModelPort = {
+      info: fake.info,
+      compressContext: input => fake.compressContext(input),
+      execute: async (request, options) => {
+        phases.push(request.phase)
+        if (request.phase === "graph_retrieval_design" && phases.indexOf(request.phase) === phases.length - 1) {
+          throw new Error("context_length_exceeded")
+        }
+        return fake.execute(request, options)
+      },
+    }
+    const result = await fixture.createOrchestrator(model, fixture.commit).execute({
+      projectId: fixture.projectId, workspaceRootRef: fixture.workspaceRoot, internalStore: fixture.store,
+      userInput: "验证只续当前阶段。", chapterSequence: 1,
+    })
+    const metrics = await fixture.persistence.listRuntimeMetrics(result.taskId, Date.now())
+    expect(metrics.contextLedgerAdvisory?.usedTokens).toBeGreaterThan(1)
+    expect(phases.filter(p => p === "graph_spacetime_settlement")).toHaveLength(1)
+    expect(phases.filter(p => p === "graph_retrieval_design")).toHaveLength(2)
+    expect((await fixture.taskScopes.findTask(result.taskId))?.status).toBe("completed")
+  })
+
+  it.each([false, true])("excludes interruption wait from execution time (legacy row: %s)", async (legacy) => {
+    const fixture = await createFixture()
+    const fake = new FakeAiModelAdapter(randomUUID)
+    const { taskId } = await fixture.createOrchestrator(fake, fixture.commit).execute({
+      projectId: fixture.projectId, workspaceRootRef: fixture.workspaceRoot, internalStore: fixture.store,
+      userInput: "验证中断耗时。", chapterSequence: 1,
+    })
+    const context = (await fixture.persistence.findContextByTask(taskId))!
+    const start = Date.now() + 1000
+    const stop = start + 500
+    const resume = stop + 60 * 60 * 1000
+    const wallTime = async (now: number) => (await fixture.persistence.listRuntimeMetrics(taskId, now))
+      .metrics.find(metric => metric.metricId === "wall_time")!.cumulative
+    const baseline = (await wallTime(start))!
+    await fixture.persistence.updateTask(taskId, "running", "graph_retrieval_design", start)
+    const phaseRunId = randomUUID()
+    const run = { projectId: fixture.projectId, contextId: context.contextId, taskId,
+      phase: "graph_retrieval_design" as const, request: {}, attempt: 100 }
+    await fixture.persistence.startPhaseRun({ ...run, phaseRunId, startedAtMs: start })
+    expect(await wallTime(start + 200)).toBe(baseline + 200)
+    if (legacy) {
+      await fixture.database.updateTable("tasks").set({ status: "awaiting_user_decision", updated_at: stop })
+        .where("id", "=", taskId).execute()
+    } else {
+      await fixture.persistence.updateTask(taskId, "awaiting_user_decision", run.phase, stop)
+      expect((await fixture.persistence.listPhaseRuns(taskId)).find(row => row.phaseRunId === phaseRunId))
+        .toMatchObject({ status: "failed", finishedAtMs: stop })
+    }
+    expect(await wallTime(resume)).toBe(baseline + 500)
+    if (legacy) await fixture.persistence.supersedePhaseRuns(taskId, [phaseRunId], resume)
+    await fixture.persistence.updateTask(taskId, "running", run.phase, resume)
+    await fixture.persistence.startPhaseRun({ ...run, attempt: 101, phaseRunId: randomUUID(), startedAtMs: resume })
+    expect(await wallTime(resume + 300)).toBe(baseline + 800)
+  })
+
   it("rewinds an invalid persisted retrieval design before resuming commit", async () => {
     const fixture = await createFixture()
     const fake = new FakeAiModelAdapter(randomUUID)

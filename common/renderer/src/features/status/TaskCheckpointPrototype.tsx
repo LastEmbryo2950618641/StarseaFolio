@@ -35,6 +35,7 @@ export function RuntimeMonitor({ task, onResetMetrics }: {
   const [expanded, setExpanded] = useState(true)
   const [pendingMetricIds, setPendingMetricIds] = useState<ReadonlySet<string>>(new Set())
   const [resetError, setResetError] = useState<string>()
+  const advisory = task?.runtimeMetrics?.contextLedgerAdvisory
   const metrics = task?.runtimeMetrics?.metrics ?? []
   const warningCount = metrics.filter((metric) => metric.state === "warning" || metric.state === "exhausted").length
   const resettableMetrics = metrics.filter((metric): metric is RuntimeMetric & { metricId: ResettableRuntimeMetricId } => metric.resettable)
@@ -61,9 +62,10 @@ export function RuntimeMonitor({ task, onResetMetrics }: {
         ? task?.status === "running" || task?.status === "waiting_for_model" || task?.status === "waiting_for_read"
           ? "正文推演运行中"
           : "等待流程工具数据"
-        : warningCount === 0 ? "指标正常" : `${String(warningCount)} 项需关注`}</em>
+        : warningCount === 0 ? (advisory ? "累计估算提醒" : "指标正常") : `${String(warningCount)} 项需关注`}</em>
       <ChevronDown size={14} />
     </button>
+    {advisory && <div role="status">上下文累计估算已达提醒值（{advisory.usedTokens.toLocaleString()} / {advisory.maxTokens.toLocaleString()} Token），不代表模型窗口已满。此提醒不会停止任务。</div>}
     {expanded ? <>
       <div className="runtime-metrics">
         <div className="runtime-ring-grid">

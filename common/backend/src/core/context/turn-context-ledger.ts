@@ -98,9 +98,8 @@ export function appendContextSegments(
   }
 
   const usedTokens = context.budget.usedTokens + addedTokens
-  if (usedTokens > context.budget.maxTokens) {
-    throw new TurnContextLedgerError("budget_exhausted", "Context token budget would be exceeded")
-  }
+  // Cumulative estimates include already folded segments. Only the visible request
+  // competes for the provider window; keep the full ledger for runtime advisories.
 
   return {
     ...context,

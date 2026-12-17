@@ -479,7 +479,11 @@ export class SqliteTurnPersistence implements TurnPersistencePort {
       readOnlyMetric("total_tokens", "累计 Token", "task_total", "tokens", cumulative.inputTokens + cumulative.outputTokens, null, cumulative.inputTokens + cumulative.outputTokens, "fixed", "本任务全部额度窗口累计的输入与输出 Token。"),
       readOnlyMetric("compression_generation", "上下文压缩代次", "context_window", "generation", compressionRows.length, null, compressionRows.length, "fixed", "活动模型链已经执行的机械压缩批次数。"),
     )
-    return { taskId, capturedAtMs: nowMs, metrics }
+    const ledger = contextRecord?.budget
+    return {
+      taskId, capturedAtMs: nowMs, metrics,
+      ...(ledger && ledger.usedTokens >= ledger.maxTokens ? { contextLedgerAdvisory: ledger } : {}),
+    }
   }
 
   public async resetRuntimeBudgetWindows(input: ResetRuntimeBudgetWindowsInput): Promise<RuntimeMetricsSnapshot> {
@@ -884,12 +888,27 @@ export class SqliteTurnPersistence implements TurnPersistencePort {
     updatedAtMs: number = Date.now(),
     error?: unknown,
   ): Promise<void> {
-    await this.database.updateTable("tasks").set({
-      status,
-      last_phase: lastPhase ?? null,
-      error_json: error === undefined ? null : encodeJson(error),
-      updated_at: updatedAtMs,
-    }).where("id", "=", taskId).executeTakeFirstOrThrow()
+    await this.database.transaction().execute(async (transaction) => {
+      const previous = await transaction.selectFrom("tasks").select(["status", "updated_at"])
+        .where("id", "=", taskId).executeTakeFirstOrThrow()
+      const previouslyActive = isTaskTimingActive(previous.status)
+      const active = isTaskTimingActive(status)
+      // Seal legacy open attempts before a resume can replace their stop timestamp.
+      if (!active || !previouslyActive) {
+        const stopAt = previouslyActive ? updatedAtMs : previous.updated_at
+        await transaction.updateTable("phase_runs").set((eb) => ({
+          status: status === "cancelled" ? "cancelled" : "failed",
+          finished_at: eb.fn<number>("max", [eb.ref("started_at"), eb.val(stopAt)]),
+        })).where("task_id", "=", taskId).where("status", "=", "running")
+          .where("finished_at", "is", null).execute()
+      }
+      await transaction.updateTable("tasks").set({
+        status,
+        last_phase: lastPhase ?? null,
+        error_json: error === undefined ? null : encodeJson(error),
+        updated_at: updatedAtMs,
+      }).where("id", "=", taskId).executeTakeFirstOrThrow()
+    })
   }
 
   public async findContext(contextId: string): Promise<TurnContext | undefined> {
@@ -924,6 +943,13 @@ export class SqliteTurnPersistence implements TurnPersistencePort {
         .select(["id", "chain_id", "token_estimate"])
         .where("origin_phase_run_id", "in", runs.map((run) => run.id))
         .where("hidden_at", "is", null).execute()
+      const task = await transaction.selectFrom("tasks").select(["status", "updated_at"])
+        .where("id", "=", taskId).executeTakeFirstOrThrow()
+      const stopAt = isTaskTimingActive(task.status) ? updatedAtMs : Math.min(updatedAtMs, task.updated_at)
+      await transaction.updateTable("phase_runs").set((eb) => ({
+        finished_at: eb.fn<number>("max", [eb.ref("started_at"), eb.val(stopAt)]),
+      })).where("id", "in", runs.map((run) => run.id)).where("status", "=", "running")
+        .where("finished_at", "is", null).execute()
       await transaction.updateTable("phase_runs").set({ status: "superseded" })
         .where("id", "in", runs.map((run) => run.id)).execute()
       const previousCheckpoint = await transaction.selectFrom("task_checkpoints")
@@ -1283,23 +1309,32 @@ function mapTaskCheckpoint(row: TaskCheckpointRow): TaskCheckpointRecord {
   }
 }
 
+function isTaskTimingActive(status: string): boolean {
+  return status === "running" || status === "waiting_for_model" || status === "waiting_for_read" || status === "committing"
+}
+
 async function summarizeTaskUsage(
   database: Kysely<ProjectDatabase> | Transaction<ProjectDatabase>,
   taskId: string,
   nowMs: number,
 ): Promise<RuntimeBudgetUsage> {
-  const rows = await database.selectFrom("phase_runs").selectAll().where("task_id", "=", taskId).execute()
+  const rows = await database.selectFrom("phase_runs")
+    .innerJoin("tasks", "tasks.id", "phase_runs.task_id")
+    .select(["phase_runs.usage_json", "phase_runs.started_at", "phase_runs.finished_at", "phase_runs.status as phase_status", "tasks.status as task_status", "tasks.updated_at as task_updated_at"])
+    .where("phase_runs.task_id", "=", taskId).execute()
   return rows.reduce<RuntimeBudgetUsage>((total, row) => {
     const usage = decodeJson(row.usage_json) as Record<string, unknown>
     const inputTokens = readNonnegativeMetricNumber(usage.inputTokens)
     const outputTokens = readNonnegativeMetricNumber(usage.outputTokens)
     const explicitCalls = readOptionalNonnegativeMetricNumber(usage.modelCalls)
     const modelCalls = explicitCalls ?? (inputTokens > 0 || outputTokens > 0 ? 1 : 0)
+    const endAt = row.finished_at ?? (row.phase_status !== "running" ? row.started_at
+      : isTaskTimingActive(row.task_status) ? nowMs : Math.min(nowMs, row.task_updated_at))
     return {
       modelCalls: total.modelCalls + modelCalls,
       inputTokens: total.inputTokens + inputTokens,
       outputTokens: total.outputTokens + outputTokens,
-      wallTimeMs: total.wallTimeMs + Math.max(0, (row.finished_at ?? nowMs) - row.started_at),
+      wallTimeMs: total.wallTimeMs + Math.max(0, endAt - row.started_at),
     }
   }, { modelCalls: 0, inputTokens: 0, outputTokens: 0, wallTimeMs: 0 })
 }

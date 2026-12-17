@@ -385,6 +385,38 @@ describe("AI fold context compaction", () => {
     expect(execute.mock.calls[0]?.[1]?.contextMessages).toHaveLength(4)
   })
 
+  it("pins exact revision prose before chunk selection and restores missing legacy bodies once", async () => {
+    const { input, execute, compressContext, onCompacted } = setup()
+    const body = "  第三十二章\r\n正文不可截断。".repeat(500)
+    const stage = { ...request, input: { workflow: "revision", userInput: body } }
+    const appender = new ModelContextAppender()
+    const reminder = message("reminder", "phase_request", "current", 4)
+    const delta = appender.createDelta(stage, stage, [reminder])
+    expect(delta).toMatchObject({ protectedInput: "revision_body", input: { userInput: body } })
+    const pinned = message("body", "phase_request", "current", 1, appender.formatDelta(delta))
+    const legacy = { ...pinned, content: appender.formatDelta({ input: stage.input }) }
+    expect(collectProtectedFoldMessageIds([legacy, reminder], "current").has("body")).toBe(true)
+    expect(collectProtectedFoldMessageIds([legacy, reminder], "next").has("body")).toBe(false)
+    input.options.contextMessages = [pinned, message("history", "phase_request", "current", 2, "历史".repeat(20000)), reminder]
+    execute.mockRejectedValueOnce(new Error("context_length_exceeded"))
+    await executeWithContextCompaction({ ...input, request: stage })
+    expect(execute).toHaveBeenCalledTimes(2)
+    expect(onCompacted.mock.calls[0]?.[0].hiddenMessageIds).toEqual(["history"])
+    for (const [chunk] of compressContext.mock.calls) expect(chunk.texts.join("")).not.toContain("正文不可截断")
+    const sent = execute.mock.calls[1]?.[1]?.contextMessages ?? []
+    expect(sent.filter(m => m.messageId === "body")).toEqual([pinned])
+    expect(appender.createDelta(stage, stage, sent)).not.toHaveProperty("input.userInput")
+  })
+
+  it("does not stop on a previous estimate or resubmit protected-only overflow", async () => {
+    const { input, execute, compressContext } = setup(1_100_000)
+    input.options.contextMessages = [message("only", "phase_request", "current", 1)]
+    execute.mockRejectedValueOnce(new Error("context_length_exceeded"))
+    await expect(executeWithContextCompaction(input)).rejects.toThrow("上下文超限")
+    expect(execute).toHaveBeenCalledTimes(1)
+    expect(compressContext).not.toHaveBeenCalled()
+  })
+
   it("folds and resubmits after a reported context overflow", async () => {
     const { input, execute, onCompacted } = setup()
     execute.mockRejectedValueOnce(new Error("DeepSeek request failed: 400 This model's maximum context length is 1048576 tokens. However, you requested 1056215 tokens (1056215 in the messages, 0 in the completion)."))

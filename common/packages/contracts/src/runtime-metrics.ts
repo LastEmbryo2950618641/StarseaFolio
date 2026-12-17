@@ -41,5 +41,6 @@ export const runtimeMetricsSnapshotSchema = z.object({
   taskId: z.string().min(1),
   capturedAtMs: z.number().int().nonnegative(),
   metrics: z.array(runtimeMetricSchema),
+  contextLedgerAdvisory: z.object({ usedTokens: z.number(), maxTokens: z.number() }).optional(),
 })
 export type RuntimeMetricsSnapshot = z.infer<typeof runtimeMetricsSnapshotSchema>

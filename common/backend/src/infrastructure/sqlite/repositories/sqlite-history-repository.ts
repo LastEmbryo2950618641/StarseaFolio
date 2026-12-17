@@ -794,7 +794,7 @@ export class SqliteHistoryRepository implements HistoryRepository {
     }
 
     const budgetSnapshot = readTaskBudgetWindowSnapshot(checkpoint.budget_windows_json)
-    const cumulativeUsage = await summarizeHistoryTaskUsage(transaction, newTaskId, restoredAtMs)
+    const cumulativeUsage = await summarizeHistoryTaskUsage(transaction, newTaskId)
     await transaction.insertInto("turn_budget_windows").values(budgetSnapshot.map((window) => ({
       task_id: newTaskId,
       project_id: intent.entry.projectId,
@@ -1147,12 +1147,12 @@ function clonePhaseRun(
     context_id: identity.contextId,
     phase: run.phase,
     attempt: run.attempt,
-    status: run.status,
+    status: run.status === "running" ? "superseded" : run.status,
     request_json: encodeJson(clonedRequest),
     result_json: clonedResult,
     usage_json: run.usage_json,
     started_at: run.started_at,
-    finished_at: run.finished_at,
+    finished_at: run.finished_at ?? run.started_at,
   }
 }
 
@@ -1222,7 +1222,6 @@ function readTaskBudgetWindowSnapshot(value: string): readonly SavedBudgetWindow
 async function summarizeHistoryTaskUsage(
   transaction: ProjectTransaction,
   taskId: string,
-  nowMs: number,
 ): Promise<HistoryTaskUsage> {
   const rows = await transaction.selectFrom("phase_runs").select(["usage_json", "started_at", "finished_at"])
     .where("task_id", "=", taskId).execute()
@@ -1235,7 +1234,8 @@ async function summarizeHistoryTaskUsage(
       modelCalls: total.modelCalls + (historyOptionalUsageNumber(usage.modelCalls) ?? (inputTokens > 0 || outputTokens > 0 ? 1 : 0)),
       inputTokens: total.inputTokens + inputTokens,
       outputTokens: total.outputTokens + outputTokens,
-      wallTimeMs: total.wallTimeMs + Math.max(0, (row.finished_at ?? nowMs) - row.started_at),
+      // Restoring a checkpoint does not run any of the copied attempts.
+      wallTimeMs: total.wallTimeMs + Math.max(0, (row.finished_at ?? row.started_at) - row.started_at),
     }
   }, { modelCalls: 0, inputTokens: 0, outputTokens: 0, wallTimeMs: 0 })
 }

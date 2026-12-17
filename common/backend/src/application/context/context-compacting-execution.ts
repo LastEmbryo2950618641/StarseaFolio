@@ -6,6 +6,7 @@ import type {
 } from "../turns/ports/ai-model-port.js"
 import { estimateModelMessageTokens } from "./context-window-manager.js"
 import { renderRuntimePrompt } from "../../core/runtime-prompt.js"
+import { protectedRevisionBody } from "./model-context-appender.js"
 
 export const CONTEXT_FOLD_SUMMARY_PROTOCOL = "context-fold-summary-v1"
 export const CONTEXT_BUDGET_PROTOCOL = "context-budget-v1"
@@ -203,7 +204,7 @@ export function collectProtectedFoldMessageIds(
 
   for (const message of ordered) {
     const protocol = readPhaseInstructionProtocol(message)
-    if (protocol !== undefined && isAlwaysProtectedProtocol(protocol)) {
+    if (protectedRevisionBody(message, currentTurnId) !== undefined || (protocol !== undefined && isAlwaysProtectedProtocol(protocol))) {
       protectedIds.add(message.messageId)
     }
   }
@@ -507,12 +508,17 @@ export async function executeWithContextCompaction(input: {
         windowTokens,
         targetRatio: input.targetRatio,
         ...(input.foldNotice === undefined ? {} : { foldNotice: input.foldNotice }),
-        ...(observedInputTokens === undefined ? {} : { observedInputTokens }),
+        // A provider rejection is authoritative even if it omitted counts or
+        // only reported message tokens excluding the requested completion.
+        ...(reason === "context_length_error"
+          ? { observedInputTokens: Math.max(windowTokens, observedInputTokens ?? 0) }
+          : observedInputTokens === undefined ? {} : { observedInputTokens }),
         ...(input.options.signal === undefined ? {} : { signal: input.options.signal }),
         createMessageId,
       })
-      if (folded.blocked !== undefined) {
-        throw new Error(folded.blocked)
+      // Previous usage is not proof that the current request cannot fit.
+      if (reason === "context_length_error" && folded.blocked !== undefined && folded.foldsApplied === 0) {
+        throw new Error("上下文超限：没有可压缩的历史，当前正文、系统规则和必要资料无法放入模型窗口。请更换更大上下文的模型后继续。")
       }
       if (folded.hiddenMessageIds.length === 0) return false
       const hiddenContents = messages
