@@ -14,7 +14,7 @@ import {
 
 describe("model provider presets", () => {
   it("exposes OpenAI/Anthropic family with OpenAI wire styles", () => {
-    expect(PROTOCOL_FAMILY_OPTIONS.map((item) => item.value)).toEqual(["openai", "anthropic"])
+    expect(PROTOCOL_FAMILY_OPTIONS.map((item) => item.value)).toEqual(["openai", "anthropic", "gemini"])
     expect(OPENAI_WIRE_STYLE_OPTIONS.map((item) => item.value)).toEqual([
       "chat_completions",
       "responses",
@@ -37,8 +37,10 @@ describe("model provider presets", () => {
       "zhipu",
       "openai",
       "anthropic",
+      "gemini",
       "custom",
     ])
+    expect(createProfileFromPreset("gemini")).toMatchObject({ apiProtocol: "gemini_generate_content", baseUrl: "https://generativelanguage.googleapis.com/v1beta" })
     expect(createProfileFromPreset("deepseek")).toMatchObject({
       name: "DeepSeek",
       baseUrl: "https://api.deepseek.com",

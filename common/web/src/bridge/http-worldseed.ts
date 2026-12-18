@@ -60,7 +60,7 @@ type DesktopModelProfile = Readonly<{
   baseUrl: string
   model: string
   credentialRef: string
-  apiProtocol: "openai_chat_completions" | "openai_responses" | "anthropic_messages"
+  apiProtocol: "openai_chat_completions" | "openai_responses" | "anthropic_messages" | "gemini_generate_content"
   contextWindowTokens: number
   maxOutputTokens: number
   apiKey: string
@@ -127,6 +127,7 @@ async function asDesktopProfiles(raw: Readonly<{
       credentialRef,
       apiProtocol: profile.apiProtocol === "openai_responses"
         ? "openai_responses" as const
+        : profile.apiProtocol === "gemini_generate_content" ? "gemini_generate_content" as const
         : profile.apiProtocol === "anthropic_messages"
           ? "anthropic_messages" as const
           : "openai_chat_completions" as const,
@@ -267,6 +268,8 @@ export function installHttpWorldseedBridge(session: WebSession): WorldseedBridge
       try {
         return await rpcData<ModelListResult>(session, "model.list", {
           baseUrl: input.baseUrl,
+          apiProtocol: input.apiProtocol,
+          proxyUrl: input.proxyUrl,
           apiKey: await resolveApiKey(session, input.credentialRef, input.apiKey),
         })
       } catch (error) {

@@ -125,6 +125,7 @@ type ModelQuickProfile = Readonly<{
   model: string
   baseUrl: string
   credentialRef: string
+  apiProtocol?: import("../settings/model-provider-presets.js").ModelApiProtocol
   apiKey: string
   hasApiKey: boolean
   reasoningEffort: ReasoningEffort
@@ -971,6 +972,7 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
     const timeout = window.setTimeout(() => {
       void listModelCatalog({
         baseUrl: (activeProfile.baseUrl ?? "").trim(),
+        apiProtocol: activeProfile.apiProtocol,
         credentialRef: activeProfile.credentialRef,
         apiKey: (activeProfile.apiKey ?? "").trim(),
       }).then((result) => {

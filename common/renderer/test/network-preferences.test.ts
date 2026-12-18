@@ -3,8 +3,19 @@
 import {
   DEFAULT_NETWORK_SETTINGS,
   loadNetworkPreferences,
+  modelProxyOptions,
   saveNetworkPreferences,
 } from "../src/features/settings/network-preferences.js"
+
+it("keeps the address while disabled and applies only enabled proxies", () => {
+  expect(modelProxyOptions()).toEqual({})
+  const proxyUrl = "http://127.0.0.1:7890"
+  saveNetworkPreferences({ ...DEFAULT_NETWORK_SETTINGS, proxyUrl, proxyEnabled: true })
+  expect(modelProxyOptions()).toEqual({ proxyUrl })
+  saveNetworkPreferences({ ...loadNetworkPreferences(), proxyEnabled: false })
+  expect(modelProxyOptions()).toEqual({})
+  expect(loadNetworkPreferences().proxyUrl).toBe(proxyUrl)
+})
 
 const STORAGE_KEY = "worldseed.networkPreferences.v1"
 

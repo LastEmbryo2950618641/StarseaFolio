@@ -1,6 +1,7 @@
 import OpenAI from "openai"
 import { createHash } from "node:crypto"
-import { ProxyAgent } from "undici"
+import { createGeminiClient } from "../gemini-client.js"
+import { projectProxyFetch } from "../pi-author-model.js"
 
 import {
   PROTOCOL_VERSION,
@@ -1068,14 +1069,15 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     if (apiKey.trim().length === 0) {
       throw new DeepSeekModelError("configuration", "DeepSeek API key is empty")
     }
-    const dispatcher = this.config.proxyUrl === undefined ? undefined : new ProxyAgent(this.config.proxyUrl)
+    const proxyFetch = this.config.proxyUrl ? projectProxyFetch(this.config.proxyUrl) : undefined
+    if (this.config.apiProtocol === "gemini_generate_content") return createGeminiClient(this.config, apiKey, proxyFetch)
     const clientOptions = {
       apiKey,
       baseURL: this.config.baseUrl,
       timeout: this.config.timeoutMs,
       maxRetries: 0,
       defaultHeaders: { "User-Agent": OPENAI_COMPATIBLE_USER_AGENT },
-      ...(dispatcher === undefined ? {} : { fetchOptions: { dispatcher } }),
+      ...(proxyFetch ? { fetch: proxyFetch } : {}),
     } as unknown as ConstructorParameters<typeof OpenAI>[0]
     const client = new OpenAI(clientOptions)
     return {

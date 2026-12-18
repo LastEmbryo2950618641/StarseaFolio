@@ -4,7 +4,7 @@ export type ModelProfile = Readonly<{
   baseUrl: string
   model: string
   credentialRef: string
-  apiProtocol: "openai_chat_completions" | "openai_responses" | "anthropic_messages"
+  apiProtocol: "openai_chat_completions" | "openai_responses" | "anthropic_messages" | "gemini_generate_content"
   contextWindowTokens: number
   maxOutputTokens: number
   apiKey: string
@@ -18,10 +18,10 @@ export type ModelProfile = Readonly<{
 }>
 
 export type ModelApiProtocol = ModelProfile["apiProtocol"]
-export type ModelProtocolFamily = "openai" | "anthropic"
+export type ModelProtocolFamily = "openai" | "gemini" | "anthropic"
 export type OpenAIWireStyle = "chat_completions" | "responses"
 
-export type ModelProviderPresetId = "deepseek" | "zhipu" | "openai" | "anthropic" | "custom"
+export type ModelProviderPresetId = "deepseek" | "zhipu" | "openai" | "gemini" | "anthropic" | "custom"
 
 export type ModelProviderPreset = Readonly<{
   id: ModelProviderPresetId
@@ -121,6 +121,25 @@ export const MODEL_PROVIDER_PRESETS: readonly ModelProviderPreset[] = [
     highlights: ["Anthropic Messages", "Extended Thinking 可选", "JSON Mode 默认开启"],
   },
   {
+    id: "gemini",
+    name: "Google Gemini",
+    description: "Google 官方 Gemini API；支持自动拉取模型列表",
+    defaults: {
+      name: "Gemini",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      model: "",
+      apiProtocol: "gemini_generate_content",
+      contextWindowTokens: 1_000_000,
+      maxOutputTokens: 32_768,
+      thinkingModeEnabled: true,
+      reasoningEffort: "medium",
+      jsonModeEnabled: true,
+      disableResponseStorage: true,
+      serviceTier: "auto",
+    },
+    highlights: ["Gemini 原生协议", "x-goog-api-key", "JSON Mode 默认开启"],
+  },
+  {
     id: "custom",
     name: "自定义",
     description: "任意兼容服务；填好 Key 与地址即可，可改 OpenAI / Anthropic",
@@ -142,7 +161,7 @@ export const MODEL_PROVIDER_PRESETS: readonly ModelProviderPreset[] = [
 ]
 
 export function createProfileFromPreset(presetId: ModelProviderPresetId): ModelProfile {
-  const preset = MODEL_PROVIDER_PRESETS.find((item) => item.id === presetId) ?? MODEL_PROVIDER_PRESETS[4]!
+  const preset = MODEL_PROVIDER_PRESETS.find((item) => item.id === presetId) ?? MODEL_PROVIDER_PRESETS.find((item) => item.id === "custom")!
   return {
     id: crypto.randomUUID(),
     credentialRef: `model-profile:${crypto.randomUUID()}`,
@@ -153,6 +172,7 @@ export function createProfileFromPreset(presetId: ModelProviderPresetId): ModelP
 }
 
 export function protocolFamilyOf(protocol: ModelApiProtocol): ModelProtocolFamily {
+  if (protocol === "gemini_generate_content") return "gemini"
   return protocol === "anthropic_messages" ? "anthropic" : "openai"
 }
 
@@ -164,6 +184,7 @@ export function apiProtocolFromFamily(
   family: ModelProtocolFamily,
   wireStyle: OpenAIWireStyle = "chat_completions",
 ): ModelApiProtocol {
+  if (family === "gemini") return "gemini_generate_content"
   if (family === "anthropic") return "anthropic_messages"
   return wireStyle === "responses" ? "openai_responses" : "openai_chat_completions"
 }
@@ -179,6 +200,7 @@ export const PROTOCOL_FAMILY_OPTIONS = [
     label: "Anthropic",
     hint: "Claude Messages API",
   },
+  { value: "gemini", label: "Google Gemini", hint: "GenerateContent · x-goog-api-key" },
 ] as const
 
 export const OPENAI_WIRE_STYLE_OPTIONS = [

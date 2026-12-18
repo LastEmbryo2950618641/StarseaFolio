@@ -1,6 +1,7 @@
 import { modelListResultSchema, type ModelListPayload, type ModelListResult } from "@starseafolio/contracts"
 
 import type { ModelCatalogPort } from "../../../application/index.js"
+import { projectProxyFetch } from "../pi-author-model.js"
 import { DeepSeekModelError } from "./deepseek-model-adapter.js"
 
 export type ModelCatalogRequest = typeof fetch
@@ -15,11 +16,13 @@ export class DeepSeekModelCatalogAdapter implements ModelCatalogPort {
     const endpoint = createModelsEndpoint(input.baseUrl)
     let response: Response
     try {
-      response = await this.request(endpoint, {
+      const request = input.proxyUrl ? projectProxyFetch(input.proxyUrl) : this.request
+      if (input.apiProtocol === "gemini_generate_content") endpoint.searchParams.set("pageSize", "1000")
+      response = await request(endpoint, {
         method: "GET",
         headers: {
           Accept: "application/json",
-          Authorization: `Bearer ${input.apiKey}`,
+          ...(input.apiProtocol === "gemini_generate_content" ? { "x-goog-api-key": input.apiKey } : { Authorization: `Bearer ${input.apiKey}` }),
         },
         redirect: "error",
         signal: AbortSignal.timeout(this.timeoutMs),
@@ -38,6 +41,13 @@ export class DeepSeekModelCatalogAdapter implements ModelCatalogPort {
       raw = await response.json()
     } catch (error) {
       throw new DeepSeekModelError("response", `DeepSeek returned an invalid model list: ${formatError(error)}`)
+    }
+    if (input.apiProtocol === "gemini_generate_content") {
+      const entries = asRecord(raw).models
+      if (!Array.isArray(entries)) throw new DeepSeekModelError("response", "Gemini 模型列表格式无效")
+      raw = { data: entries.map(asRecord).filter(item => typeof item.name === "string" &&
+        (!Array.isArray(item.supportedGenerationMethods) || item.supportedGenerationMethods.includes("generateContent")))
+        .map(item => ({ id: String(item.name).replace(/^models\//, ""), owned_by: "Google" })) }
     }
     const models = readModels(raw)
     return modelListResultSchema.parse({ models })

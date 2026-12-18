@@ -26,6 +26,7 @@ export const modelApiProtocolSchema = z.enum([
   "openai_chat_completions",
   "openai_responses",
   "anthropic_messages",
+  "gemini_generate_content",
 ])
 export const modelReasoningEffortSchema = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
 export const deepSeekReasoningEffortSchema = modelReasoningEffortSchema
@@ -56,7 +57,14 @@ export const jsonModeParametersSchema = z.string().trim().max(16_384).refine((te
   try { parseJsonModeParameters(text); return true } catch { return false }
 }, "无效的 JSON 响应参数")
 
+export const modelProxyUrlSchema = z.url().refine((value) => {
+  if (!URL.canParse(value)) return false
+  const url = new URL(value)
+  return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password && url.pathname === "/" && !url.search && !url.hash
+}, "请输入不含账号、密码和路径的 HTTP(S) 代理地址")
+
 export const modelSelectionSchema = z.object({
+  proxyUrl: modelProxyUrlSchema.optional(),
   baseUrl: z.url(),
   model: z.string().trim().min(1).max(200),
   credentialRef: z.string().trim().min(1).max(300),
@@ -771,12 +779,16 @@ export type SynopsisStagingPromoteRejectPayload = z.infer<typeof synopsisStaging
 
 export const modelListPayloadSchema = z.object({
   baseUrl: z.url(),
+  apiProtocol: modelApiProtocolSchema.optional(),
+  proxyUrl: modelProxyUrlSchema.optional(),
   apiKey: z.string().trim().min(1).max(4096),
 })
 export type ModelListPayload = z.infer<typeof modelListPayloadSchema>
 
 export const modelCatalogRequestSchema = z.object({
   baseUrl: z.url(),
+  apiProtocol: modelApiProtocolSchema.optional(),
+  proxyUrl: modelProxyUrlSchema.optional(),
   credentialRef: z.string().trim().min(1).max(300),
   apiKey: z.string().max(4096).optional(),
 })

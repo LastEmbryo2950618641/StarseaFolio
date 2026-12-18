@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useRef, useState } from "react"
 
 import {
   defaultNetworkSettings,
@@ -22,34 +22,31 @@ export function loadNetworkPreferences(): NetworkSettings {
   }
 }
 
+export const DEFAULT_PROXY_URL = "http://127.0.0.1:7897"
+
 export function saveNetworkPreferences(settings: NetworkSettings): NetworkSettings {
   const next = parseNetworkSettings(settings)
-  try {
-    globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(next))
-  } catch {
-    // Ignore quota / private-mode write failures; in-memory value still applies this session.
-  }
+  globalThis.localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
   return next
 }
 
-export function useNetworkPreferences(): readonly [
-  NetworkSettings,
-  (patch: Partial<NetworkSettings>) => NetworkSettings,
-] {
-  const [preferences, setPreferences] = useState<NetworkSettings>(() => loadNetworkPreferences())
+export function modelProxyOptions(settings = loadNetworkPreferences()): { proxyUrl?: string } {
+  return settings.proxyEnabled ? { proxyUrl: settings.proxyUrl ?? DEFAULT_PROXY_URL } : {}
+}
 
-  useEffect(() => {
-    saveNetworkPreferences(preferences)
-  }, [preferences])
-
-  const update = (patch: Partial<NetworkSettings>): NetworkSettings => {
-    let next = preferences
-    setPreferences((current) => {
-      next = parseNetworkSettings({ ...current, ...patch })
-      return next
-    })
-    return next
+export function useNetworkPreferences() {
+  const [preferences, setPreferences] = useState(loadNetworkPreferences)
+  const current = useRef(preferences)
+  const update = (patch: Partial<NetworkSettings>): "saved" | "unchanged" | "failed" => {
+    const next = parseNetworkSettings({ ...current.current, ...patch })
+    if (JSON.stringify(next) === JSON.stringify(current.current)) return "unchanged"
+    try {
+      current.current = saveNetworkPreferences(next)
+      setPreferences(current.current)
+      return "saved"
+    } catch {
+      return "failed"
+    }
   }
-
-  return [preferences, update]
+  return [preferences, update] as const
 }

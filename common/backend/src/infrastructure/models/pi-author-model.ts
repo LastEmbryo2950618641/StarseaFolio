@@ -6,7 +6,7 @@ import type { AuthorModelBinding } from "../../application/turns/ports/ai-model-
 import { streamWithinOutputCeiling } from "./output-cap-stream.js"
 
 /** Bridge the bundled proxy to Node/Electron's built-in fetch without setting a process-wide proxy. */
-function projectProxyFetch(proxyUrl: string): typeof globalThis.fetch {
+export function projectProxyFetch(proxyUrl: string): typeof globalThis.fetch {
   return async (input, init) => {
     const dispatcher = new Dispatcher1Wrapper(new ProxyAgent(proxyUrl))
     try {
@@ -21,14 +21,14 @@ function projectProxyFetch(proxyUrl: string): typeof globalThis.fetch {
 
 /** Use Pi's provider implementations, not the phase/artifact adapter. No secrets enter the transcript. */
 export function bindPiAuthorModel(config: DeepSeekRuntimeConfig, getKey: () => Promise<string>): AuthorModelBinding {
-  const api = ({ openai_chat_completions: "openai-completions", openai_responses: "openai-responses", anthropic_messages: "anthropic-messages" } as const)[config.apiProtocol]
+  const api = ({ openai_chat_completions: "openai-completions", openai_responses: "openai-responses", gemini_generate_content: "google-generative-ai", anthropic_messages: "anthropic-messages" } as const)[config.apiProtocol]
   const endpoint = new URL(config.baseUrl)
   const deepseek = endpoint.hostname === "api.deepseek.com"
   const thinkingLevel = config.thinkingModeEnabled && config.reasoningEffort !== "none" ? config.reasoningEffort : "off"
   const proxyFetch = config.proxyUrl ? projectProxyFetch(config.proxyUrl) : undefined
   const model: AuthorModelBinding["model"] = {
     id: config.model, name: config.model, api, baseUrl: config.baseUrl,
-    provider: deepseek ? "deepseek" : api === "anthropic-messages" ? "anthropic" : "openai",
+    provider: api === "google-generative-ai" ? "google" : deepseek ? "deepseek" : api === "anthropic-messages" ? "anthropic" : "openai",
     // DeepSeek accepts an explicit off setting on both OpenAI protocols. Pi emits it for reasoning-capable models.
     reasoning: (deepseek && api !== "anthropic-messages") || config.thinkingModeEnabled, contextWindow: config.contextWindowTokens,
     maxTokens: config.maxOutputTokens,
@@ -67,6 +67,15 @@ export function bindPiAuthorModel(config: DeepSeekRuntimeConfig, getKey: () => P
             const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-responses")
             return maxTokens => streamSimple(selected as Model<typeof api>, context, { ...transport, maxTokens })
           }
+          case "google-generative-ai": {
+            const { streamSimple } = await import("@earendil-works/pi-ai/api/google-generative-ai")
+            return maxTokens => streamSimple(selected as Model<typeof api>, context, { ...transport, maxTokens,
+              onPayload: payload => {
+                const params = payload as { config?: { tools?: unknown[]; toolConfig?: unknown } }
+                if (requireTool && params.config?.tools?.length) params.config.toolConfig = { functionCallingConfig: { mode: "ANY" } }
+                return payload
+              } })
+          }
           case "anthropic-messages": {
             const { streamSimple } = await import("@earendil-works/pi-ai/api/anthropic-messages")
             return maxTokens => streamSimple(selected as Model<typeof api>, context, { ...transport, maxTokens })
@@ -79,7 +88,7 @@ export function bindPiAuthorModel(config: DeepSeekRuntimeConfig, getKey: () => P
         `${api}|${config.baseUrl}|${config.model}`)
     }, undefined, options?.signal)
   // Anthropic and DeepSeek Chat Completions restrict required tool choice in thinking mode.
-  const supportsRequiredTool = thinkingLevel === "off" || api === "openai-responses" || (api === "openai-completions" && !deepseek)
+  const supportsRequiredTool = api === "google-generative-ai" || thinkingLevel === "off" || api === "openai-responses" || (api === "openai-completions" && !deepseek)
   return { model, thinkingLevel, streamFn: stream(false),
     ...(supportsRequiredTool ? { streamWithRequiredTool: stream(true) } : {}),
   }

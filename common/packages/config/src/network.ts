@@ -6,6 +6,8 @@ export const networkSettingsSchema = z.object({
   requestTimeoutMs: z.number().int().positive().max(7_200_000),
   /** Total transport attempts including the first try. */
   maxAttempts: z.number().int().min(1).max(10),
+  proxyEnabled: z.boolean().optional(),
+  proxyUrl: z.string().trim().optional(),
 })
 export type NetworkSettings = z.infer<typeof networkSettingsSchema>
 

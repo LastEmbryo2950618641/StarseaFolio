@@ -1,3 +1,4 @@
+import { projectProxyFetch } from "../pi-author-model.js"
 import type { DeepSeekRuntimeConfig } from "@starseafolio/config"
 
 import type {
@@ -79,7 +80,7 @@ export class AnthropicMessagesModelAdapter implements AIModelPort {
     const client = createAnthropicMessagesClient({
       baseUrl: config.baseUrl,
       getApiKey: () => secrets.getSecret(config.apiKeyRef),
-      ...(fetchImpl === undefined ? {} : { fetchImpl }),
+      ...(fetchImpl ? { fetchImpl } : config.proxyUrl ? { fetchImpl: projectProxyFetch(config.proxyUrl) } : {}),
       timeoutMs: config.timeoutMs,
     })
     this.inner = new DeepSeekAiModelAdapter(config, secrets, prompts, client)

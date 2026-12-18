@@ -18,7 +18,8 @@ export type DeepSeekModelSelection = Readonly<{
   baseUrl: string
   model: string
   apiKey: string
-  apiProtocol?: "openai_chat_completions" | "openai_responses" | "anthropic_messages"
+  apiProtocol?: "openai_chat_completions" | "openai_responses" | "anthropic_messages" | "gemini_generate_content"
+  proxyUrl?: string
   contextWindowTokens: number
   maxOutputTokens?: number
   thinkingModeEnabled?: boolean
@@ -84,6 +85,7 @@ export function createModelFromSelection(
     ...(selection.jsonModeParameters === undefined ? {} : { jsonModeParameters: selection.jsonModeParameters }),
     disableResponseStorage: selection.disableResponseStorage ?? defaultDeepSeekRuntimeConfig.disableResponseStorage,
     serviceTier: selection.serviceTier ?? defaultDeepSeekRuntimeConfig.serviceTier,
+    proxyUrl: selection.proxyUrl,
     timeoutMs: selection.timeoutMs ?? defaultDeepSeekRuntimeConfig.timeoutMs,
     maxAttempts: selection.maxAttempts ?? defaultDeepSeekRuntimeConfig.maxAttempts,
   })

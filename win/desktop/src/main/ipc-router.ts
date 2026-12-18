@@ -511,7 +511,7 @@ async function listModels(backend: BackendProcess, vault: FileCredentialVault, r
   const input = modelCatalogRequestSchema.parse(rawInput)
   const apiKey = input.apiKey?.trim().length === 0 || input.apiKey === undefined ? await vault.get(input.credentialRef) : input.apiKey
   if (apiKey === undefined || apiKey.trim().length === 0) throw new Error("DeepSeek API Key is not configured")
-  return invokeData(backend, "model.list", { baseUrl: input.baseUrl, apiKey })
+  return invokeData(backend, "model.list", { baseUrl: input.baseUrl, apiKey, apiProtocol: input.apiProtocol, proxyUrl: input.proxyUrl })
 }
 
 async function resolveRequest(request: ClientRequest, vault: FileCredentialVault): Promise<ClientRequest> {

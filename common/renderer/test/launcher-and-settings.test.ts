@@ -190,6 +190,7 @@ describe("ModelConfigurationDialog", () => {
       "zhipu",
       "openai",
       "anthropic",
+      "gemini",
       "custom",
     ])
     expect(createProfileFromPreset("deepseek")).toMatchObject({
@@ -240,6 +241,6 @@ describe("ModelConfigurationDialog", () => {
     expect(isOfficialDeepSeekEndpoint("https://example.com")).toBe(false)
     expect(hasValidBaseUrl("https://api.deepseek.com")).toBe(true)
     expect(hasValidBaseUrl("http://api.deepseek.com")).toBe(false)
-    expect(catalogSignature(profiles[0]!)).toBe("https://api.deepseek.com\u0000model-profile:deepseek-chat")
+    expect(catalogSignature(profiles[0]!)).toBe("openai_chat_completions\u0000https://api.deepseek.com\u0000model-profile:deepseek-chat")
   })
 })

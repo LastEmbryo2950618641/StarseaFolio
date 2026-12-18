@@ -2096,6 +2096,7 @@ function toDeepSeekModelSelection(selection: ModelSelection): import("../infrast
     disableResponseStorage: selection.disableResponseStorage,
     serviceTier: selection.serviceTier,
     ...(selection.timeoutMs === undefined ? {} : { timeoutMs: selection.timeoutMs }),
+    ...(selection.proxyUrl ? { proxyUrl: selection.proxyUrl } : {}),
     ...(selection.maxAttempts === undefined ? {} : { maxAttempts: selection.maxAttempts }),
   }
 }

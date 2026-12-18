@@ -112,7 +112,7 @@ import { BackendWaitTimeoutDialog } from "../features/status/BackendWaitTimeoutD
 import { RightRail, summarizeSynopsisStreamTokenMetrics, summarizeSynopsisUsageTokenMetrics, type TaskTokenMetrics } from "../features/status/RightRail.js"
 import { RightPanelViewport } from "../features/status/RightPanelViewport.js"
 import { type ModelProfile } from "../features/settings/ModelConfigurationDialog.js"
-import { loadNetworkPreferences } from "../features/settings/network-preferences.js"
+import { loadNetworkPreferences, modelProxyOptions } from "../features/settings/network-preferences.js"
 import { AppUpdateDialog } from "../features/settings/AppUpdateDialog.js"
 import { AppDialogsHost } from "../features/settings/AppDialogsHost.js"
 import { WorkbenchPages } from "../features/settings/WorkbenchPages.js"
@@ -4103,6 +4103,7 @@ function modelSelection(profile: ModelProfile) {
     serviceTier: profile.serviceTier,
     timeoutMs: network.requestTimeoutMs,
     maxAttempts: network.maxAttempts,
+    ...modelProxyOptions(network),
   }
 }
 

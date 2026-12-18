@@ -73,6 +73,7 @@ export function ModelConfigurationDialog({ profiles, activeProfileId, onClose, o
     }))
     try {
       const result = await listModelCatalog({
+        apiProtocol: profile.apiProtocol,
         baseUrl: profile.baseUrl.trim(),
         credentialRef: profile.credentialRef,
         apiKey: profile.apiKey.trim(),
@@ -347,7 +348,9 @@ export function ModelConfigurationDialog({ profiles, activeProfileId, onClose, o
                 <small className="model-field-hint">{OPENAI_WIRE_STYLE_OPTIONS.find((option) => option.value === openAIWireStyleOf(selectedProfile.apiProtocol))?.hint}</small>
               </label>
             ) : (
-              <p className="model-field-hint" data-testid="model-anthropic-wire-note">Anthropic 固定使用 Messages API</p>
+              selectedProfile.apiProtocol === "gemini_generate_content"
+                ? <p className="model-field-hint">Gemini 原生接口 · x-goog-api-key 鉴权</p>
+                : <p className="model-field-hint" data-testid="model-anthropic-wire-note">Anthropic 固定使用 Messages API</p>
             )}
             <label className="model-field">
               <span>Base URL<small>模型服务的 API 根地址</small></span>
@@ -429,7 +432,7 @@ export function ModelConfigurationDialog({ profiles, activeProfileId, onClose, o
               <span>JSON Mode<small>仅应用于结构化输出；业务 Schema 和图引用始终在本地校验</small></span>
               <button className={`model-toggle ${selectedProfile.jsonModeEnabled ? "enabled" : ""}`} type="button" role="switch" aria-checked={selectedProfile.jsonModeEnabled} onClick={() => { updateSelected({ jsonModeEnabled: !selectedProfile.jsonModeEnabled }); }}><i /><strong>{selectedProfile.jsonModeEnabled ? "已开启" : "已关闭"}</strong></button>
             </div>
-            <label className="model-field">
+            <label className="model-field" hidden={selectedProfile.apiProtocol === "gemini_generate_content"} style={selectedProfile.apiProtocol === "gemini_generate_content" ? { display: "none" } : undefined}>
               <span>JSON Mode 请求参数<small>填写要发送的 JSON 键和值。留空恢复当前协议默认；$phaseSchema 由程序按任务填入。</small></span>
               <textarea className="model-enum-select" rows={3} spellCheck={false} maxLength={16384}
                 disabled={!selectedProfile.jsonModeEnabled}
@@ -516,5 +519,5 @@ export function hasValidBaseUrl(baseUrl: string): boolean {
 }
 
 export function catalogSignature(profile: ModelProfile): string {
-  return `${profile.baseUrl.trim()}\u0000${profile.apiKey.trim() || profile.credentialRef}`
+  return `${profile.apiProtocol}\u0000${profile.baseUrl.trim()}\u0000${profile.apiKey.trim() || profile.credentialRef}`
 }

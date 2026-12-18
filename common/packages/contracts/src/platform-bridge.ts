@@ -87,7 +87,7 @@ export type WorldseedBridge = Readonly<{
   saveModelProfiles(input: { profiles: readonly DesktopModelProfile[]; activeProfileId: string }): Promise<DesktopModelProfiles>
   /** Reveal a stored API key for UI display only; never write profiles with this value unless the user edits. */
   getModelCredential(credentialRef: string): Promise<string | undefined>
-  listModels(input: { baseUrl: string; apiKey?: string; credentialRef: string }): Promise<ModelListResult>
+  listModels(input: import("./backend-payloads.js").ModelCatalogRequest): Promise<ModelListResult>
   readAppSettings(): Promise<AppSettingsReadResult>
   saveAppSettings(input: AppSettings): Promise<AppSettingsReadResult>
   addWorkDirectory(directoryPath: string): Promise<AppSettingsReadResult>

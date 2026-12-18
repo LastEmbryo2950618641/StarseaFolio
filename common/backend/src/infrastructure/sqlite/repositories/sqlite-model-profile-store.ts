@@ -96,6 +96,7 @@ function mapProfile(row: RegistryDatabase["model_profiles"]): ModelProfile {
     credentialRef: row.credential_ref,
     apiProtocol: row.api_protocol === "openai_responses"
       ? "openai_responses"
+      : row.api_protocol === "gemini_generate_content" ? "gemini_generate_content"
       : row.api_protocol === "anthropic_messages"
         ? "anthropic_messages"
         : "openai_chat_completions",

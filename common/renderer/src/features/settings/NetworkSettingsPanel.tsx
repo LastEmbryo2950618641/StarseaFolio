@@ -1,16 +1,37 @@
+import { useEffect, useRef, useState } from "react"
+import { createPortal } from "react-dom"
+import { modelProxyUrlSchema } from "@starseafolio/contracts"
 import { Globe } from "lucide-react"
 
 import {
   DEFAULT_NETWORK_SETTINGS,
+  DEFAULT_PROXY_URL,
   useNetworkPreferences,
 } from "./network-preferences.js"
 
 export function NetworkSettingsPanel(): React.JSX.Element {
-  const [preferences, update] = useNetworkPreferences()
+  const [preferences, persist] = useNetworkPreferences()
+  const [address, setAddress] = useState(preferences.proxyUrl ?? DEFAULT_PROXY_URL)
+  const [notice, setNotice] = useState<"saved" | "failed" | null>(null)
+  const timer = useRef<number | undefined>(undefined)
+  useEffect(() => () => window.clearTimeout(timer.current), [])
+  function update(patch: Partial<typeof preferences>) {
+    const result = persist(patch)
+    if (result === "unchanged") return
+    window.clearTimeout(timer.current)
+    setNotice(result)
+    timer.current = window.setTimeout(() => setNotice(null), result === "saved" ? 2000 : 4000)
+  }
+  const valid = modelProxyUrlSchema.safeParse(address.trim()).success
   const timeoutMinutes = Math.max(1, Math.round(preferences.requestTimeoutMs / 60_000))
   const retryCount = Math.max(0, preferences.maxAttempts - 1)
 
   return <section className="settings-page" data-testid="network-settings-panel">
+    {notice && createPortal(<div role={notice === "saved" ? "status" : "alert"} style={{
+      position: "fixed", top: "max(12px, env(safe-area-inset-top))", left: "50%", transform: "translateX(-50%)",
+      zIndex: 2147483647, pointerEvents: "none", borderRadius: 10, padding: "9px 22px", fontSize: 14,
+      background: notice === "saved" ? "#205746" : "#902f38", color: "white", boxShadow: "0 4px 16px #0003",
+    }}>{notice === "saved" ? "配置已更改" : "配置保存失败，请重试"}</div>, document.body)}
     <header>
       <span><Globe size={18} /></span>
       <div>
@@ -61,6 +82,28 @@ export function NetworkSettingsPanel(): React.JSX.Element {
           <em>次</em>
         </span>
       </label>
+      <label className="settings-field-row">
+        <span><strong>启用本地代理</strong><small>仅用于模型列表和模型请求。Android 上的 127.0.0.1 指手机本机。</small></span>
+        <input type="checkbox" role="switch" aria-label="启用本地代理" checked={!!preferences.proxyEnabled}
+          disabled={!valid && !preferences.proxyEnabled}
+          onChange={(event) => update({ proxyEnabled: event.target.checked, ...(valid ? { proxyUrl: address.trim() } : {}) })} />
+      </label>
+      <label className="settings-field-row">
+        <span><strong>网络代理地址</strong><small>支持 HTTP / HTTPS，关闭代理后保留地址。可在模型配置中测试连接。</small></span>
+        <span className="settings-number-input"><input type="url" aria-label="网络代理地址" spellCheck={false}
+          value={address} aria-invalid={!valid} placeholder={DEFAULT_PROXY_URL}
+          onChange={(event) => setAddress(event.target.value)}
+          onBlur={(event) => {
+            if (event.relatedTarget?.id !== "reset-network-proxy" && valid && address.trim() !== (preferences.proxyUrl ?? DEFAULT_PROXY_URL)) update({ proxyUrl: address.trim() })
+          }}
+          onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur() }} /></span>
+        {!valid && <small role="alert">请输入有效的 HTTP(S) 地址，不含账号、密码和路径。当前改动未保存。</small>}
+      </label>
+      <button type="button" id="reset-network-proxy" style={{ justifySelf: "start", alignSelf: "flex-start" }}
+        onClick={() => {
+          setAddress(DEFAULT_PROXY_URL)
+          if (preferences.proxyUrl && preferences.proxyUrl !== DEFAULT_PROXY_URL) update({ proxyUrl: DEFAULT_PROXY_URL })
+        }}>恢复默认地址（7897）</button>
     </div>
   </section>
 }

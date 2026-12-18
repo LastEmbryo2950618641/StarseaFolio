@@ -1,3 +1,4 @@
+import { modelProxyOptions } from "../features/settings/network-preferences.js"
 import {
   PROTOCOL_VERSION,
   type ChapterRevisionReadResult,
@@ -558,10 +559,11 @@ export async function getModelCredential(credentialRef: string): Promise<string 
   return undefined
 }
 
-export async function listModelCatalog(input: { baseUrl: string; credentialRef: string; apiKey?: string }): Promise<ModelListResult> {
+export async function listModelCatalog(request: import("@starseafolio/contracts").ModelCatalogRequest): Promise<ModelListResult> {
+  const input = { ...request, ...modelProxyOptions() }
   const bridge = getStarseaFolioBridge()
   if (bridge !== undefined) return bridge.listModels(input)
-  return invokeBackend<ModelListResult>("model.list", { baseUrl: input.baseUrl, apiKey: input.apiKey?.trim() || "browser-demo" })
+  return invokeBackend<ModelListResult>("model.list", { baseUrl: input.baseUrl, apiProtocol: input.apiProtocol, proxyUrl: input.proxyUrl, apiKey: input.apiKey?.trim() || "browser-demo" })
 }
 
 export let browserDemoProject: OpenProject | undefined = getStarseaFolioBridge() === undefined ? {
