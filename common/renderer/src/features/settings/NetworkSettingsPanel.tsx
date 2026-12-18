@@ -82,11 +82,14 @@ export function NetworkSettingsPanel(): React.JSX.Element {
           <em>次</em>
         </span>
       </label>
-      <label className="settings-field-row">
+      <label className="settings-field-row network-proxy-row">
         <span><strong>启用本地代理</strong><small>仅用于模型列表和模型请求。Android 上的 127.0.0.1 指手机本机。</small></span>
-        <input type="checkbox" role="switch" aria-label="启用本地代理" checked={!!preferences.proxyEnabled}
+        <button type="button" className={`model-toggle${preferences.proxyEnabled ? " enabled" : ""}`}
+          role="switch" aria-label="启用本地代理" aria-checked={!!preferences.proxyEnabled}
           disabled={!valid && !preferences.proxyEnabled}
-          onChange={(event) => update({ proxyEnabled: event.target.checked, ...(valid ? { proxyUrl: address.trim() } : {}) })} />
+          onClick={() => update({ proxyEnabled: !preferences.proxyEnabled, ...(valid ? { proxyUrl: address.trim() } : {}) })}>
+          <i aria-hidden="true" /><strong>{preferences.proxyEnabled ? "已开启" : "已关闭"}</strong>
+        </button>
       </label>
       <label className="settings-field-row">
         <span><strong>网络代理地址</strong><small>支持 HTTP / HTTPS，关闭代理后保留地址。可在模型配置中测试连接。</small></span>
@@ -99,7 +102,7 @@ export function NetworkSettingsPanel(): React.JSX.Element {
           onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur() }} /></span>
         {!valid && <small role="alert">请输入有效的 HTTP(S) 地址，不含账号、密码和路径。当前改动未保存。</small>}
       </label>
-      <button type="button" id="reset-network-proxy" style={{ justifySelf: "start", alignSelf: "flex-start" }}
+      <button type="button" id="reset-network-proxy" className="secondary-command network-proxy-reset"
         onClick={() => {
           setAddress(DEFAULT_PROXY_URL)
           if (preferences.proxyUrl && preferences.proxyUrl !== DEFAULT_PROXY_URL) update({ proxyUrl: DEFAULT_PROXY_URL })

@@ -9867,6 +9867,14 @@ textarea::placeholder {
 .settings-drilldown .settings-segmented button { min-height: 40px; padding: 8px; white-space: normal; overflow-wrap: anywhere; font-size: 13px; }
 .settings-drilldown .settings-number-input { height: 40px; }
 .settings-drilldown .settings-number-input input { width: 100%; font-size: 14px; }
+.settings-field-row.network-proxy-row { grid-template-columns: minmax(0, 1fr) auto; cursor: pointer; }
+.network-proxy-row .model-toggle { justify-content: center; padding: 0 8px; min-height: 38px; }
+.network-proxy-row .model-toggle strong { color: inherit; font-size: 12px; }
+.network-proxy-row .model-toggle:disabled { opacity: .55; cursor: not-allowed; }
+.network-proxy-reset.secondary-command { justify-self: start; min-height: 38px; white-space: nowrap; }
+@media (pointer: coarse) {
+  .network-proxy-row .model-toggle, .network-proxy-reset.secondary-command { min-height: 44px; }
+}
 .settings-drilldown .settings-model-summary { grid-template-columns: 34px minmax(0, 1fr); }
 .settings-drilldown .settings-model-summary > button { grid-column: 1 / -1; }
 .settings-drilldown .model-field { grid-template-columns: minmax(0, 1fr); gap: 8px; font-size: 14px; }
