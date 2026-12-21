@@ -229,12 +229,16 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
   }
   check()
   let round = 0, last: AssistantMessage | undefined
-  let halted: string | undefined
   let failedKey = "", failedRound = 0, failures = 0, draftEditing = false, consumed = 0
   let priorRead = "", repeats = 0
   const ordinary = input.entry.source === "author"
-  const stop = (why: string) => {
-    halted ??= `已暂停自动执行：${why}。已保存的改动仍有效，未通过校验的改动未保存。请核对后再决定是否继续。`
+  // Advisory only: never block a sibling tool, end Pi's turn or schedule an extra request.
+  const advised = new Set<"rounds" | "usage" | "read" | "error">()
+  const pendingAdvice: string[] = []
+  function adviseOnce(kind: "rounds" | "usage" | "read" | "error", reason: string) {
+    if (advised.has(kind)) return
+    advised.add(kind)
+    pendingAdvice.push(reason)
   }
   let ranWorkTool = false
   let discussionOnly = false
@@ -460,7 +464,7 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
     },
     async beforeToolCall({ toolCall, args, assistantMessage }) {
       check()
-      const reason = input.declined() ?? halted
+      const reason = input.declined()
       if (reason) return { block: true, reason }
       if (draftEditing && input.entry.source === "author" && toolCall.name === "bash"
         && !/脚本|命令行|终端|shell|bash|python|powershell|批处理/iu.test(input.entry.text)) {
@@ -487,11 +491,11 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
     },
     finishTurn(turn) {
       if (ordinary && (turn.toolResults.length || turn.message.stopReason === "length") && !followUp?.skipped && !input.declined()) {
-        const maxRounds = draftEditing ? 12 : 24
-        if (round >= maxRounds) stop(`本次已达到 ${maxRounds} 轮模型请求上限`)
-        if (draftEditing && consumed >= 600_000) stop(`本次改稿累计用量已达到 ${consumed} Token`)
+        const roundThreshold = draftEditing ? 12 : 24
+        if (round >= roundThreshold) adviseOnce("rounds", `本次已完成 ${round} 轮模型请求`)
+        if (draftEditing && consumed >= 600_000) adviseOnce("usage", `本次累计用量已达到 ${consumed} Token`)
       }
-      if (input.declined() || halted) return { action: "end" }
+      if (input.declined()) return { action: "end" }
       if (turn.message.stopReason !== "length") return
       const { usage } = turn.message
       outputCap = nextOutputCap({ current: outputCap, observedOutput: usage.output,
@@ -510,7 +514,10 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
     prepareNextTurnWithContext() {
       const instruction = continuationInstruction
       continuationInstruction = undefined
-      const content = [instruction, input.nextNotice(round)].filter(Boolean).join("\n\n")
+      const advice = pendingAdvice.length
+        ? `执行提醒（不暂停）：${pendingAdvice.splice(0).join("；")}。核对已有材料和工具回执，避免重复请求；遇到错误请纠正参数或改用合适的工具，继续完成作者的任务。`
+        : undefined
+      const content = [instruction, input.nextNotice(round), advice].filter(Boolean).join("\n\n")
       return content ? { messages: [{ role: "system", content, timestamp: now() }] } : undefined
     },
   })
@@ -560,14 +567,14 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
             failedRound = round
             failedKey = key
             priorRead = ""
-            if (failures >= 3) stop(`${m.toolName} 连续三次遇到同类错误：${String(summary).slice(0, 120)}`)
+            if (failures >= 3) adviseOnce("error", `${m.toolName} 连续三轮遇到同类错误，请根据实际失败回执调整做法`)
           } else if (receipt.status !== "described") {
             failures = 0
             const read = ["read_file", "request_read", "bash", "graph_search"].includes(m.toolName) && "arguments" in run
               ? `${m.toolName}:${run.arguments}` : ""
             repeats = read && priorRead === read ? repeats + 1 : 1
             priorRead = read
-            if (repeats >= 3) stop("连续三次发起相同的读取或查询")
+            if (repeats >= 3) adviseOnce("read", "连续三次发起相同的读取或查询")
           }
         }
         hub.upsertToolRun(projectId, { ...run, runId: m.toolCallId, status: m.isError ? "failed" : "completed", resultSummary: String(summary).slice(0, 2000), round }, now())
@@ -602,7 +609,6 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
         ? `${reason}（已在该请求里自动调低单次输出上限，可在模型配置中改小后重试。）` : reason)
     }
     if (input.declined()) return { content: input.declined()! }
-    if (halted) return { content: halted }
     if (last?.stopReason === "length") {
       const kept = replyText(last)
       if (!kept) throw new Error("创作模型输出达到长度上限，未得到完整回复。")

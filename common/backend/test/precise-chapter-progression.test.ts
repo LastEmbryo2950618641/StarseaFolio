@@ -1772,11 +1772,29 @@ describe("precise chapter progression", () => {
     }
   })
 
-  it.each(["read", "invalid", "ordinary", "editing", "tokens"] as const)("stops native runaway requests (%s)", async mode => {
-    const limit = mode === "ordinary" ? 24 : mode === "editing" ? 12 : mode === "tokens" ? 1 : 3
+  it.each(["read", "invalid", "ordinary", "editing", "tokens"] as const)("keeps Pi working after the advisory threshold (%s)", async mode => {
+    const limit = mode === "ordinary" ? 24 : mode === "editing" ? 12 : mode === "tokens" ? 2 : 3
+    const marker = { read: "相同的读取或查询", invalid: "同类错误", ordinary: "24 轮模型请求", editing: "12 轮模型请求", tokens: "累计用量已达到" }[mode]
     let calls = 0
-    const model = piAuthorFixture(composeSeed({ next: () => {
-      if (++calls > limit) throw new Error("extra request")
+    const model = piAuthorFixture(composeSeed({ next: context => {
+      const prompt = getCurrentSystemPrompt(context.messages)
+      if (++calls <= limit) expect(prompt).not.toContain(marker)
+      else {
+        expect(prompt.split(marker)).toHaveLength(2)
+        if (mode === "tokens") {
+          const total = prompt.match(/累计用量已达到 (\d+) Token/)?.[1]
+          expect(Number(total)).toBeGreaterThan(625_808)
+        }
+        if (calls === limit + 1) return piCall("edit_draft", { action: "invoke", baseDigest: digest(composeDraft),
+          ops: [{ oldText: "车票", newText: "纸票" }] })
+        expect(calls).toBe(limit + 2)
+        // Earlier validation failures are plain text. Only the successful edit is JSON.
+        const last = context.messages.findLast(m => m.role === "toolResult")
+        expect(last).toMatchObject({ toolName: "edit_draft", isError: false })
+        const receipt = last?.content[0]
+        expect(receipt?.type === "text" && JSON.parse(receipt.text).result).toMatchObject({ saved: true })
+        return fauxAssistantMessage("已核对并完成改稿。")
+      }
       if (mode === "invalid") return piCall("edit_draft", { action: "invoke", ops: [] })
       if (mode === "read") return piCall("read_file", { path: "工作草稿/第1章.md" })
       if (mode === "ordinary") return piCall("read_file", { action: "describe" })
@@ -1787,8 +1805,9 @@ describe("precise chapter progression", () => {
     let inflate = false
     const h = await openChapterHarness("Budget guard", { model: { ...model, authorModel: { ...binding,
       streamFn(selected, context, options) {
-        return binding.streamFn(selected, inflate ? { ...context, messages: [...context.messages,
-          { role: "user", content: "x".repeat(2400000), timestamp: Date.now() }] } : context, options)
+        // Each of the first two requests stays below the limit; together they exceed 625,808 tokens.
+        return binding.streamFn(selected, inflate && calls < limit ? { ...context, messages: [...context.messages,
+          { role: "user", content: "x".repeat(320_000 * 4), timestamp: Date.now() }] } : context, options)
       },
     } } })
     try {
@@ -1796,10 +1815,12 @@ describe("precise chapter progression", () => {
       await send(h, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
       inflate = mode === "tokens"
       const result = await send(h, { message: "核对草稿", proceedMode: "precise" })
-      expect(result.messages.at(-1)?.content).toContain("已暂停自动执行")
+      expect(result.messages.at(-1)?.content).toContain("已核对并完成改稿。")
       if (inflate) expect(result.messages.at(-1)?.turnUsage?.inputTokens).toBeGreaterThanOrEqual(600000)
-      expect(result.messages.at(-1)?.turnUsage?.requests).toBe(limit)
-      expect(calls).toBe(limit)
+      expect(result.messages.at(-1)?.turnUsage?.requests).toBe(limit + 2)
+      expect(calls).toBe(limit + 2)
+      const saved = await invoke<RevisionDraftVersion>(h, "chapter.revision.draftVersion.read", { versionId: result.appendedDraft?.draftVersionId })
+      expect(saved.body).toBe(composeDraft.replace("车票", "纸票"))
     } finally { await closeHarness(h) }
   })
 
@@ -1908,17 +1929,18 @@ describe("precise chapter progression", () => {
     } finally { await closeHarness(h) }
   })
 
-  it.each([false, true])("repairs an overlong candidate without resubmitting edits or looping (stop=%s)", async (stop) => {
+  it.each([false, true])("repairs an overlong candidate without saving rejected edits (repeat=%s)", async (repeat) => {
     let step = 0
     const model = piAuthorFixture(composeSeed({ next: context => {
       const last = piReceipts(context).at(-1)
       if (++step === 1) return piCall("edit_draft", { action: "invoke", baseDigest: digest(composeDraft),
         ops: [{ oldText: "三遍", newText: "足足三遍" }, { oldText: "车票", newText: "纸票" }] })
-      if (step === 2 || stop) {
+      if (step === 2 || (repeat && step <= 4)) {
         expect(last).toMatchObject({ code: "draft_length", saved: false, candidate: { baseDigest: expect.any(String) } })
-        if (step > 3) throw new Error("continued after repeated failures")
+        if (step === 4) expect(getCurrentSystemPrompt(context.messages)).toContain("同类错误")
+        const oldText = "又".repeat(step - 2) + "足足三遍"
         return piCall("edit_draft", { action: "invoke", baseDigest: last.candidate.baseDigest,
-          ops: [{ oldText: "足足三遍", newText: stop ? "又足足三遍" : "三遍" }] })
+          ops: [{ oldText, newText: repeat && step < 4 ? `又${oldText}` : "三遍" }] })
       }
       expect(last.result).toMatchObject({ saved: true, baseDigest: digest(composeDraft.replace("车票", "纸票")), remainingChars: 0 })
       expect(last.result).not.toHaveProperty("body")
@@ -1930,15 +1952,10 @@ describe("precise chapter progression", () => {
       const first = await send(h, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
       const result = await send(h, { message: "把车票改成纸票", proceedMode: "precise",
         presentation: { minimumWordCount: 1, maximumWordCount: composeDraft.length } })
-      expect(step).toBe(3)
-      expect(result.messages.at(-1)?.turnUsage?.requests).toBe(3)
-      if (stop) {
-        expect(result.messages.at(-1)?.content).toContain("已暂停自动执行")
-        expect(result.appendedDraft).toBeUndefined()
-      } else {
-        const version = await invoke<RevisionDraftVersion>(h, "chapter.revision.draftVersion.read", { versionId: result.appendedDraft?.draftVersionId })
-        expect(version).toMatchObject({ body: composeDraft.replace("车票", "纸票"), parentVersionId: first.appendedDraft?.draftVersionId })
-      }
+      expect(step).toBe(repeat ? 5 : 3)
+      expect(result.messages.at(-1)?.turnUsage?.requests).toBe(step)
+      const version = await invoke<RevisionDraftVersion>(h, "chapter.revision.draftVersion.read", { versionId: result.appendedDraft?.draftVersionId })
+      expect(version).toMatchObject({ body: composeDraft.replace("车票", "纸票"), parentVersionId: first.appendedDraft?.draftVersionId })
     } finally { await closeHarness(h) }
   })
 
