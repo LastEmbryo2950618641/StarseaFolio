@@ -250,7 +250,7 @@ describe("skill selective loading", () => {
     expect(full.text).toContain("## 完整构思")
     expect(full.text).toContain("调用 `composition_review`")
     expect(full.text).toContain("两审都通过，才保存最终草稿版本")
-    expect(full.text).toContain("<composition-review-result>")
+    expect(full.text).toContain("无需额外回复")
     expect(edit.text).toContain("只读写本轮任务所需的材料")
     const formalDraft = await adapter.loadDefaultPromptPack("draft")
     for (const { text } of [phase, edit, review, formalDraft]) {

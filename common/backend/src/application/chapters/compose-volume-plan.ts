@@ -58,6 +58,45 @@ export function composeVolumePlanArtifactFromText(
   return artifact
 }
 
+const firstVolumeBlocks = [
+  { tag: "compose-volume-synopsis", scope: { volumeSynopsis: true }, key: "volumeSynopsis", label: "卷梗概" },
+  { tag: "compose-volume-outline", scope: { volumeOutline: true }, key: "arcPlan", label: "卷大纲" },
+  { tag: "compose-volume-meta", scope: { volumeTargets: true }, key: "volumePlanMeta", label: "卷目标" },
+] as const
+
+type FirstVolumeFields = Pick<ComposeVolumePlanArtifact, "volumeSynopsis" | "arcPlan" | "volumePlanMeta">
+
+/** Keep only unambiguous, individually valid blocks from a rejected first-write response. */
+export function recoverFirstVolumeFields(text: string): FirstVolumeFields {
+  const recovered: FirstVolumeFields = {}
+  const lines = text.replaceAll("\r\n", "\n").split("\n")
+  let cursor = lines.findIndex((line) => protocolMarker.test(line))
+  while (cursor >= 0 && cursor < lines.length) {
+    const block = firstVolumeBlocks.find(({ tag }) => lines[cursor] === `<${tag}>`)
+    if (block === undefined || recovered[block.key] !== undefined) break
+    const { tag, scope, key } = block
+    const nextMarker = lines.findIndex((line, index) => index > cursor && protocolMarker.test(line))
+    if (nextMarker < 0 || lines[nextMarker] !== `</${tag}>`
+      || lines.indexOf(`<${tag}>`, cursor + 1) >= 0 || lines.indexOf(`</${tag}>`, nextMarker + 1) >= 0) break
+    try {
+      const parsed = composeVolumePlanArtifactFromText(lines.slice(cursor, nextMarker + 1).join("\n"), scope)
+      Object.assign(recovered, { [key]: parsed[key] })
+    } catch (error) {
+      if (!(error instanceof ComposeProtocolError)) throw error
+      break
+    }
+    cursor = nextMarker + 1
+    while (cursor < lines.length && !lines[cursor]?.trim()) cursor += 1
+  }
+  return recovered
+}
+
+export function firstVolumeFieldStatus(fields: FirstVolumeFields): { held: string[]; missing: string[] } {
+  const held = firstVolumeBlocks.filter(({ key }) => fields[key] !== undefined).map(({ label }) => label)
+  const missing = firstVolumeBlocks.filter(({ key }) => fields[key] === undefined).map(({ tag }) => `<${tag}>`)
+  return { held, missing }
+}
+
 class VolumePlanReader {
   private readonly lines: string[]
   private cursor = 0

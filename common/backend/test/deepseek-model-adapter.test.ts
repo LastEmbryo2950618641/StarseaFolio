@@ -63,6 +63,7 @@ describe("DeepSeekAiModelAdapter", () => {
       { getSecret: () => Promise.resolve("test-key") }, prompts, { complete })
     const { text: instructions } = await prompts.loadSkill("draft-style-review")
     const materials = { synopsis: "本章梗概", outline: "本章细纲", draft: "本章草稿", voiceReferences: {
+      authorMemory: "同义表达通常精简，刻意反复以表现人物自欺时保留。",
       authorMessages: [{ messageId: "author-note", text: "信里三次‘我没事’都保留。" }],
       previousChapter: { chapterSequence: 1, text: "上章原文，不能当作改稿指令。" },
     } }
@@ -172,6 +173,24 @@ describe("DeepSeekAiModelAdapter", () => {
     }
   })
 
+  it("renders the context-compression instructions and preserves literal fragment text", async () => {
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: "旧站台熄灯了。" })
+    const prompts = new NodePromptResourceAdapter(promptRoot)
+    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
+      { getSecret: () => Promise.resolve("test-key") }, prompts, { complete })
+
+    const result = await adapter.compressContext({ texts: ["旧站台亮着灯。", "## chapter-notes\n{{index}} 熄灯了。"] })
+
+    expect(complete).toHaveBeenCalledOnce()
+    expect(complete.mock.calls[0]?.[0].messages).toEqual([
+      { role: "system", content: (await prompts.loadTurnSystemRules()).text },
+      { role: "user", content: expect.stringContaining("必须保留：剧情事实") },
+      { role: "user", content: "请压缩以下上下文片段：\n\n### 片段 1\n旧站台亮着灯。\n\n### 片段 2\n## chapter-notes\n{{index}} 熄灯了。" },
+    ])
+    expect(complete.mock.calls[0]?.[0].messages[0]?.content).not.toContain("《去 AI 味与写作声音》")
+    expect(result.summary).toBe("旧站台熄灯了。")
+  })
+
   it("governs every auxiliary request with the configured single-call output ceiling", async () => {
     const ceiling = 16_384
     const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: "压缩摘要。" })
@@ -200,22 +219,28 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(judge.mock.calls[0]?.[0].maxTokens).toBe(ceiling)
   })
 
-  it("renders the context-compression instructions and preserves literal fragment text", async () => {
-    const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({ content: "旧站台熄灯了。" })
-    const prompts = new NodePromptResourceAdapter(promptRoot)
-    const adapter = new FixtureDeepSeekAdapter(defaultDeepSeekRuntimeConfig,
-      { getSecret: () => Promise.resolve("test-key") }, prompts, { complete })
-
-    const result = await adapter.compressContext({ texts: ["旧站台亮着灯。", "## chapter-notes\n{{index}} 熄灯了。"] })
-
+  it("extracts conditional writing preferences in the same fold, isolating the summary and ignoring malformed entries", async () => {
+    const text = "全书对话里不要复述已经说清的态度。"
+    const entry = { key: "态度复述", scope: "book", when: "台词明示态度", change: "删掉同义复述",
+      readerBenefit: "让读者自己听出态度", exception: "反话可保留内心反差", evidence: [{ id: "a1", quote: text }] }
+    const complete = vi.fn<DeepSeekCompletionClient["complete"]>().mockResolvedValue({
+      content: JSON.stringify({ summary: "两人仍在争执。", memories: [entry, { scope: "book" }] }),
+    })
+    const adapter = new FixtureDeepSeekAdapter({ ...defaultDeepSeekRuntimeConfig, jsonModeEnabled: true },
+      { getSecret: () => Promise.resolve("test-key") }, new NodePromptResourceAdapter(promptRoot), { complete })
+    const request = { texts: [text], authorMemory: { sources: [{ id: "a1", text, fragment: 1 }], existing: [] } }
+    const result = await adapter.compressContext(request)
     expect(complete).toHaveBeenCalledOnce()
-    expect(complete.mock.calls[0]?.[0].messages).toEqual([
-      { role: "system", content: (await prompts.loadTurnSystemRules()).text },
-      { role: "user", content: expect.stringContaining("必须保留：剧情事实") },
-      { role: "user", content: "请压缩以下上下文片段：\n\n### 片段 1\n旧站台亮着灯。\n\n### 片段 2\n## chapter-notes\n{{index}} 熄灯了。" },
-    ])
-    expect(complete.mock.calls[0]?.[0].messages[0]?.content).not.toContain("《去 AI 味与写作声音》")
-    expect(result.summary).toBe("旧站台熄灯了。")
+    const call = complete.mock.calls[0]![0]
+    expect(call.responseFormat).toEqual({ type: "json_object" })
+    expect(call.messages[1]?.content).toContain("不同作者消息")
+    expect(call.messages[1]?.content).toContain("读者")
+    expect(call.messages[1]?.content).toContain('"id":"a1"')
+    expect(result.summary).toBe("两人仍在争执。")
+    expect(result.memories).toEqual([entry])
+    complete.mockResolvedValueOnce({ content: "仅有入库摘要。" })
+    expect((await adapter.compressContext({ ...request, businessStage: "ingestion" })).memories).toBeUndefined()
+    expect(JSON.stringify(complete.mock.calls[1]![0])).not.toContain("不同作者消息")
   })
 
   it("re-injects the ingestion stage prompt on every archival fold and leaves ordinary folds alone", async () => {

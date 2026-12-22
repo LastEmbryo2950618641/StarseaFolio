@@ -9,6 +9,7 @@ import { CONTEXT_FOLD_SUMMARY_PROTOCOL } from "../context/context-compacting-exe
 import { digest, resolveDescriptionRulePaths, listWorkDescriptionRuleFiles } from "../../core/index.js"
 import { renderRuntimePrompt } from "../../core/runtime-prompt.js"
 import type { TurnReadEvidence } from "../turns/ports/ai-model-port.js"
+import { AGENT_MEMORY_INDEX_PATH } from "./agent-memory.js"
 import { isPresentationRuleMarkdownPath, listUserRuleMarkdownPaths } from "./synopsis-workspace-reads.js"
 
 export const DISCUSS_HISTORY_SUMMARY_PROTOCOL = "discuss-history-summary-v1"
@@ -183,6 +184,7 @@ export function listSynopsisDiscussBootstrapPaths(input: Readonly<{
   return [
     "设定集/readme.md",
     "参考文件/readme.md",
+    AGENT_MEMORY_INDEX_PATH,
     ...descriptionPaths,
     ...(prosePath !== undefined && prosePath.length > 0 && isPresentationRuleMarkdownPath(prosePath)
       ? [prosePath]

@@ -42,7 +42,7 @@ const TOOL_SUMMARIES: Readonly<Record<DiscussProviderToolName, string>> = {
   write_outline: "写入当前焦点章完整细纲，或 mode=patch 局部修订",
   write_draft: "提交当前焦点章完整草稿；超长可用 mode=chunk 分块。是否保存以回执为准",
   edit_draft: "在已有草稿上做局部 search/replace 修订。普通创作可直接 invoke；baseDigest 用最新草稿摘要或本轮待修候选摘要",
-  composition_review: "提交完整构思的审核候选，绑定当前梗概、细纲摘要和临时稿快照；本工具不保存正式草稿",
+  composition_review: "单独提交当前梗概、细纲和临时稿的双审结果。两项通过后自动保存草稿，退回时按问题修订复审",
   read_file: "读取目录中授权的章节材料或单书文件，返回正文与版本摘要",
   write_file: "写入授权的章节材料；create 在公布的单书目录新建，不覆盖；chunk 仅限草稿",
   edit_file: "用精确替换编辑目录中的文件，单书文件必须提交读取时的 baseDigest",
@@ -54,7 +54,7 @@ const TOOL_SUMMARIES: Readonly<Record<DiscussProviderToolName, string>> = {
   memory_write: "写入 Agent 记忆索引或主题",
   load_skill: "按需加载平台 Skill",
   conversation_archive: "读取历史会话存档",
-  original_work_search: "搜索同人原作资料",
+  original_work_search: "搜索原作资料或按平台和分类选择文风样本",
   original_work_download: "下载同人原作章节",
   goal_progress: "提交推演目标提案（新增目标或填写本章进展）；按项目设置自动采纳或待作者采纳，不改变确认权限",
 }

@@ -2,6 +2,13 @@ import type { SynopsisConversationStreamRun } from "@starseafolio/contracts"
 
 const MAX_ARG_CHARS = 120
 
+export function compositionToolLabel(name: string) {
+  if (name === "temporary_draft") return "临时草稿"
+  if (name === "review_setting_logic") return "设定集与治理图审核"
+  if (name === "review_composition_style") return "AI 味道与文风审核"
+  return undefined
+}
+
 /** Body-heavy write tools: collapse huge markdown/body into a char count in the call signature. */
 const WRITE_BODY_TOOLS = new Set([
   "write_synopsis",
@@ -105,7 +112,7 @@ export function formatSynopsisRunningSegmentLabel(
       return streaming && active ? `running · ${label}` : label
     }
   }
-  const names = [...new Set(items.map((item) => item.name).filter((name) => name.trim().length > 0))]
+  const names = [...new Set(items.map((item) => compositionToolLabel(item.name) ?? item.name).filter((name) => name.trim().length > 0))]
   if (names.length === 1) {
     const toolName = names[0]!
     return streaming && active ? `running · ${toolName}` : toolName

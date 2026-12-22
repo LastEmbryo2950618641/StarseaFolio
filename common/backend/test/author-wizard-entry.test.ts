@@ -69,7 +69,8 @@ function volumePlanModel(prompts: string[], business: AIModelPort = new FakeAiMo
     execute: async (request, options) => {
       const prompt = options?.phasePrompt?.text ?? ""
       prompts.push(prompt)
-      if (!prompt.includes("<compose-volume-synopsis>")) return business.execute(request, options)
+      const settingsOnly = prompt.includes("只补缺失或错误的写作设置")
+      if (!settingsOnly && !prompt.includes("<compose-volume-synopsis>")) return business.execute(request, options)
       const evidence = (request.input as { readEvidence?: Array<{ ownerKind: string; ownerId: string }> }).readEvidence ?? []
       const pick = (prefix: string, fallback: string): string => evidence.find((item) => (
         item.ownerKind === "workspace:presentation_style_candidate" && item.ownerId.startsWith(prefix)
@@ -93,7 +94,7 @@ function volumePlanModel(prompts: string[], business: AIModelPort = new FakeAiMo
       return {
         result: {
           schemaVersion: 1, envelopeId: request.envelopeId, contextId: request.contextId,
-          phase: request.phase, outcome: "continue", artifact: { assistantMessage: blocks.join("\n\n") },
+          phase: request.phase, outcome: "continue", artifact: { assistantMessage: (settingsOnly ? blocks.slice(-1) : blocks).join("\n\n") },
           requestedReads: [], citedReadIds: [...request.committedReadIds], producedArtifactIds: [],
           unresolvedDependencies: [], decisionRecordIds: [], reason: "fixture", selfReview: "fixture",
         },
@@ -163,7 +164,7 @@ describe("author idea enters the cold-start wizard", () => {
     const sent = await sendIdea(harness, "就按这个走向规划第一卷，先定八章。")
 
     // 作者的发言进入了卷规划阶段，而不是回一段叙述。
-    expect(prompts.at(-1)).toContain("<compose-volume-synopsis>")
+    expect(prompts.some((prompt) => prompt.includes("<compose-volume-synopsis>"))).toBe(true)
     expect(prompts.at(-1)).not.toContain("把作者本轮原话作为任务")
     expect(sent.volumePlanningStage).toBe(true)
     const synopsis = await harness.workspace.readMarkdown(

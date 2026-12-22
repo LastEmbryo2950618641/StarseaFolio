@@ -20,6 +20,8 @@ export function createGraphRevisionModel(
   const compressContext = model.compressContext?.bind(model)
   return {
     ...(model.info === undefined ? {} : { info: model.info }),
+    // Chapter ingest runs on the same Pi session as creation; the wrapper must not hide it.
+    ...(model.authorModel === undefined ? {} : { authorModel: model.authorModel }),
     // Chapter graph sync still needs fold support; do not drop optional ports.
     ...(compressContext === undefined ? {} : { compressContext }),
     execute: async (request, options) => {

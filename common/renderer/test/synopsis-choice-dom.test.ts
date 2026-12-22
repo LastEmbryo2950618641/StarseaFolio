@@ -162,6 +162,31 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
     expect(await page.locator(".creation-desk-composer > textarea").isVisible()).toBe(true)
   })
 
+  it("opens the complete temporary draft and both review results independently", async () => {
+    await page.evaluate(() => window.choiceFixture.configure({ busy: true, stream: {
+      sessionId: "session-1", status: "running", thinking: "", thinkingRounds: [], content: "", searching: [], editing: [],
+      todos: [], compacting: false, updatedAtMs: 2,
+      toolRuns: [
+        { runId: "snapshot", name: "temporary_draft", action: "invoke", status: "completed", arguments: "雨".repeat(4500) + "末班车。", resultSummary: "第33章" },
+        { runId: "logic", name: "review_setting_logic", action: "invoke", status: "completed", arguments: "入口已封锁。", resultSummary: "退回修改" },
+        { runId: "style", name: "review_composition_style", action: "invoke", status: "completed", arguments: "审核通过。", resultSummary: "通过" },
+      ],
+    } }))
+    const activity = page.locator(".creation-desk-message.pending .agent-stream-activity")
+    await activity.locator(":scope > summary").click()
+    for (const summary of await activity.locator(".agent-stream-block.running > summary").all()) await summary.click()
+    const items = activity.locator(".agent-stream-run-item > details")
+    await items.first().waitFor({ timeout: 3000 })
+    expect(await items.count()).toBe(3)
+    for (const [index, text] of ["雨".repeat(4500) + "末班车。", "入口已封锁。", "审核通过。"].entries()) {
+      const item = items.nth(index)
+      expect(await item.getAttribute("open")).toBeNull()
+      await item.locator("summary").click()
+      expect(await item.locator("pre").isVisible()).toBe(true)
+      expect(await item.locator("pre").textContent()).toBe(text)
+    }
+  })
+
   it("separates per-turn usage from activity and estimates only when costs are missing", async () => {
     await page.evaluate(() => {
       const turnUsage = { requests: 3, inputTokens: 1000000, outputTokens: 50000, cacheHitInputTokens: 750000,
@@ -585,7 +610,7 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
     await page.reload()
     await selected("我自己的完整回答").waitFor()
     await selected("我自己的完整回答").click()
-    await page.getByRole("button", { name: "提交访谈答案" }).click()
+    await page.getByTestId("creation-desk-send").click()
     expect((await sent())[0]).toMatchObject({ message: "我自己的完整回答", options: { setupAnswerTo: "question-1" } })
   })
 
@@ -656,18 +681,31 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
     expect(await sent()).toEqual([])
   })
 
-  it("keeps ordinary sends separate from submitting an answer to the live interview question", async () => {
-    await draft().fill("先帮我看一下上一版草稿")
+  it.each([
+    ["desktop desk", "?desk", 1280, 900],
+    ["mobile rail", "", 390, 844],
+  ])("uses one send button in the %s and binds answers to the active interview question", async (_layout, query, width, height) => {
+    await page.setViewportSize({ width, height })
+    await page.goto(`${url}${query}`)
+    const send = page.getByTestId("creation-desk-send")
+    await send.waitFor()
+    expect(await send.count()).toBe(1)
+    expect(await send.isDisabled()).toBe(true)
+    expect(await page.getByTestId("creation-desk-explicit-submit").count()).toBe(0)
+    expect(await page.getByRole("button", { name: "先写一幕", exact: true }).count()).toBe(1)
+
+    await draft().fill("我的第一条回答")
     await draft().dispatchEvent("keydown", { key: "Enter", code: "Enter", isComposing: true })
     expect(await sent()).toEqual([])
-    await page.getByTestId("creation-desk-send").click()
-    expect((await sent())[0]).toMatchObject({ message: "先帮我看一下上一版草稿" })
-    expect((await sent())[0]?.options).not.toHaveProperty("setupAnswerTo")
-    await page.evaluate(() => { window.choiceFixture.configure({ questionId: "question-2" }); })
-    await draft().fill("我的完整自定义回答")
-    await page.getByRole("button", { name: "提交访谈答案" }).click()
-    expect((await sent())[1]).toMatchObject({ message: "我的完整自定义回答", options: { setupAnswerTo: "question-2" } })
+    await send.click()
+    expect((await sent())[0]).toMatchObject({ message: "我的第一条回答", options: { setupAnswerTo: "question-1" } })
     expect(await draft().inputValue()).toBe("")
+
+    await page.evaluate(() => { window.choiceFixture.configure({ questionId: "question-2" }); })
+    await draft().fill("我的第二条回答")
+    await draft().press("Enter")
+    expect((await sent())[1]).toMatchObject({ message: "我的第二条回答", options: { setupAnswerTo: "question-2" } })
+
     await page.evaluate(() => { window.choiceFixture.configure({ questionId: undefined }); })
     await selected("确认梗概").click()
     await draft().press("Enter")
@@ -697,7 +735,8 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
     expect(await page.evaluate(() => window.choiceFixture.actions)).toEqual([])
   })
 
-  it("keeps edited workflow confirmation text visible and sends it only on explicit submit", async () => {
+  it("keeps edited workflow confirmation text visible and sends it only when the author presses send", async () => {
+    await page.evaluate(() => { window.choiceFixture.configure({ questionId: undefined }); })
     await selected("调用正文推演工具").click()
     await edit("调用正文推演工具").click()
     await latest().getByRole("textbox", { name: "编辑用户选项内容" }).fill("保留细纲，并加入雨夜氛围")

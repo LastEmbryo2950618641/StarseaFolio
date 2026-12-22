@@ -52,6 +52,7 @@ import {
 } from "./agent-timeline.js"
 import {
   formatSynopsisRunningSegmentLabel,
+  compositionToolLabel,
   formatSynopsisToolRunCall,
   formatSynopsisToolRunStatus,
 } from "./tool-run-label.js"
@@ -124,8 +125,8 @@ type ModelQuickProfile = Readonly<{
   name: string
   model: string
   baseUrl: string
-  credentialRef: string
   apiProtocol?: import("../settings/model-provider-presets.js").ModelApiProtocol
+  credentialRef: string
   apiKey: string
   hasApiKey: boolean
   reasoningEffort: ReasoningEffort
@@ -762,9 +763,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
         <CreationDeskComposerInput
           compact={isRail}
           footerCollapse={isRail ? "full" : footerCollapse}
-          {...(interview?.mode === "questions" ? {
-            explicitSubmit: { label: "提交访谈答案", run: (message: string) => sendMessage(message, { setupAnswerTo: interview.questionId }) },
-          } : volumeControl !== undefined && props.session !== undefined ? {
+          {...(volumeControl !== undefined && props.session !== undefined ? {
             explicitSubmit: { label: volumeControl.label, allowEmpty: true,
               // 发想法即进向导：输入框里有作者原话时按普通发言发送，让向导在当前阶段接住它；
               // 只有输入框为空时才用卷阶段按钮自己的 preciseAction。
@@ -778,7 +777,7 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
           workspaceRootRef={props.workspaceRootRef}
           sessionId={props.session?.sessionId}
           inputRef={composerInputRef}
-          busy={props.busy}
+          busy={props.busy || (interview?.mode === "questions" && interviewBusy)}
           waitingForAnswer={pendingQuestionId !== undefined}
           running={props.running}
           showStop={showStop}
@@ -810,7 +809,9 @@ export function SynopsisConversationComposer(props: Props): React.JSX.Element {
             setNoProgressGuard(clamped)
             persistNoProgressGuardPrefs(clamped)
           }}
-          onSend={sendMessage}
+          onSend={interview?.mode === "questions"
+            ? (message) => sendMessage(message, { setupAnswerTo: interview.questionId })
+            : sendMessage}
           onStartTurn={props.onStartTurn}
           chapterWorkflowEnabled={props.chapterWorkflowEnabled === true}
           {...(props.tokenMetrics === undefined ? {} : { tokenMetrics: props.tokenMetrics })}
@@ -971,8 +972,8 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
     setCatalogStatus("loading")
     const timeout = window.setTimeout(() => {
       void listModelCatalog({
-        baseUrl: (activeProfile.baseUrl ?? "").trim(),
         apiProtocol: activeProfile.apiProtocol,
+        baseUrl: (activeProfile.baseUrl ?? "").trim(),
         credentialRef: activeProfile.credentialRef,
         apiKey: (activeProfile.apiKey ?? "").trim(),
       }).then((result) => {
@@ -1208,7 +1209,7 @@ function CreationDeskComposerInput(props: ComposerInputProps): React.JSX.Element
             type="button"
             className="creation-desk-send"
             data-testid="creation-desk-send"
-            disabled={props.running || (draft ?? "").trim().length === 0}
+            disabled={props.busy || props.running || (draft ?? "").trim().length === 0}
             onClick={() => { void submit(); }}
           >
             <Send size={15} aria-hidden="true" />发送
@@ -1819,6 +1820,12 @@ function renderAgentProcessSegment(input: Readonly<{
       </summary>
       <ul className="agent-stream-run-list">
         {segment.items.map((item) => {
+          const detail = compositionToolLabel(item.name)
+          if (detail) return <li key={item.runId} className="agent-stream-run-item">
+            <details><summary>{detail} · {item.resultSummary ?? formatSynopsisToolRunStatus(item)}</summary>
+              <pre className="agent-stream-run-output">{item.arguments}</pre>
+            </details>
+          </li>
           const call = formatSynopsisToolRunCall(item)
           return <li key={item.runId} className="agent-stream-run-item">
             <div className="agent-stream-run-meta">

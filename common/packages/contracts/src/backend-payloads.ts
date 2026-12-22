@@ -484,8 +484,9 @@ export const synopsisConversationSendPayloadSchema = projectSettingsReadPayloadS
 }).transform((value, ctx) => {
   const scene = value.setupAction?.kind === "save"
   const message = scene ? value.message : value.message.trim()
-  if (!message.trim() || message.length > (scene ? 80_000 : 8_000)) {
-    ctx.addIssue({ code: "custom", path: ["message"], message: scene ? "试写不能为空或超过 80000 字符" : "消息不能为空或超过 8000 字符" })
+  const maxLength = scene ? 80_000 : 24_000
+  if (!message.trim() || message.length > maxLength) {
+    ctx.addIssue({ code: "custom", path: ["message"], message: `${scene ? "试写" : "消息"}不能为空或超过 ${maxLength} 字符` })
   }
   if (value.autoContinued && (value.setupAnswerTo !== undefined || value.setupAction !== undefined || value.preciseAction !== undefined
     || value.publishDraftVersionId !== undefined || value.discussWriteDecision !== undefined)) {
@@ -778,17 +779,17 @@ export type SynopsisStagingPromoteApprovePayload = z.infer<typeof synopsisStagin
 export type SynopsisStagingPromoteRejectPayload = z.infer<typeof synopsisStagingPromoteRejectPayloadSchema>
 
 export const modelListPayloadSchema = z.object({
-  baseUrl: z.url(),
   apiProtocol: modelApiProtocolSchema.optional(),
   proxyUrl: modelProxyUrlSchema.optional(),
+  baseUrl: z.url(),
   apiKey: z.string().trim().min(1).max(4096),
 })
 export type ModelListPayload = z.infer<typeof modelListPayloadSchema>
 
 export const modelCatalogRequestSchema = z.object({
-  baseUrl: z.url(),
   apiProtocol: modelApiProtocolSchema.optional(),
   proxyUrl: modelProxyUrlSchema.optional(),
+  baseUrl: z.url(),
   credentialRef: z.string().trim().min(1).max(300),
   apiKey: z.string().max(4096).optional(),
 })

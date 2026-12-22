@@ -131,11 +131,13 @@ describe("canonical compose stage", () => {
       "本轮已加载的技能不重复调用",
     ]) expect(skillSelection).toContain(text)
     expect(fullCompose).toContain("按实际缺口决定复用、补写或回修")
-    expect(fullCompose).toContain("两项审核各自必须加载对应 Skill")
+    expect(fullCompose).toContain("回执自动加载两项审核 Skill")
+    expect(fullCompose).toContain("续章必须用 `graph_search`")
+    expect(styleHandoff).not.toContain("<composition-review-result>")
     expect(fullCompose).toContain("全部工具往返仍由当前 Pi Agent 回合自主调度")
     expect(fullCompose).toContain("`draftSnapshotId`")
     expect(fullCompose).toContain("不追加正式版本")
-    for (const text of ["<composition-review-result>", "才保存最终草稿版本", "构思不发布正文"]) {
+    for (const text of ["无需额外回复", "才保存最终草稿版本", "构思不发布正文"]) {
       expect(styleHandoff).toContain(text)
       expect(discussion).not.toContain(text)
     }

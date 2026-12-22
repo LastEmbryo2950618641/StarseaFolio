@@ -4,7 +4,7 @@ import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-wor
 import { readRequestSchema, synopsisAuthorQuestionSchema, type ModelContextMessage, type ModelContextMessageDraft, type ReadRequest, type SynopsisAuthorAnswer, type VisibleModelContextMessage } from "@starseafolio/contracts"
 import { errorDetails, runtimeLog } from "../../infrastructure/diagnostics/index.js"
 import { isOutputCeilingRejection, nextOutputCap } from "../../infrastructure/models/output-cap-policy.js"
-import { CONTEXT_FOLD_SUMMARY_PROTOCOL, foldContextMessages } from "../context/context-compacting-execution.js"
+import { CONTEXT_FOLD_SUMMARY_PROTOCOL, foldContextMessages, type FoldAuthorMemory } from "../context/context-compacting-execution.js"
 import { estimateModelMessageTokens } from "../context/context-window-manager.js"
 import type { AIModelPort, AuthorModelBinding, PhaseModelUsage, UserMessageBrackets } from "../turns/ports/ai-model-port.js"
 import { omitHistoricalToolRequests } from "./compose-tool-request.js"
@@ -113,6 +113,7 @@ function restoreHistory(rows: readonly ModelContextMessage[], model: AuthorModel
 }
 
 type PiCompaction = Readonly<{
+  authorMemory?: FoldAuthorMemory
   compressContext: NonNullable<AIModelPort["compressContext"]>
   triggerRatio: number
   targetRatio: number
@@ -183,6 +184,7 @@ type ChapterTurnInput = Readonly<{
   summarize: (receipt: Record<string, unknown>) => string
   askAuthor?: (question: ReturnType<typeof synopsisAuthorQuestionSchema.parse>, signal: AbortSignal) => Promise<SynopsisAuthorAnswer>
   switchFocus?: (chapterSequence: number, signal: AbortSignal) => Promise<Record<string, unknown>>
+  compositionStep?: () => string | undefined
   nextNotice: (completedRounds: number) => string | undefined
   declined: () => string | undefined
   onUsage: (message: AssistantMessage) => Promise<void>
@@ -216,7 +218,7 @@ function terminalCompositionReview(text: string): { content: string; composition
 }
 
 /** One upstream Pi prompt. The host supplies tools and observes events; it never schedules the model's next request. */
-export type PiChapterTurnResult = Readonly<{ content: string; compositionReview?: unknown }>
+export type PiChapterTurnResult = Readonly<{ content: string; compositionReview?: unknown; compositionComplete?: boolean }>
 
 export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapterTurnResult> {
   const { binding, projectId, now, turnId } = input
@@ -229,6 +231,7 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
   }
   check()
   let round = 0, last: AssistantMessage | undefined
+  let halted: string | undefined
   let failedKey = "", failedRound = 0, failures = 0, draftEditing = false, consumed = 0
   let priorRead = "", repeats = 0
   const ordinary = input.entry.source === "author"
@@ -240,6 +243,10 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
     advised.add(kind)
     pendingAdvice.push(reason)
   }
+  const stop = (why: string) => {
+    halted ??= `已暂停自动执行：${why}。已保存的改动仍有效，未通过校验的改动未保存。请核对后再决定是否继续。`
+  }
+  let earlyStops = 0, compositionComplete = false
   let ranWorkTool = false
   let discussionOnly = false
   let followUp: { summary: string; skipped: boolean } | undefined
@@ -262,6 +269,21 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
       const operationSignal = piSignal ? AbortSignal.any([signal, piSignal]) : signal
       operationSignal.throwIfAborted()
       const receipt = await input.invoke(tool.name, args, operationSignal, round)
+      if (input.compositionStep && (receipt.status === "review_recorded" || receipt.status === "review_rejected")) {
+        for (const [key, name] of [["settingLogic", "review_setting_logic"], ["deslop", "review_composition_style"]] as const) {
+          const part = record(record(args)[key])
+          const passed = part.verdict === "pass"
+          hub.upsertToolRun(projectId, { runId: `${_id}-${key}`, name, action: "invoke", round,
+            status: "completed", resultSummary: passed ? "通过" : "退回修改",
+            arguments: passed ? "审核通过，无需修改。" : (part.issues as string[]).join("\n") }, now())
+        }
+      }
+      const snapshot = record(receipt.result)
+      if (input.compositionStep && snapshot.saved === false && typeof snapshot.draftSnapshotId === "string"
+        && typeof snapshot.body === "string" && ["draft_written", "draft_edited", "draft_created"].includes(String(receipt.status))) {
+        hub.upsertToolRun(projectId, { runId: `draft-${snapshot.draftSnapshotId}`, name: "temporary_draft", action: "invoke",
+          arguments: snapshot.body, resultSummary: String(snapshot.heading ?? "临时草稿"), status: "completed", round }, now())
+      }
       if (tool.name !== "publish_draft" || (receipt.status !== "described" && receipt.status !== "publication_discussion")) {
         ranWorkTool = true
       }
@@ -383,6 +405,7 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
         messages: projection, currentTurnId: turnId, windowTokens, targetRatio: config.targetRatio,
         observedInputTokens: estimate, fixedInputTokens, maxFolds: 3, requireReduction: true,
         sourceMessageIds: message => groupIds.get(message.messageId)!, createMessageId: randomUUID,
+        ...(config.authorMemory ? { authorMemory: config.authorMemory } : {}),
         ...(config.foldNotice === undefined ? {} : { foldNotice: config.foldNotice }), signal: operationSignal })
       const hiddenIds = folded.hiddenMessageIds.flatMap(id => groupIds.get(id)!)
       if (hiddenIds.length === 0) return retained
@@ -464,8 +487,12 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
     },
     async beforeToolCall({ toolCall, args, assistantMessage }) {
       check()
-      const reason = input.declined()
+      const reason = input.declined() ?? halted
       if (reason) return { block: true, reason }
+      if (input.compositionStep && toolCall.name === "composition_review" && record(args).action === "invoke"
+        && assistantMessage.content.filter(b => b.type === "toolCall").length !== 1) {
+        return { block: true, reason: "请先处理本批工具回执，再单独提交当前版本的双审。" }
+      }
       if (draftEditing && input.entry.source === "author" && toolCall.name === "bash"
         && !/脚本|命令行|终端|shell|bash|python|powershell|批处理/iu.test(input.entry.text)) {
         return { block: true, reason: "改稿期间不执行未指定的脚本。字数和版本见草稿回执，查证内容用文件读取工具。" }
@@ -495,7 +522,33 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
         if (round >= roundThreshold) adviseOnce("rounds", `本次已完成 ${round} 轮模型请求`)
         if (draftEditing && consumed >= 600_000) adviseOnce("usage", `本次累计用量已达到 ${consumed} Token`)
       }
-      if (input.declined()) return { action: "end" }
+      if (input.declined() || halted) return { action: "end" }
+      if (input.compositionStep && !["error", "aborted"].includes(turn.message.stopReason)) {
+        const step = input.compositionStep()
+        if (!step) {
+          compositionComplete = true
+          return { action: "end" }
+        }
+        if (turn.toolResults.length) {
+          earlyStops = 0
+          if (turn.toolResults.every(r => r.isError)) {
+            if (++failures >= 3) {
+              stop(`连续三轮工具调用全部失败。${step}`)
+              return { action: "end" }
+            }
+          } else failures = 0
+        }
+        else if (turn.message.stopReason === "stop" && ++earlyStops >= 3) {
+          stop(`模型连续三次未调用构思工具。${step}`)
+          const progress = assistantText(turn.message)
+          if (progress) halted += `\n\n模型最后回复（非审核结论）：${progress}`
+          return { action: "end" }
+        }
+        if (turn.message.stopReason !== "length") {
+          continuationInstruction = step
+          return { action: "continue" }
+        }
+      }
       if (turn.message.stopReason !== "length") return
       const { usage } = turn.message
       outputCap = nextOutputCap({ current: outputCap, observedOutput: usage.output,
@@ -609,6 +662,8 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
         ? `${reason}（已在该请求里自动调低单次输出上限，可在模型配置中改小后重试。）` : reason)
     }
     if (input.declined()) return { content: input.declined()! }
+    if (halted) return { content: halted }
+    if (compositionComplete) return { content: "", compositionComplete: true }
     if (last?.stopReason === "length") {
       const kept = replyText(last)
       if (!kept) throw new Error("创作模型输出达到长度上限，未得到完整回复。")

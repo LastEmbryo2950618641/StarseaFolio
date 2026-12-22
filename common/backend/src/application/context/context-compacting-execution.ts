@@ -4,9 +4,16 @@ import type {
   ModelExecutionOptions,
   PhaseModelExecution,
 } from "../turns/ports/ai-model-port.js"
-import { estimateModelMessageTokens } from "./context-window-manager.js"
+import type { AuthorMemoryEntry, AuthorMemorySource } from "../chapters/agent-memory.js"
 import { renderRuntimePrompt } from "../../core/runtime-prompt.js"
+import { estimateModelMessageTokens } from "./context-window-manager.js"
 import { protectedRevisionBody } from "./model-context-appender.js"
+
+export type FoldAuthorMemory = Readonly<{
+  sources: ReadonlyMap<string, string>
+  existing: readonly AuthorMemoryEntry[]
+  accepted: (entries: readonly AuthorMemoryEntry[], sources: readonly AuthorMemorySource[]) => void
+}>
 
 export const CONTEXT_FOLD_SUMMARY_PROTOCOL = "context-fold-summary-v1"
 export const CONTEXT_BUDGET_PROTOCOL = "context-budget-v1"
@@ -344,6 +351,7 @@ export function buildContextBudgetContent(input: {
 export async function foldContextMessages(input: {
   model: Pick<AIModelPort, "compressContext">
   onCompressionUsage?(usage: PhaseModelExecution["usage"]): void
+  authorMemory?: FoldAuthorMemory
   messages: readonly VisibleModelContextMessage[]
   currentTurnId: string
   windowTokens: number
@@ -398,8 +406,14 @@ export async function foldContextMessages(input: {
     if (input.model.compressContext === undefined) {
       throw new Error("当前模型未实现上下文分段折叠（compressContext）")
     }
+    const memory = input.businessStage === undefined ? input.authorMemory : undefined
+    const sources = memory ? chunk.flatMap(({ messageId }, index) => {
+      const text = memory.sources.get(messageId)
+      return text ? [{ id: messageId, text, fragment: index + 1 }] : []
+    }) : []
     const compressed = await input.model.compressContext({
       texts,
+      ...(memory && sources.length ? { authorMemory: { sources, existing: memory.existing } } : {}),
       ...(input.businessStage === undefined ? {} : { businessStage: input.businessStage }),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     }).catch((error: unknown) => {
@@ -429,6 +443,7 @@ export async function foldContextMessages(input: {
       content: foldContent,
     }
     if (input.requireReduction && estimateModelMessageTokens(foldContent) >= totalMessageTokens(chunk)) break
+    if (sources.length && compressed.memories?.length) memory?.accepted(compressed.memories, sources)
     foldMessages.push(foldDraft)
     const hideSet = new Set(foldedIds)
     const maxSequence = messages.reduce((max, message) => Math.max(max, message.sequence), 0)
@@ -484,6 +499,7 @@ export async function executeWithContextCompaction(input: {
   triggerRatio: number
   targetRatio: number
   foldNotice?: string
+  authorMemory?: FoldAuthorMemory
   onCompressionUsage?(usage: PhaseModelExecution["usage"]): void
   onOverflow?(error: unknown): void
   onReadyToCall?(): void
@@ -502,6 +518,7 @@ export async function executeWithContextCompaction(input: {
       const folded = await foldContextMessages({
         model: input.model,
         ...(input.onCompressionUsage ? { onCompressionUsage: input.onCompressionUsage } : {}),
+        ...(input.authorMemory ? { authorMemory: input.authorMemory } : {}),
         messages,
         currentTurnId: input.request.turnId,
         ...(asRecord(input.request.input).workflow === "revision" ? { businessStage: "ingestion" as const } : {}),

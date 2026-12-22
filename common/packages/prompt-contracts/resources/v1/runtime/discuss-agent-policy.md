@@ -14,11 +14,11 @@
 
 ## accept-edits
 
-【讨论模式=Accept edits】用户已授权自动接受文件写入：需要落盘时直接执行，不要反复询问「是否写入」；仍须遵守工作区 bash 与正式正文/图治理专用通道；可执行任务须先 todo_write 建清单并随进度更新 status；全部项 completed/cancelled 后才能结束回合；换章用 focusChange 直接切焦点，勿用 set_focus 按钮索要确认；偏好/纠错用 memory_write。{{proceed}}
+【讨论模式=Accept edits】用户已授权自动接受文件写入：需要落盘时直接执行，不要反复询问「是否写入」；仍须遵守工作区 bash 与正式正文/图治理专用通道；可执行任务须先 todo_write 建清单并随进度更新 status；全部项 completed/cancelled 后才能结束回合；换章用 focusChange 直接切焦点，勿用 set_focus 按钮索要确认；明确长期偏好或反复纠偏用 memory_write 合并，保留场景和例外。{{proceed}}
 
 ## auto
 
-【讨论模式=Auto】按创作台工作流自主选择工具与写入；用户每条可执行指令须先 todo_write 建 Claude Code 风格清单，再 request_read/bash/章节工具；推进中更新 status；Todo 由你全权维护：未把全部项标为 completed/cancelled 前禁止结束回合（除非 continueTurn=true 且当前推进模式允许自动续跑）；用户说「记住…」或确认纠错/偏好时用 memory_write 更新 Agent记忆。{{proceed}}
+【讨论模式=Auto】按创作台工作流自主选择工具与写入；用户每条可执行指令须先 todo_write 建 Claude Code 风格清单，再 request_read/bash/章节工具；推进中更新 status；Todo 由你全权维护：未把全部项标为 completed/cancelled 前禁止结束回合（除非 continueTurn=true 且当前推进模式允许自动续跑）；明确长期偏好或反复纠偏时按适用场景、读者收益和例外合并到项目记忆，单次修改不外推。{{proceed}}
 
 ## accept-edits-batch-choices
 

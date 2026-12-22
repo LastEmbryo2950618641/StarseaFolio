@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai"
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { tmpdir } from "node:os"
@@ -4444,6 +4445,102 @@ describe("TurnOrchestrator", () => {
     expect(observedPhases).toEqual(["settings_extraction", "work_style_revision", "graph_governance"])
     expect(await fixture.database.selectFrom("tasks").select("status").where("id", "=", result.taskId).executeTakeFirstOrThrow())
       .toEqual({ status: "completed" })
+  })
+
+  it("runs chapter ingest on the Pi author model and keeps later phases on the same transcript", async () => {
+    const fixture = await createFixture()
+    const fake = new FakeAiModelAdapter(randomUUID)
+    const first = await fixture.createOrchestrator(fake, fixture.commit).execute({
+      projectId: fixture.projectId,
+      workspaceRootRef: fixture.workspaceRoot,
+      internalStore: fixture.store,
+      userInput: "先建立一章可供修订的正文。",
+      chapterSequence: 1,
+      allowWorkspaceChapterReads: false,
+    })
+    if (first.kind !== "turn") throw new Error("Expected a committed turn")
+    const chapter = (await fixture.documentRepository.listCommittedChapters(fixture.projectId))[0]
+    if (chapter === undefined) throw new Error("Expected a committed chapter")
+    const sourceUnits = await fixture.documentRepository.listSourceUnits(fixture.projectId, chapter.sourceId)
+    const provider = createFauxCore({ tokensPerSecond: 0 })
+    const transcripts: string[][] = []
+    const phases = ["settings_extraction", "work_style_revision", "graph_governance"] as const
+    let phaseIndex = 0
+    const model: AIModelPort = {
+      info: fake.info,
+      authorModel: {
+        model: provider.getModel(),
+        thinkingLevel: "off",
+        streamFn(selected, context, options) {
+          provider.appendResponses([async () => {
+            transcripts.push(context.messages.map((message) => JSON.stringify({ role: message.role, content: "content" in message ? message.content : "" })))
+            if (context.messages.at(-1)?.role === "toolResult") return fauxAssistantMessage("已提交")
+            const phase = phases[Math.min(phaseIndex, phases.length - 1)]!
+            phaseIndex += 1
+            const execution = await fake.execute({
+              schemaVersion: 1,
+              protocolVersion: "worldseed.v1",
+              projectId: fixture.projectId,
+              taskId: randomUUID(),
+              turnId: randomUUID(),
+              scopeId: randomUUID(),
+              contextId: randomUUID(),
+              envelopeId: randomUUID(),
+              phase,
+              promptRef: `v1:${phase}`,
+              promptDigest: "prompt",
+              contextViewRef: "context",
+              committedReadIds: [],
+              visiblePendingIds: [],
+              remainingBudget: {
+                maxCalls: 12, remainingCalls: 12, maxInputTokens: 100_000, remainingInputTokens: 100_000,
+                maxOutputTokens: 8_000, remainingOutputTokens: 8_000, deadlineAtMs: Date.now() + 60_000,
+              },
+              input: {
+                workflow: "revision",
+                userInput: "# 第一章 修订版\n\n[no-change] 用户只修改排版。",
+                chapterSequence: 1,
+                sourceId: chapter.sourceId,
+                sourceUnitIds: sourceUnits.map((unit) => unit.id),
+                phaseRunIds: [],
+                readEvidence: [],
+                retrievalGaps: [],
+                artifacts: {},
+              },
+            })
+            return fauxAssistantMessage(fauxToolCall("submit_phase_result", {
+              outcome: execution.result.outcome,
+              ...(execution.result.artifact === undefined ? {} : { artifact: execution.result.artifact }),
+              requestedReads: execution.result.requestedReads,
+              citedReadIds: [],
+              unresolvedDependencies: [],
+              reason: execution.result.reason,
+              selfReview: execution.result.selfReview,
+            }), { stopReason: "toolUse" })
+          }])
+          return provider.streamSimple(selected, context, options)
+        },
+      },
+      execute() {
+        throw new Error("chapter ingest must use Pi")
+      },
+    }
+
+    const result = await fixture.createOrchestrator(model, fixture.commit).execute({
+      workflow: "revision",
+      adaptiveGraphGovernance: true,
+      projectId: fixture.projectId,
+      workspaceRootRef: fixture.workspaceRoot,
+      internalStore: fixture.store,
+      userInput: "# 第一章 修订版\n\n[no-change] 用户只修改排版。",
+      chapterSequence: 1,
+      existingSourceUnitIds: sourceUnits.map((unit) => unit.id),
+      allowWorkspaceChapterReads: false,
+    })
+
+    expect(result).toMatchObject({ kind: "evolution", graphMutationCount: 0 })
+    expect(phaseIndex).toBeGreaterThan(1)
+    expect(transcripts.at(-1)?.length ?? 0).toBeGreaterThan(transcripts[0]?.length ?? 0)
   })
 
   it("writes extracted settings before graph governance and passes them into that context", async () => {

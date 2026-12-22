@@ -398,7 +398,8 @@ export class NodeWorkspaceAdapter implements WorkspacePort {
     }
     const overlay = isWorkDescriptionRulePath(normalized)
     const bookFile = authorBookMarkdownDirectory(normalized) !== undefined
-    if (!overlay && !bookFile) {
+    const memory = normalized === "提示词/系统记忆/系统提示词/系统记忆.md" || normalized === "提示词/系统记忆/系统提示词/MEMORY.md"
+    if (!overlay && !bookFile && !memory) {
       if (expectedDigest !== undefined) throw new Error("此路径不支持单书资料版本检查")
       return isChapterPlanningMarkdownPath(normalized) ? withMarkdownWrite(path, save) : save()
     }

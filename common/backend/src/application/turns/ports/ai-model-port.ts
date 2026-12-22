@@ -42,6 +42,17 @@ export type PhaseModelExecution = Readonly<{
   }>
 }>
 
+/** A provider reported an output limit before finishing a plain-text response. */
+export class ModelTextOutputTruncatedError extends Error {
+  constructor(
+    readonly rawResponse: string,
+    readonly usage: PhaseModelUsage,
+    readonly finishReason: string,
+  ) {
+    super("讨论输出达到模型输出上限，本次响应不会写入。")
+  }
+}
+
 export type ModelStreamPartial = Readonly<{
   reasoningDelta?: string
   contentDelta?: string
@@ -80,6 +91,10 @@ export type AIModelInfo = Readonly<{
 
 export type ContextCompressionInput = Readonly<{
   texts: readonly string[]
+  authorMemory?: Readonly<{
+    sources: readonly import("../../chapters/agent-memory.js").AuthorMemorySource[]
+    existing: readonly import("../../chapters/agent-memory.js").AuthorMemoryEntry[]
+  }>
   /** Keep the publish scope on auxiliary fold calls as well as on the resumed subphase. */
   businessStage?: "ingestion"
   signal?: AbortSignal
@@ -87,6 +102,7 @@ export type ContextCompressionInput = Readonly<{
 
 export type ContextCompressionResult = Readonly<{
   summary: string
+  memories?: readonly import("../../chapters/agent-memory.js").AuthorMemoryEntry[]
   usage: PhaseModelUsage
 }>
 
@@ -117,6 +133,7 @@ export const draftStyleEditSkillIds = ["user-to-synopsis", "synopsis-to-outline"
 export type DraftStyleEditSkillId = typeof draftStyleEditSkillIds[number]
 
 export type DraftVoiceReferences = Readonly<{
+  authorMemory?: string
   authorMessages: readonly Readonly<{ messageId: string; text: string }>[]
   workStyle?: Readonly<{ sourcePath: string; selectedProseStylePath: string; text: string }>
   previousChapter?: Readonly<{ chapterSequence: number; text: string }>

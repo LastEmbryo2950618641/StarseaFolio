@@ -47,7 +47,7 @@ it("runs the bundled JavaScript with the existing runtime, JSON output, fixed si
   expect(result.candidates[0]).toMatchObject({ bookId: book.id, title: book.title, author: book.author, synopsis: book.description })
   expect(f.run).toHaveBeenCalledOnce()
   expect(f.run.mock.calls[0]?.[0]).toBe(process.execPath)
-  expect(f.run.mock.calls[0]?.[1]).toEqual([join(runtimeDirectory, "scripts/cli.mjs"), "search", book.title, "--limit", "20", "--json", "--site", "https://111.229.32.85/nikowenku-archive/"])
+  expect(f.run.mock.calls[0]?.[1]).toEqual([join(runtimeDirectory, "scripts/cli.mjs"), "search", book.title, "--limit", "20", "--json", "--site", "https://nikoniko.cn/nikowenku-archive/"])
   expect(f.run.mock.calls[0]?.[4]?.ELECTRON_RUN_AS_NODE).toBe("1")
   expect(fetch).not.toHaveBeenCalled()
 })
@@ -55,6 +55,24 @@ it("runs the bundled JavaScript with the existing runtime, JSON output, fixed si
 it("puts exact titles ahead of unrelated books matched only by description", async () => {
   const f = await fixture(); f.setBooks([{ ...book, id: "wenku8-2", title: "另一作品" }, book])
   expect((await f.service.search(book.title, f.workspaceRootRef)).candidates[0]?.bookId).toBe(book.id)
+})
+
+it("queries the actual sample category, keeps both candidates, and rejects ignored filters", async () => {
+  const f = await fixture()
+  const sample = { ...book, category: "刺猬猫免费章节", source: { name: "刺猬猫" } }
+  const request = vi.fn(async (_url: URL) => Response.json({ books: [sample, { ...sample, id: "sample-2" }], total: 2 }))
+  vi.stubGlobal("fetch", request)
+  const found = await f.service.search("", f.workspaceRootRef, undefined, { platform: "刺猬猫" })
+  const url = request.mock.calls[0]![0]
+  expect(url.origin + url.pathname).toBe("https://nikoniko.cn/nikowenku-archive/api/library")
+  expect(url.searchParams.get("category")).toBe(sample.category)
+  expect(url.searchParams.get("q")).toBe("")
+  expect(found.candidates).toHaveLength(2)
+  expect(found.candidates[0]).toMatchObject({ category: sample.category, source: sample.source.name })
+  await expect(f.service.search("例", f.workspaceRootRef, undefined, { category: "古典文学" })).rejects.toThrow("分类或平台不符")
+  expect(request.mock.calls[1]![0].searchParams.get("q")).toBe("例")
+  await expect(f.service.download(f.input)).rejects.toThrow("本次原作搜索")
+  expect(f.run).not.toHaveBeenCalled()
 })
 
 it("rejects missing or damaged bundled sources without downloading a replacement", async () => {

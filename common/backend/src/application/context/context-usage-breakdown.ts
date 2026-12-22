@@ -350,7 +350,7 @@ function isMemoryEvidence(record: Record<string, unknown>): boolean {
       : typeof record.sourcePath === "string"
         ? record.sourcePath
         : ""
-  return path.includes("Agent记忆") || path.includes("MEMORY.md")
+  return path.includes("系统记忆/") || path.includes("Agent记忆") || path.includes("MEMORY.md")
 }
 
 function estimateSynopsisDiscuss(value: unknown): number {

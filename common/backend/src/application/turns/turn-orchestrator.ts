@@ -128,6 +128,7 @@ import {
   foldContextMessages,
   mergeEvidenceVersions,
 } from "../context/index.js"
+import { runPiIngestPhase } from "../chapters/pi-ingest-turn.js"
 import {
   assessGraphStructureCapacity,
   findGraphCapacityViolations,
@@ -3345,7 +3346,35 @@ export class TurnOrchestrator {
             }),
           },
         ]
-        execution = await executeWithContextCompaction({
+        const ingestBinding = isIngestion ? this.dependencies.model.authorModel : undefined
+        if (ingestBinding !== undefined) {
+          const [ingestRules, ingestShared] = await Promise.all([
+            this.dependencies.prompts.loadTurnSystemRules({ workflow: "revision" }),
+            this.dependencies.prompts.loadChapterIngestion(),
+          ])
+          execution = await runPiIngestPhase({
+            binding: ingestBinding,
+            request,
+            history: hydratedMessages.flatMap((message) => message.content === undefined ? [] : [{ ...message, content: message.content }]),
+            systemPrompt: [
+              ingestRules.text,
+              ingestShared.text,
+              "系统提示和工具在整次入库中保持不变。每一步只根据新追加的材料和当前步骤说明工作。需要详细方法时调用 load_skill。本步完成后必须调用 submit_phase_result 提交结果；需要补读时 outcome 使用 request_read。",
+            ].join("\n\n"),
+            phasePrompt: `当前步骤：${input.phase}\n\n${prompt.text}`,
+            ...(ingestion?.skill === undefined ? {} : { skill: ingestion.skill }),
+            persist: async (messages) => {
+              await this.dependencies.persistence.appendModelContextMessages({
+                chainId: input.modelContextChainId,
+                projectId: input.input.projectId,
+                createdAtMs: this.dependencies.now(),
+                messages,
+              })
+            },
+            now: () => this.dependencies.now(),
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+          })
+        } else execution = await executeWithContextCompaction({
           model: this.dependencies.model,
           request,
           ...(lastRequestInputTokens === undefined ? {} : { lastRequestInputTokens }),

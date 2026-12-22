@@ -122,7 +122,7 @@ import {
   canProceedPastWorkStyleGate,
 } from "../../core/workspace/work-style-gate-state.js"
 import type { GoalProposalPayload } from "@starseafolio/contracts"
-import { type AIModelPort, type DraftVoiceReferences, type PhaseModelUsage, type PromptResourcePort, type TurnPhaseInput, type TurnReadEvidence, type TurnRetrievalGap } from "../turns/ports/ai-model-port.js"
+import { ModelTextOutputTruncatedError, type AIModelPort, type DraftVoiceReferences, type PhaseModelUsage, type PromptResourcePort, type TurnPhaseInput, type TurnReadEvidence, type TurnRetrievalGap } from "../turns/ports/ai-model-port.js"
 import { WorkspaceVersionConflictError, type WorkspacePort, type InternalStorePort } from "../workspace/index.js"
 import type { WorkspaceCatalogPort } from "../retrieval/ports/workspace-catalog.js"
 import type { WebResearchPort } from "../retrieval/ports/web-research-port.js"
@@ -147,7 +147,7 @@ import { isVolumeChapterCapReached, isVolumeStarted, nextVolumeFolderName, readV
 import { parseComposeGoalProposals } from "./compose-goal-proposals.js"
 import { parseComposeToolRequest } from "./compose-tool-request.js"
 import { parseComposeStagingPromote } from "./compose-staging-promote.js"
-import { composeVolumePlanArtifactFromText } from "./compose-volume-plan.js"
+import { composeVolumePlanArtifactFromText, firstVolumeFieldStatus, recoverFirstVolumeFields } from "./compose-volume-plan.js"
 import { parseComposeWritingSettings } from "./compose-writing-settings.js"
 import { buildComposeWorkStylePrompt, composeWorkStyleArtifactFromText } from "./compose-work-style.js"
 import { extractBlock, parseCreativeSetupOutput, parseDiscussChoices } from "./creative-setup-output.js"
@@ -155,6 +155,9 @@ import { retainDiscussWrites, restoreDiscussWrites, type PendingDiscussWrites } 
 import { describeDiscussWrites, formatDiscussBlockNote } from "./discuss-block-note.js"
 import {
   AGENT_MEMORY_INDEX_PATH,
+  AUTHOR_MEMORY_PATH,
+  projectAuthorMemory,
+  stageAuthorMemory,
   truncateAgentMemoryIndex,
 } from "./agent-memory.js"
 import {
@@ -1486,7 +1489,9 @@ export class SynopsisConversationService {
         const previous = previousSequence > 0
           ? await this.readFocusedCommittedBody(input.projectId, input.workspaceRootRef, previousSequence) : undefined
         const excerpt = previous?.replace(/^\uFEFF?#[ \t]+[^\r\n]*(?:\r?\n|$)/u, "").trim().slice(-600)
+        const authorMemory = projectAuthorMemory(await this.readSynopsisFile(input.workspaceRootRef, AUTHOR_MEMORY_PATH))
         return {
+          ...(authorMemory ? { authorMemory } : {}),
           authorMessages: messages.slice(-4).map(({ messageId, content }) => ({ messageId, text: content.trim().slice(0, 1_000) })),
           ...(style && styleGateState.status === "ready" ? { workStyle: { sourcePath: WORK_STYLE_RULE_PATH,
             selectedProseStylePath: styleGateState.selectedProseStylePath, text: style } } : {}),
@@ -1513,6 +1518,8 @@ export class SynopsisConversationService {
         synopsisConfirmed,
         ...(startComposeRequirements.length === 0 ? {} : { startComposeRequirements }),
         ...(fullCompose ? { businessStage: "compose" as const } : {}),
+        ...(wizardTurn && !initialVolumePlanningContext.ready && input.maxModelCalls !== undefined
+          ? { maxModelCalls: Math.max(1, input.maxModelCalls - routingCalls) } : {}),
         ...(freeChatTurn || (fullCompose && workStyleGateReadyAtStart && volumePlanningGateWasReady) ? {
           piTurn: { source: fullCompose ? "start_compose" : "author",
             synopsisExists: synopsisSnapshot !== undefined, outlineExists: outlineSnapshot !== undefined,
@@ -3271,12 +3278,14 @@ export class SynopsisConversationService {
       const revisions = this.dependencies.revisions
       if (revisions === undefined) return fail("无法读取已保存的草稿版本")
       const draft = await revisions.readDraftVersion(input.draftVersionId)
+      const voiceReferences = await input.reviewVoiceReferences()
       const result = await input.model.reviewDraftStyle({
-        instructions: skill.text,
+        instructions: voiceReferences.authorMemory
+          ? `${skill.text}\n\n${renderRuntimePrompt("discuss-tools", "author-memory-use", {}, undefined, true)}` : skill.text,
         synopsis: input.synopsis,
         outline: input.outline,
         draft: draft.body,
-        voiceReferences: await input.reviewVoiceReferences(),
+        voiceReferences,
         wordCount: {
           current: countDraftBodyCharacters(draft.body),
           ...(input.presentation === undefined ? {} : {
@@ -4017,7 +4026,11 @@ export class SynopsisConversationService {
       ? discussWritePermissionPromptAppendix(input.writePermissionMode)
       : undefined
     const volumePlanningAppendix = buildVolumePlanningPromptAppendix(input.volumePlanning)
+    const memoryText = await this.readSynopsisFile(input.workspaceRootRef, AUTHOR_MEMORY_PATH)
+    const authorMemory = projectAuthorMemory(memoryText)
     const appendix = [
+      ...(authorTurn || authorMemory || focusedMaterialTurn ? [renderRuntimePrompt("discuss-tools", "author-memory-use", {}, undefined, true)] : []),
+      ...(authorTurn && input.agentMode !== "plan" && this.dependencies.writeMemory ? [renderRuntimePrompt("discuss-tools", "author-memory-capture", {}, undefined, true)] : []),
       ...(workStyleText
         ? [workStyleGateAppendix]
         : [intentAppendix, presentationAppendix, modeAppendix, writePermissionAppendix, volumePlanningAppendix,
@@ -4208,8 +4221,25 @@ export class SynopsisConversationService {
         ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
         ...(selectedProsePath === undefined ? {} : { selectedProsePath }),
       })]
+    // Read every turn, even when legacy bootstrap digests are unchanged. Do not replay unconfirmed feedback.
+    readEvidence = readEvidence.filter(item => item.ownerId !== AUTHOR_MEMORY_PATH)
+    if (authorMemory) readEvidence.push({
+      readId: this.dependencies.createId(), visibility: "committed", ownerKind: "workspace:world_rules",
+      ownerId: AUTHOR_MEMORY_PATH, exactKeys: [AUTHOR_MEMORY_PATH], semanticText: authorMemory,
+      digest: digest(authorMemory), sourceRefs: [], stateRole: "current", temporalRole: "current",
+    })
     const recordCompressionUsage = ({ lastRequestInputTokens: _compressionWindow, ...usage }: PhaseModelUsage) => {
       synopsisConversationStreamHub.addUsage(input.projectId, { ...usage, compression: true }, this.dependencies.now())
+    }
+    const memory = input.agentMode === "plan" || input.readOnlyCompose || input.refreshChoicesOnly || !input.model.compressContext
+      ? undefined : stageAuthorMemory(this.dependencies.workspace, input.workspaceRootRef, memoryText, storedContext)
+    const commitMemory = async (ids: readonly string[], signal?: AbortSignal) => {
+      try { await memory?.commit(ids, signal, input.confirmWrite) } catch (error) {
+        if (signal?.aborted || isSynopsisSendCancelled(input.projectId)) return
+        runtimeLog("warn", "synopsis-conversation", "context.author_memory_write_failed", {
+          projectId: input.projectId, sessionId: input.sessionId, error: error instanceof Error ? error.message : String(error),
+        })
+      }
     }
     const selectedProse = selectedProsePath !== undefined && isProseStyleRulePath(selectedProsePath)
       ? readEvidence.find(item => item.ownerKind === "workspace:presentation" && item.ownerId === selectedProsePath)
@@ -4295,6 +4325,17 @@ export class SynopsisConversationService {
     let originalWorkGateRepairs = 0
     let goalScheduleRepairs = 0
     let pendingWrites: PendingDiscussWrites | undefined
+    const rememberFirstVolumeFields = (text: string) => {
+      const fields = recoverFirstVolumeFields(text)
+      if (Object.keys(fields).length > 0) pendingWrites = { ...fields, ...pendingWrites }
+    }
+    const firstVolumeRepair = (): string | undefined => {
+      const { held, missing } = firstVolumeFieldStatus(pendingWrites ?? {})
+      if (held.length === 0) return undefined
+      return `宿主已暂存并校验：${held.join("、")}。请勿重发已暂存的正文。${missing.length === 0
+        ? "只补缺失或错误的写作设置，不再输出卷规划标签。"
+        : `本轮只输出尚缺的 ${missing.join("、")}，并补齐或纠正写作设置。`}`
+    }
     let verifiedOutlinePatch: string | undefined
     const flushedPlanning: DiscussFlushedPlanning = {}
     let unavailableChapterToolAttempts = 0
@@ -4349,6 +4390,10 @@ export class SynopsisConversationService {
     let latestToolDraftUnchanged = false
     let compositionReviewRecorded: RecordedCompositionReview | undefined
     let pendingCompositionReview: CompositionReviewCandidate | undefined
+    const rejectedMaterials = new Map<string, string>()
+    let graphChecked = false
+    let reviewRulesDelivered = false
+    const materialKey = (review: CompositionReviewCandidate) => JSON.stringify([review.synopsisDigest, review.outlineDigest, review.draftDigest])
     let draftToolFailure: string | undefined
     let draftToolWrapUpRetried = false
     let chapterRenamedViaTool = false
@@ -4507,6 +4552,7 @@ export class SynopsisConversationService {
       } catch (error) {
         throw new SynopsisInvalidStateError(`${label}文件已写入，但记录章节状态失败，请先读回核对：${error instanceof Error ? error.message : String(error)}`)
       }
+      pendingCompositionReview = undefined
       observedPlanning[kind] = saved
       observedExists[kind] = true
       if (kind === "synopsis") flushedPlanning.synopsisBody = saved
@@ -4528,7 +4574,7 @@ export class SynopsisConversationService {
       assertDiscussDraftLength(request.chapterSequence, body, request.presentation)
       if (!body.trim()) throw new SynopsisInvalidStateError("正文为空，未暂存临时稿。")
       return { ...stageCompositionDraft(heading, body, request.signal), chapterSequence: request.chapterSequence,
-        notices: ["已暂存当前完整正文；双审通过且提交匹配终态后，才会保存草稿版本。"] }
+        notices: ["已暂存当前完整正文，立即双审。两项通过后自动保存草稿版本。"] }
     }
     const repair: DraftRepairSlot = {}
     const editDraft = async (request: Parameters<SynopsisConversationService["executeEditDraftTool"]>[0]): Promise<SynopsisEditDraftResult> => {
@@ -4798,10 +4844,19 @@ export class SynopsisConversationService {
         draftSnapshotId, draftDigest, settingLogic, deslop, verdict, signal }) => {
         const candidate = { synopsisDigest, outlineDigest, draftSnapshotId, draftDigest, settingLogic, deslop, verdict }
         await validateCompositionMaterials(candidate, signal)
+        if (!reviewRulesDelivered) throw new SynopsisInvalidStateError("请先 describe 构思审核，取得两项审核规则。")
+        if (chapterSequence > 1 && this.dependencies.searchGraph && !graphChecked) {
+          throw new SynopsisInvalidStateError("请先用 graph_search 核对本章人物、事件或关系，再提交设定审核。")
+        }
+        const key = materialKey(candidate)
+        const previous = rejectedMaterials.get(key)
+        if (previous) throw new SynopsisInvalidStateError(`材料未修改，不能重复送审。${previous}`)
+        const feedback = [...settingLogic.issues, ...deslop.issues].join("\n")
+        if (verdict === "revise") rejectedMaterials.set(key, feedback)
         pendingCompositionReview = candidate
         return { status: verdict === "pass" ? "review_recorded" as const : "review_rejected" as const, verdict,
-          message: verdict === "pass" ? "候选双审结论已核对；临时稿仍未定版。请在最终回复中提交一致的结构化结论。"
-            : "审核未通过。请按梗概、细纲、临时稿顺序返工，并从设定与现实逻辑审核重新复审。" }
+          message: verdict === "pass" ? "双审通过，宿主将核对版本并自动保存草稿。"
+            : `审核退回。请依次核对梗概、细纲、临时稿，修订后重新双审。\n${feedback}` }
       } }),
       readConversationArchive: (query) => this.readConversationArchive(
         { projectId: input.projectId, sessionId: input.sessionId }, query,
@@ -5160,16 +5215,29 @@ export class SynopsisConversationService {
           projectId: input.projectId, createdAtMs: this.dependencies.now(), messages }),
         ...(input.model.compressContext === undefined ? {} : { compaction: {
           compressContext: input.model.compressContext.bind(input.model),
+          ...(memory ? { authorMemory: memory.fold } : {}),
           triggerRatio: settings?.execution.contextCompactionThresholdRatio ?? defaultProjectSettings.execution.contextCompactionThresholdRatio,
           targetRatio: settings?.execution.contextCompressionTargetRatio ?? defaultProjectSettings.execution.contextCompressionTargetRatio,
           foldNotice: DISCUSS_ARCHIVE_NOTICE,
-          replace: (replaceMessageIds, messages, signal) => this.dependencies.conversation.appendDiscussContextMessages({
-            sessionId: input.sessionId, projectId: input.projectId, createdAtMs: this.dependencies.now(), messages, replaceMessageIds, signal,
-          }),
+          replace: async (replaceMessageIds, messages, signal) => {
+            const ids = await this.dependencies.conversation.appendDiscussContextMessages({
+              sessionId: input.sessionId, projectId: input.projectId, createdAtMs: this.dependencies.now(), messages, replaceMessageIds, signal,
+            })
+            await commitMemory(replaceMessageIds, signal)
+            return ids
+          },
           onUsage: recordCompressionUsage,
         } }),
         declined: () => declined,
         summarize: summarizeSynopsisToolRunResult,
+        ...(compositionRevisions && input.agentMode !== "plan" ? { compositionStep: () => {
+          if (!hasPlanningContent(observedPlanning.synopsis, true)) return "构思未完成，请调用工具完成梗概。"
+          if (!hasPlanningContent(observedPlanning.outline, false)) return "请调用工具完成细纲，再写临时草稿。"
+          if (!temporaryDraft || draftChunkBuffer || draftToolFailure) return `请继续写完临时草稿 ${draftPath}，不得只回复进度。${unfinishedDraftToolNote() ?? ""}`
+          if (pendingCompositionReview?.verdict === "pass") return undefined
+          if (pendingCompositionReview) return `双审退回，按意见核对梗概、细纲、临时稿并修改，随后重新双审。${rejectedMaterials.get(materialKey(pendingCompositionReview))}`
+          return "临时草稿已就绪，立即核对设定集与治理图、审核 AI 味道并提交双审。请继续调用工具，不要等待作者确认。"
+        } } : {}),
         nextNotice: rounds => {
           const notices: string[] = []
           if (catalogChanged) {
@@ -5267,6 +5335,19 @@ export class SynopsisConversationService {
               return approved
             },
           })
+          if (compositionRevisions && input.agentMode !== "plan") {
+            if (name === "composition_review" && result.status === "described" && !reviewRulesDelivered) {
+              const rules = await Promise.all(["setting-logic-review", "draft-style-review"].map(async skillId => {
+                const skill = await this.dependencies.prompts.loadSkill(skillId)
+                return { skillId, text: skill.text }
+              }))
+              signal.throwIfAborted()
+              reviewRulesDelivered = true
+              return { ...result, reviewRules: rules }
+            }
+            if (result.status === "graph_search_completed") graphChecked = true
+            if (["synopsis_written", "outline_written", "draft_written", "draft_edited", "draft_created"].includes(String(result.status))) graphChecked = false
+          }
           acceptToolDraft(result)
           const targetsDraft = name === "write_draft" || name === "edit_draft"
             || ((name === "edit_file" || name === "write_file") && parseToolFilePath(request.arguments) === draftPath)
@@ -5305,16 +5386,15 @@ export class SynopsisConversationService {
         },
       })
       const unfinished = unfinishedDraftToolNote()
-      const { content, compositionReview: terminalReview } = piResult
+      const { content } = piResult
       let reviewNotice: string | undefined
       if (compositionRevisions !== undefined && input.agentMode !== "plan") {
-        const parsed = compositionReviewCandidateSchema.safeParse(terminalReview)
+        const parsed = compositionReviewCandidateSchema.safeParse(pendingCompositionReview)
         const finalReview = parsed.success ? parsed.data : undefined
         if (declined || unfinished) {
           reviewNotice = "本轮构思未完成，临时稿未保存为草稿版本。"
-        } else if (finalReview === undefined || pendingCompositionReview === undefined
-          || digest(finalReview) !== digest(pendingCompositionReview)) {
-          reviewNotice = "本轮缺少与工具回执一致的最终双审结论，未保存草稿版本。"
+        } else if (finalReview === undefined || !piResult.compositionComplete) {
+          reviewNotice = "本轮未完成有效双审，未保存草稿版本。"
         } else if (finalReview.verdict !== "pass") {
           reviewNotice = "本轮双审未通过，未保存草稿版本。"
         } else {
@@ -5631,6 +5711,7 @@ export class SynopsisConversationService {
       let streamedReasoning = ""
       const thinkingRound = attempt + 1
       let compactedEstimate: number | undefined
+      let firstVolumeCandidate: string | undefined
       let execution
       const recordModelUsage = async (usage: PhaseModelUsage) => {
         const calls = Math.max(1, usage.modelCalls ?? 1)
@@ -5666,6 +5747,7 @@ export class SynopsisConversationService {
             const usage = discussFailedModelUsage(error)
             if (usage) synopsisConversationStreamHub.addUsage(input.projectId, usage, this.dependencies.now())
           },
+          ...(memory ? { authorMemory: memory.fold } : {}),
           request,
           ...(lastRequestInputTokens === undefined ? {} : { lastRequestInputTokens }),
           triggerRatio: settings?.execution.contextCompactionThresholdRatio
@@ -5701,6 +5783,7 @@ export class SynopsisConversationService {
               }
             }
             storedContext = [...await this.dependencies.conversation.listDiscussContextMessages(input.sessionId)]
+            await commitMemory(event.hiddenMessageIds, input.signal)
             if (event.estimatedInputTokens !== undefined) {
               compactedEstimate = event.estimatedInputTokens
               sendCompactedEstimate = event.estimatedInputTokens
@@ -5761,7 +5844,8 @@ export class SynopsisConversationService {
               }
               if (firstVolumeText) {
                   const guidance = phasePrompt.text.replace(/^输出 JSON：顶层含[^\n]*\n?/mu, "")
-                  const text = `${guidance}\n\n卷级首次写入使用纯文本。按顺序输出 <compose-volume-synopsis>、<compose-volume-outline>、<compose-volume-meta>，每个开闭标签独占一行。前两块写完整 Markdown，最后一块依次填写 targetChapterCount: 正整数 和 targetWordCount: 正整数。写作设置 creationDeskSettings 用 <writing-settings> 独立块，每行一个键值（key: value），只允许以下键名，禁止自造或改写字段名：novelMajorCategoryRulePath、novelSubcategoryRulePath、descriptionRulePath、proseStyleRulePath、minimumWordCount、maximumWordCount、boundaryPace、causalityFocus。三条规则路径必须逐字引用本轮已提供的真实候选路径；字数须同时给最小值和最大值；boundaryPace 取 advance_allowed 或 hold_without_resolution；causalityFocus 取 auto、buildup、action 或 payoff。只补写作设置时可单独提交写作设置块。如需本轮结束后自动继续下一轮，另起一行写 <continue-turn/>。读取资料用原生读取工具；不输出 JSON 封套。\n\n${textToolFormat}`
+                  const planInstruction = firstVolumeRepair() ?? "按顺序输出 <compose-volume-synopsis>、<compose-volume-outline>、<compose-volume-meta>。卷梗概与卷大纲是两份独立 Markdown。作者贴入的长文作为素材，除非作者明确要求逐字保存，否则提炼成卷级梗概，避免复述整份素材。"
+                  const text = `${guidance}\n\n卷级首次写入使用纯文本。${planInstruction} 每个开闭标签独占一行。卷目标块依次填写 targetChapterCount: 正整数 和 targetWordCount: 正整数。写作设置 creationDeskSettings 用 <writing-settings> 独立块，每行一个键值（key: value），只允许以下键名，禁止自造或改写字段名：novelMajorCategoryRulePath、novelSubcategoryRulePath、descriptionRulePath、proseStyleRulePath、minimumWordCount、maximumWordCount、boundaryPace、causalityFocus。三条规则路径必须逐字引用本轮已提供的真实候选路径；字数须同时给最小值和最大值；boundaryPace 取 advance_allowed 或 hold_without_resolution；causalityFocus 取 auto、buildup、action 或 payoff。只补写作设置时可单独提交写作设置块。如需本轮结束后自动继续下一轮，另起一行写 <continue-turn/>。读取资料用原生读取工具；不输出 JSON 封套。\n\n${textToolFormat}`
                   return { ...phasePrompt, text, digest: digest(text) }
                 }
               if (discussionOnlyScope && input.readOnlyCompose !== true) {
@@ -5947,6 +6031,7 @@ export class SynopsisConversationService {
             })
             execution = { ...execution, result: { ...execution.result, artifact: { ...parsed, ...(continueTurn ? { continueTurn: true } : {}) } } }
           } else if (firstVolumeText && !creativeSetupText && !("toolRequest" in artifact)) {
+            firstVolumeCandidate = rawText
             const { prose, ...settings } = parseComposeWritingSettings(rawText)
             const parsedChoices = prose.includes("<creative-choices>") ? parseDiscussChoices(prose) : undefined
             const proseWithoutChoices = parsedChoices?.assistantMessage ?? prose
@@ -5959,7 +6044,10 @@ export class SynopsisConversationService {
             // Parse the block region only, then merge the surrounding prose back for display.
             const blockStart = proseWithoutChoices.search(/<compose-volume-[a-z-]+\b/u)
             const lastClose = [...proseWithoutChoices.matchAll(/<\/compose-volume-[a-z-]+>/gu)].at(-1)
-            const blockEnd = lastClose === undefined ? -1 : (lastClose.index ?? 0) + lastClose[0].length
+            const lastCloseEnd = lastClose === undefined ? -1 : (lastClose.index ?? 0) + lastClose[0].length
+            // Keep an unfinished tag in the document so the parser can report the actual missing close.
+            const blockEnd = lastCloseEnd < 0 || /<\/?compose-/iu.test(proseWithoutChoices.slice(lastCloseEnd))
+              ? proseWithoutChoices.length : lastCloseEnd
             const hasBlocks = blockStart >= 0 && blockEnd > blockStart
             const blockDocument = hasBlocks ? proseWithoutChoices.slice(blockStart, blockEnd) : proseWithoutChoices
             const stripCodeFences = (value: string): string => value.replace(/^\s*```[a-zA-Z]*\s*$/gmu, "").trim()
@@ -6051,6 +6139,20 @@ export class SynopsisConversationService {
           attempt += 1
           continue
         }
+        if (firstVolumeText && !creativeSetupText && error instanceof ModelTextOutputTruncatedError) {
+          if (textProtocolRetries < 1 && canRetry()) {
+            textProtocolRetries += 1
+            rememberFirstVolumeFields(error.rawResponse)
+            await noteDiscussBlock("volume_output_truncated", "上次卷规划达到模型输出上限，回包未完整结束。")
+            if (firstVolumeRepair() === undefined) {
+              repairHints.push("请缩短卷大纲；除非作者要求逐字保存，也可提炼卷梗概。确保每个标签闭合。")
+            }
+            attempt += 1
+            continue
+          }
+          await noteDiscussBlock("model_result_rejected", message)
+          throw new SynopsisInvalidStateError(`卷规划未完成，本次模型回包未写入卷文件。你的原文仍在讨论记录中。${message}`)
+        }
         if (isRecoverableDiscussPhaseContractError(error)) {
           await recordStepOutcome("model_contract", message)
           if (missingArtifactRetries < 2 && canRetry()) {
@@ -6065,11 +6167,19 @@ export class SynopsisConversationService {
           && textProtocolRetries < 1 && canRetry()) {
           textProtocolRetries += 1
           countUnmeasuredRetry()
-          await noteDiscussBlock("text_protocol", `${message} 查证资料使用原生 request_read，参数为 {"reads":[...]}。章节文件操作以本轮工具目录为准。使用 <tool-request> 文本块时，每行一个字段，用半角冒号，name 和 action 值不加引号，arguments 为单行 JSON。`)
+          if (firstVolumeCandidate !== undefined) {
+            rememberFirstVolumeFields(firstVolumeCandidate)
+            await noteDiscussBlock("text_protocol", message)
+          } else {
+            await noteDiscussBlock("text_protocol", `${message} 查证资料使用原生 request_read，参数为 {"reads":[...]}。章节文件操作以本轮工具目录为准。使用 <tool-request> 文本块时，每行一个字段，用半角冒号，name 和 action 值不加引号，arguments 为单行 JSON。`)
+          }
           attempt += 1
           continue
         }
         await noteDiscussBlock("model_result_rejected", message)
+        if (firstVolumeCandidate !== undefined && error instanceof ComposeProtocolError) {
+          throw new SynopsisInvalidStateError(`卷规划未完成，本次模型回包未写入卷文件。你的原文仍在讨论记录中。${message}`)
+        }
         throw error
       }
       await recordModelUsage(execution.usage)

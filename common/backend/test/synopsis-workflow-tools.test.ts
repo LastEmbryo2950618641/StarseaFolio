@@ -434,6 +434,16 @@ describe("synopsis workflow progressive disclosure", () => {
     expect(callbacks.downloadOriginalWork).not.toHaveBeenCalled()
   })
 
+  it("passes sample filters without a fake title and reports host refusal at the search step", async () => {
+    const { execute, callbacks, describeTool } = setup()
+    expect(JSON.stringify(await describeTool("original_work_search"))).toContain("platform")
+    vi.mocked(callbacks.searchOriginalWork!).mockRejectedValueOnce(new Error("书库请求失败：不允许访问此主机地址"))
+    expect(await execute({ name: "original_work_search", action: "invoke", arguments: JSON.stringify({ platform: "刺猬猫" }) }))
+      .toMatchObject({ status: "error", code: "reference_access_denied", message: expect.stringContaining("未开始下载") })
+    expect(callbacks.searchOriginalWork).toHaveBeenCalledWith({ ...context, title: "", platform: "刺猬猫" })
+    expect(callbacks.downloadOriginalWork).not.toHaveBeenCalled()
+  })
+
   it("defaults original-work lookup to canon unless the user names a derivative work", async () => {
     const { execute, describeTool } = setup()
     const result = await describeTool("original_work_search")

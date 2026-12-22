@@ -106,7 +106,7 @@ export type SynopsisTodoWriteResult = Readonly<{
 export type SynopsisMemoryWriteInput = SynopsisToolContext & Readonly<{
   target: "index" | "topic"
   markdown: string
-  /** Required when target=topic; basename or path under 世界推演规则/Agent记忆/ */
+  /** Required when target=topic; basename or path under 提示词/系统记忆/系统提示词/ */
   filename?: string
 }>
 export type SynopsisMemoryWriteResult = Readonly<{
@@ -149,9 +149,9 @@ export type SynopsisGraphSearchResult = Readonly<{
     sourceRefs?: readonly unknown[]
   }>[]
 }>
-export type SynopsisReferenceSearchInput = SynopsisToolContext & Readonly<{ title: string }>
+export type SynopsisReferenceSearchInput = SynopsisToolContext & Readonly<{ title: string; category?: string; platform?: string }>
 export type SynopsisReferenceDownloadInput = SynopsisToolContext & Readonly<{ bookId: string; title: string; chapterLimit?: number; startChapter?: number }>
-export type SynopsisReferenceCandidate = Readonly<{ bookId?: string; title: string; url: string; synopsis?: string; author?: string; originalTitle?: string; language?: string; source?: string }>
+export type SynopsisReferenceCandidate = Readonly<{ bookId?: string; title: string; url: string; category?: string; synopsis?: string; author?: string; originalTitle?: string; language?: string; source?: string }>
 export type SynopsisReferenceResult = Readonly<{
   title: string
   output: string
@@ -522,7 +522,11 @@ const descriptions = {
     writingGuide: renderRuntimePrompt("discuss-tools", "conversation-archive-guide"),
   },
   original_work_search: {
-    parameters: { title: renderRuntimePrompt("discuss-tools", "original-work-search-parameter-title") },
+    parameters: {
+      title: renderRuntimePrompt("discuss-tools", "original-work-search-parameter-title"),
+      platform: renderRuntimePrompt("discuss-tools", "original-work-search-parameter-platform"),
+      category: renderRuntimePrompt("discuss-tools", "original-work-search-parameter-category"),
+    },
     writingGuide: renderRuntimePrompt("discuss-tools", "original-work-search-guide"),
   },
   original_work_download: {
@@ -645,7 +649,7 @@ export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, ar
       }]),
       ...(callbacks.compositionReview === undefined ? [] : [{
         name: "composition_review", displayName: "构思双审结论",
-        definition: "记录绑定当前梗概、细纲和草稿快照的候选双审结论；不定版。",
+        definition: "核对当前梗概、细纲和草稿快照，两项通过后自动保存草稿，退回时修订后复审。",
       }]),
       ...(callbacks.executeWorkflowTool === undefined ? [] : [{
         name: "chapter_workflow",
@@ -1289,9 +1293,13 @@ export async function executeSynopsisTool(input: Readonly<{
         : { ...envelope, status: query.operation === "read" ? "archive_message" : "archive_matches", result }
     }
     if (request.name === "original_work_search") {
-      const args = parseArguments(request.arguments, ["title"])
+      const args = parseArguments(request.arguments, ["title", "platform", "category"])
       if (callbacks.searchOriginalWork === undefined) throw new Error("原作搜索不可用")
-      const result = await callbacks.searchOriginalWork({ ...context, title: requiredText(args, "title") })
+      const platform = args.platform === undefined ? undefined : requiredText(args, "platform")
+      const category = args.category === undefined ? undefined : requiredText(args, "category")
+      const title = args.title === undefined && (platform || category) ? "" : requiredText(args, "title")
+      const result = await callbacks.searchOriginalWork({ ...context, title,
+        ...(platform ? { platform } : {}), ...(category ? { category } : {}) })
       return { ...envelope, status: result.candidateUrls?.length === 0 ? "reference_search_empty" : "reference_candidates_found", result }
     }
     if (request.name === "original_work_download") {
@@ -1360,6 +1368,12 @@ export async function executeSynopsisTool(input: Readonly<{
     if (request.name === "original_work_download"
       && /只能下载本次原作搜索返回|没有可核对的作品简介|书籍详情与搜索候选不匹配/iu.test(errorMessage)) {
       return { ...envelope, status: "reference_candidate_rejected", code: "candidate_not_verified", message: errorMessage }
+    }
+    if (request.name === "original_work_search" || request.name === "original_work_download") {
+      const search = request.name === "original_work_search"
+      const denied = /不允许访问此主机地址|(?:^|\D)403(?:\D|$)|Forbidden/iu.test(errorMessage)
+      return { ...envelope, status: "error", code: denied ? "reference_access_denied" : "tool_failed",
+        message: `${search ? "书库搜索失败，未开始下载" : "书库下载或导入失败"}。${errorMessage.trim()}` }
     }
     return { ...envelope, ...(path === undefined ? {} : { path }), status: "error", code: "tool_failed", message: errorMessage }
   }

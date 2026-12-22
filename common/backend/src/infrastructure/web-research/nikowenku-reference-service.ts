@@ -6,14 +6,14 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import type { WorkspacePort } from "../../application/workspace/ports/workspace-port.js"
 import { renderRuntimePrompt } from "../../core/runtime-prompt.js"
 
-const defaultSite = "https://111.229.32.85/nikowenku-archive/"
+const defaultSite = "https://nikoniko.cn/nikowenku-archive/"
 const maxTextBytes = 64 * 1024 * 1024
 const maxOutputBytes = 1024 * 1024
 const validId = /^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,79}$/u
 const unusableSynopsis = /^(?:completed|ongoing|complete|完结|连载中|已完结|已完成|unknown|n\/?a|none|无)$/iu
 type RunProcess = (binary: string, args: string[], cwd: string, signal?: AbortSignal, env?: NodeJS.ProcessEnv) => Promise<{ stdout: string; stderr: string }>
-type Book = { id: string; title: string; originalTitle?: string; author?: string; description?: string; updatedAt?: string; chapterCount?: number; wordCount?: number; language?: string; source?: { name?: string }; files?: Array<{ kind: string; bytes: number }> }
-type Candidate = { bookId: string; title: string; url: string; synopsis?: string; author?: string; originalTitle?: string; language?: string; source?: string }
+type Book = { id: string; title: string; category?: string; originalTitle?: string; author?: string; description?: string; updatedAt?: string; chapterCount?: number; wordCount?: number; language?: string; source?: { name?: string }; files?: Array<{ kind: string; bytes: number }> }
+type Candidate = { bookId: string; title: string; url: string; category?: string; synopsis?: string; author?: string; originalTitle?: string; language?: string; source?: string }
 type TextTools = { decodeBook: (bytes: Buffer) => { text: string; encoding: string }; indexBook: (text: string) => { text: string; chapters: Array<{ title: string; volume: string; start: number; end: number }> } }
 
 function bookRecord(value: unknown): Book {
@@ -39,17 +39,29 @@ export class NikowenkuReferenceService {
     if (!this.site.pathname.endsWith("/")) this.site.pathname += "/"
   }
 
-  public async search(title: string, workspaceRootRef: string, signal?: AbortSignal) {
-    if (!title.trim() || title.length > 200) throw new Error("原作标题须为 1..200 个字符")
+  public async search(title: string, workspaceRootRef: string, signal?: AbortSignal,
+    filters: Readonly<{ platform?: string; category?: string }> = {}) {
     const key = resolve(workspaceRootRef)
     // A new search immediately invalidates old candidates, including when it fails.
     this.candidates.delete(key)
+    const platform = filters.platform?.trim()
+    if (platform !== undefined && platform !== "刺猬猫") throw new Error("暂只支持刺猬猫平台选样，其他书库请使用准确的 category")
+    const category = filters.category?.trim() ?? (platform ? "刺猬猫免费章节" : undefined)
+    if (category !== undefined && (!category || category.length > 80 || category === "全部")) throw new Error("请指定书库分类全名，最多 80 个字符")
+    if (platform && category !== "刺猬猫免费章节") throw new Error("平台与书库分类不匹配")
+    if ((!title.trim() && !category) || title.length > 200) throw new Error("原作标题须为 1..200 个字符，按分类选择时可以省略")
     const runtime = await this.runtime(signal)
-    const result = await this.run(runtime, ["search", title, "--limit", "20", "--json"], this.directory(workspaceRootRef), signal)
-    const parsed = JSON.parse(result.stdout) as { books?: unknown; total?: unknown }
+    const parsed: { books?: unknown; total?: unknown } = category
+      ? await this.searchCategory(category, title, signal)
+      : JSON.parse((await this.run(runtime, ["search", title, "--limit", "20", "--json"], this.directory(workspaceRootRef), signal)).stdout)
     const total = typeof parsed.total === "number" ? parsed.total : Number.NaN
     if (!Array.isArray(parsed.books) || !Number.isSafeInteger(total) || total < 0 || parsed.books.length > 20) throw new Error("小说书库返回了无效的搜索结果")
-    const candidates = parsed.books.map(bookRecord).map((book): Candidate => ({
+    const records = parsed.books.map(bookRecord)
+    if (category && records.some(book => book.category !== category || (platform && book.source?.name !== platform))) {
+      throw new Error("书库返回了与指定分类或平台不符的候选，请核对书库分类")
+    }
+    const candidates = records.map((book): Candidate => ({
+      ...(typeof book.category === "string" ? { category: book.category } : {}),
       bookId: book.id, title: book.title, url: new URL(`?book=${encodeURIComponent(book.id)}`, this.site).href,
       ...(book.description ? { synopsis: book.description.slice(0, 4000) } : {}),
       ...(book.author ? { author: book.author } : {}),
@@ -62,7 +74,7 @@ export class NikowenkuReferenceService {
     const score = (candidate: Candidate) => candidate.title.toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu, "") === normalized ? 2 : candidate.title.toLocaleLowerCase().includes(title.toLocaleLowerCase()) ? 1 : 0
     candidates.sort((a, b) => score(b) - score(a))
     this.candidates.set(key, new Map(candidates.map(candidate => [candidate.bookId, candidate])))
-    return { title, candidates, candidateUrls: candidates.map(candidate => candidate.url), output: renderRuntimePrompt("original-work-evidence", "search-summary", { total }) }
+    return { title: title || category || platform || "", candidates, candidateUrls: candidates.map(candidate => candidate.url), output: renderRuntimePrompt("original-work-evidence", "search-summary", { total }) }
   }
 
   public async download(input: Readonly<{ bookId: string; title: string; workspaceRootRef: string; workspace: WorkspacePort; chapterLimit?: number; startChapter?: number; signal?: AbortSignal }>) {
@@ -162,6 +174,29 @@ export class NikowenkuReferenceService {
         count: selected.length,
       }),
     }
+  }
+
+  // The pinned CLI has no category parameter. Query only the same site's public catalogue.
+  private async searchCategory(category: string, title: string, signal?: AbortSignal): Promise<{ books?: unknown; total?: unknown }> {
+    if (process.platform === "android" || process.env.WORLDSEED_RUNTIME === "android") {
+      throw new Error("Android 暂不支持从原作书库搜索或下载，请使用已导入的本地参考资料。")
+    }
+    const url = new URL("api/library", this.site)
+    url.search = new URLSearchParams({ category, q: title, page: "1", pageSize: "20", sort: "title" }).toString()
+    const timeout = AbortSignal.timeout(30_000)
+    const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: "error" })
+    if (!response.ok || !response.body) {
+      await response.body?.cancel()
+      throw new Error(`书库分类请求失败：HTTP ${response.status}`)
+    }
+    const chunks: Buffer[] = []
+    let size = 0
+    for await (const chunk of response.body) {
+      size += chunk.length
+      if (size > maxOutputBytes) throw new Error("小说书库输出超过安全上限")
+      chunks.push(Buffer.from(chunk))
+    }
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"))
   }
 
   private directory(workspace: string) { return join(this.dataRoot, createHash("sha256").update(resolve(workspace)).digest("hex").slice(0, 20)) }

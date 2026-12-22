@@ -69,6 +69,49 @@ const question = { question: "第二章从哪里切入？", options: [{ label: "
 const peekQuestion = (h: ChapterHarness, sessionId: string) => rpc<SynopsisConversationStreamSnapshot>(h.facade, h, "synopsis.conversation.streamPeek", { sessionId })
 const answerQuestion = (h: ChapterHarness, payload: object) => rpc<{ accepted: true }>(h.facade, h, "synopsis.conversation.answerQuestion", payload)
 
+it.runIf(process.env.STARSEAFOLIO_LIVE_WENKU === "1")("imports two free platform samples and reads their chapters through Pi", async () => {
+  const chosen: { bookId: string; title: string }[] = []
+  const paths: string[] = []
+  let step = 0
+  const h = await book(context => {
+    const receipt = piReceipts(context).at(-1)
+    if (receipt?.status === "error") throw new Error(String(receipt.message))
+    switch (++step) {
+      case 1: return piCall("original_work_search", { action: "describe" })
+      case 2: return piCall("original_work_search", { action: "invoke", arguments: JSON.stringify({ platform: "刺猬猫" }) })
+      case 3: {
+        expect(receipt.status).toBe("reference_candidates_found")
+        for (const id of ["ciweimao-100000033", "ciweimao-100000013"]) {
+          const candidate = receipt.result.candidates.find((row: { bookId: string }) => row.bookId === id)
+          expect(candidate).toMatchObject({ category: "刺猬猫免费章节", source: "刺猬猫" })
+          expect(candidate.synopsis.length).toBeGreaterThan(12)
+          chosen.push({ bookId: id, title: candidate.title })
+        }
+        return piCall("original_work_download", { action: "describe" })
+      }
+      case 4: case 6: return piCall("original_work_download", { action: "invoke",
+        arguments: JSON.stringify({ ...chosen[paths.length], chapterLimit: 1 }) })
+      case 5: case 7: {
+        expect(receipt.status).toBe("reference_imported")
+        const path = receipt.result.importedFiles[1]
+        expect(path).toContain(chosen[paths.length]!.bookId)
+        paths.push(path)
+        return piCall("read_file", { path })
+      }
+      default: expect(step).toBe(8); return fauxAssistantMessage("已读取两本书的免费章节。")
+    }
+  })
+  const sent = await chat(h, "选两本刺猬猫免费章节作为文风样本，每本只导入并阅读一章。")
+  const receipts = nativeRows(h, sent.session.sessionId).flatMap(m => m.role === "toolResult" && m.toolName === "read_file" && m.content[0]?.type === "text" ? [JSON.parse(m.content[0].text)] : [])
+  expect(receipts).toHaveLength(2)
+  for (const [i, receipt] of receipts.entries()) {
+    expect(receipt.status).toBe("file_read")
+    const chapter = await h.workspace.readMarkdown(h.workspaceRootRef, paths[i]!)
+    expect(chapter.replace(/^#.*\n/u, "").trim().length).toBeGreaterThan(0)
+    expect(receipt.result.content === chapter).toBe(true)
+  }
+}, 150_000)
+
 it("gives Pi committed graph revisions and bounded relation walks without publishing or writing", async () => {
   const from = randomUUID(), to = randomUUID(), link = randomUUID()
   const old = randomUUID(), current = randomUUID(), destination = randomUUID(), relation = randomUUID(), pending = randomUUID()
@@ -286,6 +329,55 @@ it.each([
     if ((await peekQuestion(h, sessionId).catch(() => undefined))?.pendingQuestion) {
       await rpc(h.facade, h, "synopsis.conversation.discardLastUserTurn", { sessionId })
     }
+  }
+})
+
+it("commits author preferences on a successful fold and reloads conditional guidance after reopening the book", async () => {
+  const topic = "提示词/系统记忆/系统提示词/系统记忆.md", index = "提示词/系统记忆/系统提示词/MEMORY.md"
+  const quote = "今后整本书台词已说清时别再复述情绪。"
+  const benefit = "让读者靠台词自行判断怒意"
+  const exception = "口是心非时保留内心反差"
+  let folds = 0
+  const h = await book(() => fauxAssistantMessage("讨论到这里。"), undefined, {
+    contextWindow: 24000,
+    compressContext: async ({ authorMemory }) => {
+      const source = authorMemory?.sources.find(item => item.text.includes(quote))
+      if (source) folds++
+      const item = { key: "情绪复述", scope: "book" as const, when: "台词已说清时", change: "删去重复的情绪说明",
+        readerBenefit: benefit, exception, evidence: [{ id: source?.id ?? "missing", quote }] }
+      return { summary: "讨论过第一个场景。", memories: [item,
+        { ...item, scope: "observation" as const, key: "一次观察", change: "单次改法不进入请求" },
+        { ...item, key: "伪反馈", evidence: [{ id: "assistant", quote: "讨论到这里。" }] }],
+        usage: { inputTokens: 120, outputTokens: 29, latencyMs: 1 } }
+    },
+  })
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, index, "# 手工索引\n- 保留旧条目\n")
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, topic, "手工记录保留。\n")
+  const settings = await rpc<ProjectSettings>(h.facade, h, "project.settings.read")
+  await rpc(h.facade, h, "project.settings.save", { settings: { ...settings,
+    execution: { ...settings.execution, contextCompactionThresholdRatio: 0.5, contextCompressionTargetRatio: 0.4 } } })
+  await chat(h, quote + "站台的灯亮了。".repeat(2300))
+  await chat(h, "换个场景。" + "站台的灯灭了。".repeat(1700))
+  expect(folds).toBe(1)
+  const written = await h.workspace.readMarkdown(h.workspaceRootRef, topic)
+  for (const text of [benefit, exception, quote, "手工记录保留", "一次观察"]) expect(written).toContain(text)
+  expect(written).not.toContain("伪反馈")
+  expect(await h.workspace.readMarkdown(h.workspaceRootRef, index)).toMatch(/保留旧条目[\s\S]*系统记忆\.md/u)
+  await h.facade.close(); facades.delete(h.facade)
+  const requests: TranscriptContext[] = []
+  const reopened = new BackendFacade(await BackendContainer.open({ applicationDataRoot: h.applicationDataRoot, promptPackageRoot,
+    model: piAuthorFixture(context => { requests.push(context); return fauxAssistantMessage("已核对场景。") }) }))
+  facades.add(reopened)
+  for (const brief of ["台词已经明说我很生气，看看后一句。", "他在说反话，这次我明确要保留内心反差。"]) {
+    await chat({ ...h, facade: reopened }, brief)
+    const request = requests.at(-1)!
+    const snapshot = request.messages.find(m => m.role === "user" && typeof m.content === "string" && m.content.startsWith("以下是本书当前材料快照"))
+    expect(JSON.stringify(snapshot)).toContain(benefit)
+    expect(JSON.stringify(snapshot)).toContain(exception)
+    expect(JSON.stringify(snapshot)).not.toContain("单次改法不进入请求")
+    expect(providerSystemText(request)).toContain("属于例外就保留")
+    expect(providerSystemText(request)).toContain("作者本轮明确要求优先")
+    expect(request.messages.filter(message => message.role === "user" && message.content === brief)).toHaveLength(1)
   }
 })
 

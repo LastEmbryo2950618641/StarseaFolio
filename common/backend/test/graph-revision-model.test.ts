@@ -31,6 +31,13 @@ describe("graph revision model", () => {
     expect(wrapped.compressContext).toBeUndefined()
   })
 
+  it("forwards the Pi author model so chapter ingest can keep one append-only session", () => {
+    const fake = new FakeAiModelAdapter()
+    const authorModel = { model: {}, streamFn: () => undefined, thinkingLevel: "off" } as unknown as NonNullable<AIModelPort["authorModel"]>
+    const wrapped = createGraphRevisionModel({ info: fake.info, authorModel, execute: fake.execute.bind(fake) }, () => undefined)
+    expect(wrapped.authorModel).toBe(authorModel)
+  })
+
   it("keeps canonical prose, rules and this task while projecting out other phase exchanges", async () => {
     const input = request()
     const messages: VisibleModelContextMessage[] = ["system_rules", "canonical_chapter", "chapter_revision", "phase_request", "phase_response", "phase_instruction"].map((kind, sequence) => ({

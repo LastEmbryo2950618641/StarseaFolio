@@ -37,7 +37,7 @@ import type {
   PhaseModelExecution,
   PromptResourcePort,
 } from "../../../application/index.js"
-import { draftStyleEditSkillIds, prepareIngestionPhase } from "../../../application/turns/ports/ai-model-port.js"
+import { draftStyleEditSkillIds, ModelTextOutputTruncatedError, prepareIngestionPhase } from "../../../application/turns/ports/ai-model-port.js"
 import { MODEL_CONTEXT_DELTA_HEADER, ModelContextAppender, type UserMessageBrackets } from "../../../application/index.js"
 import {
   DISCUSS_PROVIDER_TOOLS,
@@ -45,6 +45,7 @@ import {
   parseDiscussNativeToolCall,
 } from "../../../application/chapters/discuss-provider-tools.js"
 import { renderRuntimePrompt } from "../../../core/runtime-prompt.js"
+import { parseAuthorMemoryEntries } from "../../../application/chapters/agent-memory.js"
 import {
   DEFAULT_PROSE_STYLE_RULE_PATH,
   formatSelectedProseStyleSystemPrompt,
@@ -183,6 +184,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
   public async compressContext(input: ContextCompressionInput): Promise<ContextCompressionResult> {
     input.signal?.throwIfAborted()
     const client = await this.clientPromise
+    const memory = input.businessStage === undefined && input.authorMemory?.sources.length ? input.authorMemory : undefined
     const body = input.texts.map((text, index) => (
       renderRuntimePrompt("provider-auxiliary", "compression-fragment", { index: index + 1, text })
     )).join("\n\n")
@@ -193,7 +195,11 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     const messages: DeepSeekMessage[] = [
       { role: "system", content: fixedRules.text },
       ...(ingestion === undefined ? [] : [{ role: "user" as const, content: ingestion.text }]),
-      { role: "user", content: renderRuntimePrompt("provider-auxiliary", "compression-system") },
+      { role: "user", content: memory ? renderRuntimePrompt("provider-auxiliary", "compression-author-memory", {
+        sources: JSON.stringify(memory.sources.map(({ id, fragment }) => ({ id, fragment }))),
+        existing: JSON.stringify(memory.existing.map(({ key, scope, when, change }) => ({ key, scope,
+          when: when.slice(0, 50), change: change.slice(0, 50) }))),
+      }, undefined, true) : renderRuntimePrompt("provider-auxiliary", "compression-system") },
       {
         role: "user",
         content: renderRuntimePrompt("provider-auxiliary", "compression-request", { body }),
@@ -206,14 +212,25 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       ...this.completionThinking(),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
       maxTokens: this.outputCeiling,
+      ...(memory ? this.jsonCompletionFormat() : {}),
     })
-    const summary = (response.content ?? "").trim()
-    if (summary.length === 0) {
-      throw new DeepSeekModelError("response", "Context compression returned empty content", response.content ?? undefined)
+    let summary = (response.content ?? "").trim()
+    let memories: ContextCompressionResult["memories"]
+    if (memory && /^[{`[]/u.test(summary)) {
+      try {
+        const result = JSON.parse(jsonCandidateText(summary, this.config.jsonModeEnabled))
+        summary = typeof result?.summary === "string" ? result.summary.trim() : ""
+        memories = parseAuthorMemoryEntries(result?.memories)
+      } catch { summary = "" }
     }
     const usage = readUsage(response.usage)
+    if (summary.length === 0) {
+      throw new DeepSeekModelError("response", "Context compression returned empty content", response.content ?? undefined,
+        { ...usage, model: this.info.model, latencyMs: Math.max(0, Date.now() - startedAt) })
+    }
     return {
       summary,
+      ...(memories?.length ? { memories } : {}),
       usage: {
         inputTokens: usage.inputTokens,
         lastRequestInputTokens: usage.inputTokens,
@@ -744,12 +761,17 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
           }
           const toolCalls = response.toolCalls ?? []
           const toolCall = toolCalls[0]
-          if (response.finishReason === "length" || response.finishReason === "content_filter") {
+          const finishReason = response.finishReason ?? ""
+          const hitOutputLimit = ["length", "max_tokens", "max_output_tokens"].includes(finishReason)
+          if (hitOutputLimit || finishReason === "content_filter") {
             // Partial native tool JSON should repair into smaller write_draft chunks, not hard-stop.
             if (toolCall !== undefined && toolCall.name !== "request_read") {
               throw new SyntaxError(
-                `工具调用在输出截断前未完成（finishReason=${response.finishReason}）。请改用更短的 write_draft mode=chunk 分块续传。`,
+                `工具调用在输出截断前未完成（finishReason=${finishReason}）。请改用更短的 write_draft mode=chunk 分块续传。`,
               )
+            }
+            if (hitOutputLimit && toolCall === undefined) {
+              throw new ModelTextOutputTruncatedError(raw, executionUsage(), finishReason)
             }
             throw new Error("讨论输出未完整结束，本次响应不会写入。")
           }
@@ -956,6 +978,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
           },
         }
       } catch (error) {
+        if (error instanceof ModelTextOutputTruncatedError) throw error
         lastError = error
         const dedicatedCitationRepair = repairAttempt >= this.config.maxSchemaRepairAttempts
           && request.phase === "synopsis_discuss" && error instanceof UnreadableCitationError && !citationRepairUsed
@@ -1040,7 +1063,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       executionUsage(),
     )
     } catch (error) {
-      if (error instanceof DeepSeekModelError && error.usage !== undefined) throw error
+      if (error instanceof ModelTextOutputTruncatedError || (error instanceof DeepSeekModelError && error.usage !== undefined)) throw error
       if (modelCalls === 0) throw error
       throw new DeepSeekModelError(error instanceof DeepSeekModelError ? error.kind : "response", formatError(error), lastRawResponse, executionUsage())
     } finally {

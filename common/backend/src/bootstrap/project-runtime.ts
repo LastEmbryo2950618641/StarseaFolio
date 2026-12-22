@@ -1479,7 +1479,7 @@ export class ProjectRuntime {
     return new SynopsisConversationService({
       chapterFileTools: this.chapterFileTools,
       creativeSetup: new SqliteCreativeSetupRepository(this.database),
-      searchOriginalWork: async (input) => this.nikowenku.search(input.title, input.workspaceRootRef, input.signal),
+      searchOriginalWork: async (input) => this.nikowenku.search(input.title, input.workspaceRootRef, input.signal, input),
       searchGraph: (input) => this.database.transaction().execute(async (snapshot) => {
         input.signal?.throwIfAborted()
         const graph = new SqliteGraphRepository(snapshot)

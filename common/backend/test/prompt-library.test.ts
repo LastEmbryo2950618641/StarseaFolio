@@ -172,7 +172,7 @@ describe("prompt library", () => {
     const prompts = new NodePromptResourceAdapter(packageRoot, library)
     const compose = await prompts.loadComposePrompt("full")
     const discuss = await prompts.loadDefaultPromptPack("synopsis_discuss")
-    expect(compose.text).toContain("<composition-review-result>")
+    expect(compose.text).toContain("无需额外回复")
     expect(compose.text).toContain("两审都通过，才保存最终草稿版本")
     expect((await prompts.loadComposePrompt()).text).not.toMatch(/<composition-review-result>|## 完整构思|## 直接编辑|## 只读终审/u)
     const edit = (await prompts.loadComposePrompt("edit")).text
