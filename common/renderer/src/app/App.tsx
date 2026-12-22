@@ -111,6 +111,7 @@ import { readPlanningFile } from "../features/editor/read-planning-file.js"
 import { BackendWaitTimeoutDialog } from "../features/status/BackendWaitTimeoutDialog.js"
 import { RightRail, summarizeSynopsisStreamTokenMetrics, summarizeSynopsisUsageTokenMetrics, type TaskTokenMetrics } from "../features/status/RightRail.js"
 import { RightPanelViewport } from "../features/status/RightPanelViewport.js"
+import { isMarkdownDocumentPath, MarkdownSidePanel } from "../features/editor/MarkdownSidePanel.js"
 import { type ModelProfile } from "../features/settings/ModelConfigurationDialog.js"
 import { loadNetworkPreferences, modelProxyOptions } from "../features/settings/network-preferences.js"
 import { AppUpdateDialog } from "../features/settings/AppUpdateDialog.js"
@@ -145,6 +146,11 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
   const [workspaceFilePaths, setWorkspaceFilePaths] = useState<readonly string[]>([])
   const [selectedPath, setSelectedPath] = useState<string>()
   const [rightPanelOpen, setRightPanelOpen] = useState(false)
+  const [mdPanelPath, setMdPanelPath] = useState<string>()
+  const [mdPanelContent, setMdPanelContent] = useState("")
+  const [mdPanelError, setMdPanelError] = useState<string>()
+  const mdPanelPathRef = useRef<string | undefined>(undefined)
+  mdPanelPathRef.current = mdPanelPath
   const [lineageMode, setLineageMode] = useState(false)
   const [browseChapters, setBrowseChapters] = useState(false)
   const [browseChapterSequence, setBrowseChapterSequence] = useState<number>()
@@ -861,6 +867,31 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
   }, [loadHistoryGraph, project])
 
   useEffect(() => { void refreshWorkspace() }, [refreshWorkspace])
+  useEffect(() => {
+    if (project === undefined || mdPanelPath === undefined) return
+    let cancelled = false
+    const refreshPanel = async (): Promise<void> => {
+      try {
+        const result = await invokeBackend<{ content: string }>("workspace.read", {
+          projectId: project.projectId,
+          workspaceRootRef: project.workspaceRootRef,
+          relativePath: mdPanelPath,
+        })
+        if (cancelled || mdPanelPathRef.current !== mdPanelPath) return
+        setMdPanelContent((current) => current === result.content ? current : result.content)
+        setMdPanelError(undefined)
+      } catch (cause) {
+        if (cancelled || mdPanelPathRef.current !== mdPanelPath) return
+        setMdPanelError(cause instanceof Error ? cause.message : String(cause))
+      }
+    }
+    void refreshPanel()
+    const timer = setInterval(() => { void refreshPanel() }, 1_000)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [mdPanelPath, project])
   useEffect(() => { void refreshHistory() }, [refreshHistory])
   useEffect(() => {
     synopsisStreamRef.current = synopsisStream
@@ -1012,6 +1043,34 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
     setChapterDraftVersions(drafts.versions)
     if (shouldMonitorChapterRevision(revision.graphSyncStatus)) {
       void monitorChapterRevision(revisionTaskId)
+    }
+  }
+
+  const closeMarkdownSidePanel = (): void => {
+    mdPanelPathRef.current = undefined
+    setMdPanelPath(undefined)
+    setMdPanelContent("")
+    setMdPanelError(undefined)
+  }
+
+  const openMarkdownSidePanel = async (path: string): Promise<void> => {
+    if (project === undefined || !isMarkdownDocumentPath(path)) return
+    mdPanelPathRef.current = path
+    setMdPanelPath(path)
+    setMdPanelError(undefined)
+    setRightPanelOpen(true)
+    if (mobileLayout) setMobilePane("details")
+    try {
+      const result = await invokeBackend<{ content: string }>("workspace.read", {
+        projectId: project.projectId,
+        workspaceRootRef: project.workspaceRootRef,
+        relativePath: path,
+      })
+      if (mdPanelPathRef.current !== path) return
+      setMdPanelContent(result.content)
+    } catch (cause) {
+      if (mdPanelPathRef.current !== path) return
+      setMdPanelError(cause instanceof Error ? cause.message : String(cause))
     }
   }
 
@@ -3443,6 +3502,10 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
     replaceOpenedDocuments([])
     setProject(next)
     setRightPanelOpen(false)
+    mdPanelPathRef.current = undefined
+    setMdPanelPath(undefined)
+    setMdPanelContent("")
+    setMdPanelError(undefined)
     setReport({ inventory: [], issues: [] })
     setWorkspaceFilePaths([])
     setUnpublishedDrafts([])
@@ -3602,7 +3665,8 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
     }
     : undefined
   const rightPanelAvailable = !lineageMode && (
-    selectedPath === undefined
+    mdPanelPath !== undefined
+    || selectedPath === undefined
     || showChapterConversation
     || browseChapters
   )
@@ -3813,9 +3877,16 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
       <Panel id="workbench-files" order={0} defaultSize={19} minSize={14} maxSize={28} collapsible>
         <WorkspaceTree
           entries={report.inventory}
-          selectedPath={selectedPath ?? openedDocumentPath}
+          selectedPath={selectedPath ?? openedDocumentPath ?? mdPanelPath}
           lineageActive={lineageMode}
-          onSelect={(path) => { void openFile(path).then(() => { setMobilePane("editor") }) }}
+          onSelect={(path) => {
+            if (isMarkdownDocumentPath(path)) {
+              void openMarkdownSidePanel(path)
+              return
+            }
+            closeMarkdownSidePanel()
+            void openFile(path).then(() => { setMobilePane("editor") })
+          }}
           onSelectLineage={() => { void openSettingsLineage().then(() => { setMobilePane("editor") }) }}
           onRefresh={() => void refreshWorkspace()}
           onCreateMarkdown={(destination) => { createWorkspaceMarkdown(destination) }}
@@ -3851,7 +3922,10 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
             }
           })}
           {...(documentTabNotice === undefined ? {} : { documentTabNotice })}
-          onSelectDocument={(path) => { void openFile(path) }}
+          onSelectDocument={(path) => {
+            if (!isMarkdownDocumentPath(path)) closeMarkdownSidePanel()
+            void openFile(path)
+          }}
           onCloseDocument={(path) => { void closeDocuments([path]) }}
           onCloseDocuments={(paths) => { void closeDocuments(paths) }}
           onBeforeDocumentLeaveReady={registerBeforeDocumentLeave}
@@ -3994,7 +4068,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
       <PanelResizeHandle className="resize-handle"><PanelRightClose size={12} /></PanelResizeHandle>
             <Panel id="workbench-details" order={2} defaultSize={25} minSize={20} maxSize={38} collapsible onCollapse={() => { setRightPanelOpen(false) }} className="workbench-right-panel">
               {mobileLayout && mobilePane === "details" ? <button type="button" className="mobile-detail-back" onClick={() => { void openChapterPanel() }}><ArrowLeft size={16} />返回章节列表</button> : null}
-              <RightPanelViewport
+              {mdPanelPath === undefined ? <RightPanelViewport
                 chapterMode={rightPanelChapterMode}
                 chapterPanel={browseChapters
                   ? <ChapterBrowseDetailRail
@@ -4055,7 +4129,13 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
                     setPostCommitNotice("已从章节入库继续；请以右侧进度与对话最新回复为准。")
                   }}
                 />}
-        />
+        /> : <MarkdownSidePanel
+                path={mdPanelPath}
+                content={mdPanelContent}
+                {...(mdPanelError === undefined ? {} : { error: mdPanelError })}
+                onClose={closeMarkdownSidePanel}
+                onOpenInEditor={(path) => { void openFile(path).then(() => { setMobilePane("editor") }) }}
+              />}
       </Panel>
           </>
         : null}

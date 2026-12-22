@@ -9,6 +9,7 @@ import { invokeBackend } from "../src/api/client.js"
 import { MobileWorkbenchNavigation } from "../src/components/MobileWorkbenchNavigation.js"
 import { EditorArea } from "../src/features/editor/EditorArea.js"
 import { ChapterWorkspaceRail } from "../src/features/editor/ChapterWorkspaceRail.js"
+import { isMarkdownDocumentPath, MarkdownSidePanel } from "../src/features/editor/MarkdownSidePanel.js"
 import { ChapterBrowseDetailRail, ChapterWorkflowStageList, formatArtifactWriteStatus } from "../src/features/editor/ChapterBrowseDetailRail.js"
 import { SynopsisConversationComposer } from "../src/features/editor/SynopsisConversationComposer.js"
 import { ChapterWorkspaceToolbar } from "../src/features/editor/ChapterWorkspaceToolbar.js"
@@ -1352,6 +1353,24 @@ describe("renderer workbench UI contract", () => {
       decision: "submit",
       graphSyncStatus: "pending",
     })).toBe(true)
+  })
+
+  it("opens a sidebar markdown panel with rendered view and source toggle", () => {
+    const html = renderToStaticMarkup(React.createElement(MarkdownSidePanel, {
+      path: "设定集/readme.md",
+      content: "# 设定索引\n\n侧栏预览。",
+      onClose: () => undefined,
+    }))
+    expect(html).toContain('data-testid="md-side-panel"')
+    expect(html).toContain('data-testid="md-document-view"')
+    expect(html).toContain('data-mode="render"')
+    expect(html).toContain('data-testid="md-view-mode-source"')
+    expect(html).toContain("<h1>设定索引</h1>")
+    expect(html).toContain("侧栏预览。")
+    expect(isMarkdownDocumentPath("设定集/readme.md")).toBe(true)
+    expect(isMarkdownDocumentPath("大纲/第一卷 潮水退去时.md")).toBe(true)
+    expect(isMarkdownDocumentPath("章节正文/第一卷 潮水退去时/第一章 雨夜来信.md")).toBe(false)
+    expect(isMarkdownDocumentPath("章节正文/第一卷 潮水退去时/第一章 雨夜来信 [剧情梗概].md")).toBe(false)
   })
 
   it("renders non-chapter Markdown in rendered view by default", () => {

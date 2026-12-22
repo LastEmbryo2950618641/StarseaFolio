@@ -2747,6 +2747,15 @@ a.project-rail-download {
 .chapter-conversation-input textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--focus-ring); }
 
 .workbench-right-panel { min-height: 0; height: 100%; overflow: hidden; }
+.md-side-panel { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg-sidebar); border-left: 1px solid var(--border); }
+.md-side-panel-header { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--border-subtle); }
+.md-side-panel-title { min-width: 0; flex: 1; display: flex; flex-direction: column; }
+.md-side-panel-title strong, .md-side-panel-title small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.md-side-panel-title small { color: var(--text-muted, rgba(255,255,255,.55)); font-size: 11px; }
+.md-side-panel-header button { border: 0; background: transparent; color: inherit; cursor: pointer; display: inline-flex; align-items: center; }
+.md-side-panel .md-document-view { flex: 1; min-height: 0; }
+.md-side-panel .md-document-preview { padding: 18px 16px 28px; }
+.md-side-panel-error { margin: 16px; color: #f0b4b4; }
 .right-panel-viewport { position: relative; height: 100%; min-height: 0; overflow: hidden; background: var(--panel); }
 .right-panel-layer {
   position: absolute; inset: 0; display: flex; flex-direction: column; min-height: 0; overflow: hidden;
