@@ -54,6 +54,8 @@ export class ModelTextOutputTruncatedError extends Error {
 }
 
 export type ModelStreamPartial = Readonly<{
+  /** Discard only the in-flight request's deltas, including on terminal transport failure. */
+  resetAttempt?: true
   reasoningDelta?: string
   contentDelta?: string
 }>

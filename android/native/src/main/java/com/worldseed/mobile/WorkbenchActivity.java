@@ -67,6 +67,7 @@ public final class WorkbenchActivity extends Activity {
             File readyFile = new File(slot, "ready");
             try {
                 Files.deleteIfExists(readyFile.toPath());
+                CreativeWorkService.observe(getApplicationContext());
                 new Thread(() -> startRuntime(files, slot), "starsea-runtime").start();
                 new Thread(() -> waitForRuntime(readyFile), "starsea-startup").start();
             } catch (IOException error) {
@@ -100,7 +101,19 @@ public final class WorkbenchActivity extends Activity {
         } catch (IOException | LinkageError | RuntimeException error) {
             android.util.Log.e("StarseaFolio", "Cannot start local runtime", error);
             failure = "无法启动本机创作台，请重新打开应用。";
+        } finally {
+            CreativeWorkService.runtimeExited();
         }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        CreativeWorkService.onVisible(this);
+    }
+
+    @Override protected void onPause() {
+        CreativeWorkService.onHidden(this);
+        super.onPause();
     }
 
     private void waitForRuntime(File readyFile) {

@@ -115,6 +115,7 @@ import {
 } from "../application/world/world-evolution-projections.js"
 
 import { canResumeGraphSync } from "../application/chapters/chapter-revision-service.js"
+import { WorkActivity } from "../application/work-activity.js"
 
 export class ProjectRuntime {
   private closed = false
@@ -654,6 +655,7 @@ export class ProjectRuntime {
       input.signal?.removeEventListener("abort", abort)
       this.revisionJobs.delete(input.revisionTaskId)
     })
+    this.activity.track(done)
     this.revisionJobs.set(input.revisionTaskId, { controller, ready, done, handoffAfterRetry: retryFocus !== undefined })
     return ready
   }
@@ -761,6 +763,7 @@ export class ProjectRuntime {
     private readonly promptLibrary: PromptLibraryService,
     nikowenkuRuntimeDirectory?: string,
     private readonly chapterFileTools: ChapterFileToolsPort = createOpenCodeChapterFileTools(resolve(applicationDataRoot, "tmp", "chapter-files")),
+    private readonly activity = new WorkActivity(),
   ) {
     this.nikowenku = new NikowenkuReferenceService(applicationDataRoot, {
       ...(nikowenkuRuntimeDirectory === undefined ? {} : { runtimeDirectory: nikowenkuRuntimeDirectory }),
@@ -786,6 +789,7 @@ export class ProjectRuntime {
     nikowenkuRuntimeDirectory?: string,
     promptLibrary?: PromptLibraryService,
     chapterFileTools?: ChapterFileToolsPort,
+    activity?: WorkActivity,
   ): Promise<ProjectRuntime> {
     const database = await openProjectDatabase(internalStore.projectDatabaseRef)
     const runtime = new ProjectRuntime(
@@ -800,6 +804,7 @@ export class ProjectRuntime {
       promptLibrary ?? new PromptLibraryService(promptPackageRoot, resolve(applicationDataRoot, "prompt-library")),
       nikowenkuRuntimeDirectory,
       chapterFileTools,
+      activity,
     )
     await runtime.ensureCommittedSourceUnitIndexes()
     return runtime
@@ -1477,6 +1482,7 @@ export class ProjectRuntime {
 
   public createSynopsisConversationService(): SynopsisConversationService {
     return new SynopsisConversationService({
+      activity: this.activity,
       chapterFileTools: this.chapterFileTools,
       creativeSetup: new SqliteCreativeSetupRepository(this.database),
       searchOriginalWork: async (input) => this.nikowenku.search(input.title, input.workspaceRootRef, input.signal, input),
@@ -1901,8 +1907,10 @@ export class ProjectRuntime {
   public async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
-    await this.createSynopsisConversationService().cancelPendingQuestion(this.projectId, this.workspaceRootRef)
+    // A write checkpoint can outlive its RPC. Drain its owner before destroying the database.
+    const sending = this.createSynopsisConversationService().cancelActiveSend(this.projectId, this.workspaceRootRef)
     for (const job of this.revisionJobs.values()) job.controller.abort(new Error("应用关闭，图同步已中断"))
+    await sending
     await Promise.all([...this.revisionJobs.values()].map((job) => job.done))
     await this.waitForHistoryWrites()
     await this.database.destroy()

@@ -1,7 +1,7 @@
 import { modelListResultSchema, type ModelListPayload, type ModelListResult } from "@starseafolio/contracts"
 
 import type { ModelCatalogPort } from "../../../application/index.js"
-import { projectProxyFetch } from "../pi-author-model.js"
+import { projectModelFetch } from "../pi-author-model.js"
 import { DeepSeekModelError } from "./deepseek-model-adapter.js"
 
 export type ModelCatalogRequest = typeof fetch
@@ -16,7 +16,7 @@ export class DeepSeekModelCatalogAdapter implements ModelCatalogPort {
     const endpoint = createModelsEndpoint(input.baseUrl)
     let response: Response
     try {
-      const request = input.proxyUrl ? projectProxyFetch(input.proxyUrl) : this.request
+      const request = input.proxyUrl ? projectModelFetch({ proxyUrl: input.proxyUrl, timeoutMs: this.timeoutMs }) : this.request
       if (input.apiProtocol === "gemini_generate_content") endpoint.searchParams.set("pageSize", "1000")
       response = await request(endpoint, {
         method: "GET",

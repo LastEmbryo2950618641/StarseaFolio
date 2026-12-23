@@ -2042,6 +2042,40 @@ describe("DeepSeekAiModelAdapter", () => {
     expect(execution.usage.reasoningKind).toBeUndefined()
   })
 
+  it("discards a Chat stream without finish_reason before retrying the same phase", async () => {
+    const bodies: Buffer[] = []
+    const server = createServer(async (request, response) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      bodies.push(Buffer.concat(chunks))
+      const first = bodies.length === 1
+      const delta = first ? { reasoning_content: "坏思考", content: "半截文本",
+        tool_calls: [{ index: 0, id: "unfinished", function: { name: "write_draft", arguments: "{" } }] }
+        : { content: "完整且唯一的结果。" }
+      response.writeHead(200, { "content-type": "text/event-stream" })
+      response.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: first ? null : "stop" }] })}\n\n`)
+    })
+    await new Promise<void>(resolve => { server.listen(0, "127.0.0.1", resolve) })
+    const { port } = server.address() as AddressInfo
+    const adapter = new DeepSeekAiModelAdapter({ ...defaultDeepSeekRuntimeConfig, apiProtocol: "openai_chat_completions",
+      baseUrl: `http://127.0.0.1:${port}`, maxAttempts: 2, maxSchemaRepairAttempts: 0 },
+    { getSecret: async () => "test-key" }, new NodePromptResourceAdapter(promptRoot))
+    const onPartial = vi.fn()
+    try {
+      const result = await adapter.execute(createRequest({ phase: "synopsis_discuss" }), { outputMode: "text", onPartial })
+      expect(bodies).toHaveLength(2)
+      expect(bodies[0]!.equals(bodies[1]!)).toBe(true)
+      expect(onPartial.mock.calls.map(([part]) => part)).toEqual([{ reasoningDelta: "坏思考" }, { contentDelta: "半截文本" },
+        { resetAttempt: true }, { contentDelta: "完整且唯一的结果。" }])
+      expect(result.result.artifact).toMatchObject({ assistantMessage: "完整且唯一的结果。" })
+      expect(result.usage.modelCalls).toBe(2)
+      expect(JSON.stringify(result)).not.toMatch(/半截文本|坏思考|unfinished/u)
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => { server.close(() => resolve()) })
+    }
+  })
+
   it("retries provider connection errors before failing the phase", async () => {
     const request = createRequest()
     const fake = await new FakeAiModelAdapter(randomUUID).execute(request)

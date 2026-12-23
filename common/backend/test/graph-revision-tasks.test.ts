@@ -94,7 +94,8 @@ describe("graph revision task operations", () => {
     let entered = false
     let aborted = false
     let revisionCalls = 0
-    const harness = await openChapterHarness("Graph revision tasks", { model: {
+    const activity: boolean[] = []
+    const harness = await openChapterHarness("Graph revision tasks", { onWorkActivity: busy => activity.push(busy), model: {
       info: fake.info,
       execute: async (request, options) => {
         if (request.phase === "graph_governance") {
@@ -127,8 +128,11 @@ describe("graph revision task operations", () => {
         chapterId: chapter.chapterId, baseSourceId: chapter.sourceId, heading: chapter.heading, body: `${chapter.body}\n\nA new detail.`,
       })
       hold = true
+      await expect.poll(() => harness.container.activity.hasTasks).toBe(false)
+      activity.length = 0
       await call("chapter.submitRevision", { ...revision, mode: "direct", forced: true })
       await expect.poll(() => entered).toBe(true)
+      expect(activity).toEqual([true])
       const before = await call<{ sourceId: string; body: string }>("chapter.read", { chapterId: chapter.chapterId })
       expect(before).toMatchObject({ sourceId: chapter.sourceId, body: chapter.body })
       const tasks = await call<GraphRevisionTask[]>("chapter.graphRevision.list")
@@ -139,6 +143,7 @@ describe("graph revision task operations", () => {
       expect(tasks[0]?.activity).toMatchObject({ phase: "graph_governance", stage: "thinking", attempt: 2, reasoningCharacters: 15 })
       await call("chapter.graphRevision.cancel", revision)
       expect(aborted).toBe(true)
+      expect(activity).toEqual([true, false])
       expect(await call("chapter.read", { chapterId: chapter.chapterId })).toMatchObject(before)
       expect((await call<GraphRevisionTask[]>("chapter.graphRevision.list"))[0]).toMatchObject({ status: "cancelled", canCancel: false, canRetry: true, canContinue: true, blocksTurn: true })
       await harness.container.getCurrentRuntime()?.close()
@@ -148,6 +153,7 @@ describe("graph revision task operations", () => {
       expect((await call<GraphRevisionTask[]>("chapter.graphRevision.list"))[0]?.graphSyncTaskId).toBe(tasks[0]?.graphSyncTaskId)
       await expect.poll(async () => (await call<GraphRevisionTask[]>("chapter.graphRevision.list"))[0]?.status, { timeout: 15000 }).toBe("completed")
       expect(revisionCalls).toBe(2)
+      await expect.poll(() => activity).toEqual([true, false, true, false])
       const after = await call<{ sourceId: string; body: string }>("chapter.read", { chapterId: chapter.chapterId })
       expect(after.sourceId).not.toBe(before.sourceId)
       expect(after.body).toBe(`${chapter.body}\n\nA new detail.`)

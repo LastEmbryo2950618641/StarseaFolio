@@ -4,7 +4,7 @@ import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-wo
 import { PROTOCOL_VERSION, type ModelContextMessage, type PhaseRequestEnvelope } from "@starseafolio/contracts"
 import { describe, expect, it } from "vitest"
 
-import { runPiIngestPhase } from "../src/application/chapters/pi-ingest-turn.js"
+import { restorePiIngestHistory, runPiIngestPhase } from "../src/application/chapters/pi-ingest-turn.js"
 import type { AuthorModelBinding } from "../src/application/turns/ports/ai-model-port.js"
 
 function request(phase: PhaseRequestEnvelope["phase"], taskId: string, turnId: string, body: string): PhaseRequestEnvelope {
@@ -53,6 +53,23 @@ function binding(respond: (context: { messages: readonly { role: string; content
 }
 
 describe("Pi ingest turn", () => {
+  it.each(["error", "aborted"] as const)("keeps the reason but never restores partial ingest calls on %s", async stopReason => {
+    const partial = fauxAssistantMessage(fauxToolCall("submit_phase_result", { reason: "未完成入库" }),
+      { stopReason, errorMessage: "read ECONNABORTED" })
+    const req = request("settings_extraction", randomUUID(), randomUUID(), "灯亮了。")
+    const history: ModelContextMessage[] = []
+    await expect(runPiIngestPhase({ binding: binding(() => partial), request: req, history,
+      systemPrompt: "入库", phasePrompt: "抽取", now: Date.now,
+      async persist(rows) {
+        for (const row of rows) history.push({ ...row, sequence: history.length, messageId: randomUUID(), chainId: req.contextId,
+          projectId: req.projectId, createdAtMs: Date.now(), tokenEstimate: 1, contentDigest: "test" })
+      },
+    })).rejects.toThrow("read ECONNABORTED")
+    const last = history.at(-1)!
+    expect(JSON.parse(last.content!)).toMatchObject({ stopReason, errorMessage: "read ECONNABORTED", content: [] })
+    expect(restorePiIngestHistory([...history, { ...last, content: JSON.stringify(partial) }]).map(m => m.role)).toEqual(["user", "user"])
+  })
+
   it("appends the next ingest phase onto the same Pi transcript instead of rebuilding the chapter body", async () => {
     const taskId = randomUUID()
     const turnId = randomUUID()

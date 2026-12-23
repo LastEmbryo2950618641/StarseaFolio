@@ -259,7 +259,11 @@ function createPreciseModel(input: Readonly<{
   const delegate = new FakeAiModelAdapter(randomUUID)
   const scripted: AIModelPort = {
     info: delegate.info,
-    ...(input.author ? { authorModel: piAuthorFixture(input.author).authorModel! } : {}),
+    ...(input.author ? {
+      authorModel: piAuthorFixture(input.author, undefined, async (phase, instruction) => {
+        if (instruction) input.phaseCalls?.push({ phase, ...instruction, skillId: undefined })
+      }).authorModel!,
+    } : {}),
     ...(input.reviewDraftStyle === undefined ? {} : { reviewDraftStyle: input.reviewDraftStyle }),
     ...(input.classifier === undefined ? {} : {
       classifyDiscussTurn(args: DiscussTurnClassificationInput) {
@@ -501,12 +505,12 @@ describe("precise chapter progression", () => {
             return piCall("write_outline", { action: "describe" })
           case 3:
             expect(last.status).toBe("described")
-            return piCall("write_outline", { action: "invoke", mode: "full", markdown: composeOutline })
-          case 4:
-            expect(last).toMatchObject({ status: "outline_written", result: { persisted: true, markdown: composeOutline, baseDigest: digest(composeOutline) } })
             return piCall("write_file", { path: synopsisPath, content: composeSynopsis })
-          case 5:
+          case 4:
             expect(last).toMatchObject({ status: "synopsis_written", result: { markdown: composeSynopsis } })
+            return piCall("write_outline", { action: "invoke", mode: "full", markdown: composeOutline })
+          case 5:
+            expect(last).toMatchObject({ status: "outline_written", result: { persisted: true, markdown: composeOutline, baseDigest: digest(composeOutline) } })
             return piCall("read_file", { path: synopsisPath })
           case 6:
             expect(last).toMatchObject({ status: "file_read", result: { content: composeSynopsis, exists: true, baseDigest: digest(composeSynopsis) } })
@@ -856,7 +860,7 @@ describe("precise chapter progression", () => {
     }
   })
 
-  it("continues after outline and draft prose stops and commits without a terminal model call", async () => {
+  it.each([false, true])("continues after outline and draft prose stops and commits without a terminal model call (typed=%s)", async typed => {
     let calls = 0
     const model = piAuthorFixture(context => {
       const snapshot = context.messages.findLast(m => m.role === "user" && typeof m.content === "string" && m.content.startsWith("以下是本书当前材料快照"))
@@ -882,7 +886,9 @@ describe("precise chapter progression", () => {
     const harness = await openChapterHarness("Early compose stops", { model })
     try {
       await prepareChapterPlanning(harness)
-      const sent = await send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      if (typed) await clearChapterPlanningMaterials(harness)
+      const sent = await send(harness, typed ? { message: "开始构思", proceedMode: "precise" }
+        : { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
       expect(calls).toBe(6)
       expect(sent.appendedDraft).toBeDefined()
       await harness.container.openProject(harness.workspaceRootRef)
@@ -1021,7 +1027,8 @@ describe("precise chapter progression", () => {
     { kind: "provider failure", error: new Error("compose provider unavailable") },
     { kind: "provider timeout", error: new DOMException("compose provider timed out", "TimeoutError") },
     { kind: "author stop" },
-  ])("does not save a reviewed temporary draft after $kind before the Pi terminal result", async ({ error }) => {
+    { kind: "typed author stop" },
+  ])("does not save a reviewed temporary draft after $kind before the Pi terminal result", async ({ kind, error }) => {
     const receivedCandidate = Promise.withResolvers<void>()
     let providerSignal: AbortSignal | undefined
     const model = piAuthorFixture(composeSeed({ afterCandidate: async () => {
@@ -1042,7 +1049,8 @@ describe("precise chapter progression", () => {
     try {
       await prepareChapterPlanning(harness)
       const { session } = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.list", {})
-      const running = send(harness, { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
+      const running = send(harness, kind === "typed author stop" ? { message: "进入构思阶段" }
+        : { message: "开始构思", proceedMode: "precise", preciseAction: "start_compose" })
       const rejected = expect(running).rejects.toThrow(error?.message ?? "Synopsis conversation send cancelled by user")
       if (!error) {
         await Promise.race([receivedCandidate.promise, rejected])
@@ -1195,12 +1203,14 @@ describe("precise chapter progression", () => {
         switch (++composeReplies) {
           case 1: return piCall("write_outline", { action: "describe" })
           case 2: expect(last.status).toBe("described"); return piCall("write_outline", { action: "invoke", markdown: composeOutline })
-          case 3: expect(last.result.markdown).toBe(composeOutline); return piCall("write_synopsis", { action: "describe" })
+          case 3: expect(last).toMatchObject({ status: "error", message: expect.stringContaining("先有有效剧情梗概") }); return piCall("write_synopsis", { action: "describe" })
           case 4: expect(last.status).toBe("described"); return piCall("write_synopsis", { action: "invoke", markdown: composeSynopsis })
           case 5: expect(last.result.markdown).toBe(composeSynopsis); return piCall("write_draft", { action: "describe" })
           case 6: expect(last.status).toBe("described"); return piCall("write_draft", { action: "invoke", body: composeDraft })
-          case 7: expect(last.result.body).toBe(composeDraft); return piCall("write_outline", { action: "invoke", mode: "patch", ops: [{ oldText: "车票背面有字", newText: "车票内夹着纸条" }] })
-          case 8: expect(last.result.markdown).toBe(revisedOutline); return fauxAssistantMessage(explicitHandoff ? handoffToStyleReview(summary) : summary)
+          case 7: expect(last).toMatchObject({ status: "error", message: expect.stringContaining("先有有效剧情细纲") }); return piCall("write_outline", { action: "invoke", markdown: composeOutline })
+          case 8: expect(last.result.markdown).toBe(composeOutline); return piCall("write_draft", { action: "invoke", body: composeDraft })
+          case 9: expect(last.result.body).toBe(composeDraft); return piCall("write_outline", { action: "invoke", mode: "patch", ops: [{ oldText: "车票背面有字", newText: "车票内夹着纸条" }] })
+          case 10: expect(last.result.markdown).toBe(revisedOutline); return fauxAssistantMessage(explicitHandoff ? handoffToStyleReview(summary) : summary)
           default: return fauxAssistantMessage("尚未审核。")
         }
       },
@@ -1217,7 +1227,7 @@ describe("precise chapter progression", () => {
         message: "开始构思", proceedMode: "precise", preciseAction: "start_compose",
       })
       expect(sent.appendedDraft).toBeUndefined()
-      expect(composeReplies).toBe(10)
+      expect(composeReplies).toBe(12)
       const outlinePath = sent.session.synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")
       expect(await harness.container.workspace.readMarkdown(harness.workspaceRootRef, outlinePath)).toBe(revisedOutline)
       const revisions = harness.container.getCurrentRuntime()!.createChapterRevisionService()
@@ -1226,7 +1236,7 @@ describe("precise chapter progression", () => {
       const assistant = sent.messages.at(-1)
       expect(assistant?.error).toBeUndefined()
       expect(assistant?.toolRuns?.filter((run) => run.action === "invoke").map((run) => run.name)).toEqual([
-        "write_outline", "write_synopsis", "write_draft", "temporary_draft", "write_outline",
+        "write_outline", "write_synopsis", "write_draft", "write_outline", "write_draft", "temporary_draft", "write_outline",
       ])
       expect(sent.compositionReview).toBeUndefined()
       expect(assistant?.choices?.some(choice => choice.action === "promote_draft_to_body")).toBe(false)
@@ -1419,13 +1429,15 @@ describe("precise chapter progression", () => {
           switch (round++) {
             case 0:
               expect(prompt).not.toContain("已达到 1 次提醒阈值")
-              return piCall("write_file", { path: draftPath, content: composeDraft })
+              return fauxAssistantMessage([
+                fauxToolCall("write_file", { path: synopsisPath, content: composeSynopsis }),
+                fauxToolCall("write_file", { path: synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md"), content: composeOutline }),
+                fauxToolCall("write_file", { path: draftPath, content: composeDraft }),
+              ], { stopReason: "toolUse" })
             case 1:
-              expect(last.status).toBe("draft_written")
+              expect(piReceipts(context).slice(-3).map(r => r.status)).toEqual(["synopsis_written", "outline_written", "draft_written"])
+              expect(last.result).toMatchObject({ saved: false, draftSnapshotId: expect.any(String) })
               if (crossesThreshold) expect(prompt).toContain("已达到 1 次提醒阈值")
-              return piCall("write_file", { path: synopsisPath, content: composeSynopsis })
-            case 2:
-              expect(last.status).toBe("synopsis_written")
               return fauxAssistantMessage("正文已暂存，细纲还需要核对。")
             default: return fauxAssistantMessage("细纲还需要核对。")
           }
@@ -1443,8 +1455,10 @@ describe("precise chapter progression", () => {
           message: "开始构思", proceedMode: "precise", preciseAction: "start_compose",
           ...(crossesThreshold ? { maxModelCalls: 1 } : {}),
         })
-        expect(round).toBe(5)
+        expect(round).toBe(4) // One ordered batch, then three premature stops.
         expect(reviews).toBe(0)
+        expect(await harness.container.getCurrentRuntime()!.createChapterRevisionService()
+          .getDraftWorkspace({ projectId: harness.projectId, chapterSequence: 1 })).toBeUndefined()
         expect(sent.appendedDraft).toBeUndefined()
         expect(sent.session.draftVersionId).toBeUndefined()
         expect(sent.messages.at(-1)?.content).toContain("未保存草稿版本")
@@ -1790,8 +1804,78 @@ describe("precise chapter progression", () => {
     }
   })
 
-  it("sends typed compose and publish requests to the agent without starting either fixed action", async () => {
-    const composeRequest = "请为这一章做完整构思，写出梗概、细纲和草稿。"
+  it.each([
+    { message: "请为这一章做完整构思，写出梗概、细纲和草稿。结尾留在雨夜。", reviseOnce: "settingLogic", clear: true },
+    { message: "开始构思第一章，写到临时草稿后进入双审，不要发布。", reviseOnce: "deslop", clear: false },
+    { message: "请一次性写完本章梗概、细纲和临时草稿，再做双审核。", reviseOnce: undefined, clear: true },
+    { message: "进入构思阶段。结尾保留这句台词：“为什么不写第二章？”", reviseOnce: undefined, clear: true },
+    { message: "帮我写梗概，再写细纲，最后写临时稿，不要发布。", reviseOnce: undefined, clear: true },
+  ] as const)("runs full composition from the ordinary send with the exact author brief: $message", async ({ message, reviseOnce, clear }) => {
+    const seed = composeSeed(reviseOnce ? { reviseOnce } : {})
+    const model = createPreciseModel({
+      classifier() { throw new Error("Unexpected preclassification") },
+      reply() { throw new Error("Unexpected legacy discuss loop") },
+      author: (context, ...rest) => {
+        expect(context.messages.filter(m => m.role === "user" && m.content === message)).toHaveLength(1)
+        const tools = getCurrentTools(context.messages).map(t => t.name)
+        expect(tools).toContain("composition_review")
+        expect(tools).not.toContain("publish_draft")
+        expect(tools).not.toContain("ask_question")
+        return seed(context, ...rest)
+      },
+    })
+    const harness = await openChapterHarness("Author full compose", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      if (clear) await clearChapterPlanningMaterials(harness)
+      const sent = await send(harness, { message, confirmationMode: "user_key", interactiveQuestions: true })
+      expect(sent.messages.filter(m => m.role === "user" && m.content === message).map(m => m.inputOrigin)).toEqual(["author"])
+      expect(sent.appendedDraft).toBeDefined()
+      expect(sent.compositionReview).toMatchObject({ verdict: "pass", draftVersionId: sent.appendedDraft!.draftVersionId,
+        settingLogic: { verdict: "pass" }, deslop: { verdict: "pass" } })
+      expect(sent.autoContinue).toBeUndefined()
+      expect(sent.messages.at(-1)?.content).toContain("双审通过")
+      await harness.container.openProject(harness.workspaceRootRef)
+      const restored = await invoke<SynopsisConversationSendResult>(harness, "synopsis.conversation.list", {})
+      expect(restored.session.draftVersionId).toBe(sent.appendedDraft!.draftVersionId)
+      const revisions = harness.container.getCurrentRuntime()!.createChapterRevisionService()
+      const versions = await revisions.listDraftVersions(sent.appendedDraft!.revisionTaskId)
+      expect(versions.versions.map(v => v.body)).toEqual([reviseOnce ? revisedDraft : composeDraft])
+      expect(await invoke<unknown[]>(harness, "chapter.list", {})).toEqual([])
+    } finally { await closeHarness(harness) }
+  })
+
+  it.each([
+    { message: "请开始完整构思", agentMode: "plan" },
+    { message: "开始构思，先只写梗概。", agentMode: "auto" },
+    { message: "开始构思第二章。", agentMode: "auto" },
+    { message: "解释一下完整构思流程。", agentMode: "auto" },
+    { message: "只改草稿，保留完整构思的梗概和细纲。", agentMode: "auto" },
+    { message: "“开始构思”是角色说的台词。", agentMode: "auto" },
+    { message: "构思阶段，指的是什么。", agentMode: "auto" },
+    { message: "完整构思，梗概、细纲和草稿的区别是什么？", agentMode: "auto" },
+    { message: "梗概、细纲和草稿写得有点散。", agentMode: "auto" },
+    { message: "开始构思，写梗概就好。", agentMode: "auto" },
+    { message: "进入构思阶段。这次暂时不要写草稿。", agentMode: "auto" },
+    { message: "请开始构思，先讨论一下情节。", agentMode: "auto" },
+    { message: "请把“开始构思，写完梗概、细纲和草稿”放进对白。", agentMode: "auto" },
+  ])("does not expand a limited author request into a full compose turn: $message", async ({ message, agentMode }) => {
+    const model = piAuthorFixture(context => {
+      expect(getCurrentTools(context.messages).map(t => t.name)).not.toContain("composition_review")
+      return fauxAssistantMessage("不启动完整构思。")
+    })
+    const harness = await openChapterHarness("Limited author brief", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      const sent = await send(harness, { message, agentMode })
+      expect(sent.appendedDraft).toBeUndefined()
+      expect(sent.compositionReview).toBeUndefined()
+      expect(sent.messages.at(-1)?.content).toBe("不启动完整构思。")
+    } finally { await closeHarness(harness) }
+  })
+
+  it("keeps discussion of composition and typed publication out of fixed actions", async () => {
+    const composeRequest = "只讨论这一章如何做完整构思，暂时不要写梗概、细纲和草稿。"
     let calls = 0
     const answer = "我们先讨论这一章想写什么，暂不落盘。"
     const model = piAuthorFixture(context => {
@@ -2494,6 +2578,57 @@ describe("precise chapter progression", () => {
     } finally {
       await closeHarness(harness)
     }
+  })
+
+  it("rejects early file aliases and draft chunks on an author turn without buffering any rejected text", async () => {
+    let round = 0
+    let synopsisPath = "", outlinePath = ""
+    const draftPath = "工作草稿/第1章.md"
+    const rejected = "不应混入的第一块。"
+    const first = "广播停了。\n\n", second = "他在站台等雨停。"
+    let finish: FauxResponseFactory
+    const model = piAuthorFixture((context, ...args) => {
+      const last = piReceipts(context).at(-1)
+      switch (++round) {
+        case 1: return piCall("write_file", { path: outlinePath, content: composeOutline })
+        case 2:
+          expect(last).toMatchObject({ status: "error", message: expect.stringContaining("先有有效剧情梗概") })
+          return piCall("write_file", { path: synopsisPath, content: composeSynopsis })
+        case 3:
+          expect(last.status).toBe("synopsis_written")
+          return piCall("write_file", { path: draftPath, content: rejected })
+        case 4:
+          expect(last).toMatchObject({ status: "error", message: expect.stringContaining("先有有效剧情细纲") })
+          return piCall("write_draft", { action: "describe" })
+        case 5: return piCall("write_draft", { action: "invoke", mode: "chunk", chunkIndex: 0, body: rejected, done: false })
+        case 6:
+          expect(last).toMatchObject({ status: "error", message: expect.stringContaining("先有有效剧情细纲") })
+          return piCall("write_file", { path: outlinePath, content: composeOutline })
+        case 7:
+          expect(last.status).toBe("outline_written")
+          return piCall("write_draft", { action: "invoke", mode: "chunk", chunkIndex: 0, body: first, done: false })
+        case 8:
+          expect(last).toMatchObject({ status: "draft_chunk_accepted", result: { chunk: { nextIndex: 1 } } })
+          return piCall("write_draft", { action: "invoke", mode: "chunk", chunkIndex: 1, body: second, done: true })
+        case 9:
+          expect(last).toMatchObject({ status: "draft_written", result: { body: first + second, saved: false } })
+          finish = finishComposition({ synopsisPath, outlinePath, synopsis: composeSynopsis, outline: composeOutline,
+            body: first + second, message: "完成分块双审。" })
+      }
+      return finish(context, ...args)
+    })
+    const harness = await openChapterHarness("Author guarded chunks", { model })
+    try {
+      await prepareChapterPlanning(harness)
+      synopsisPath = await clearChapterPlanningMaterials(harness)
+      outlinePath = synopsisPath.replace("[剧情梗概].md", "[剧情细纲].md")
+      const sent = await send(harness, { message: "开始构思" })
+      expect(sent.compositionReview?.verdict).toBe("pass")
+      const revisions = harness.container.getCurrentRuntime()!.createChapterRevisionService()
+      const { versions } = await revisions.listDraftVersions(sent.appendedDraft!.revisionTaskId)
+      expect(versions.map(v => v.body)).toEqual([first + second])
+      expect(await invoke<unknown[]>(harness, "chapter.list", {})).toEqual([])
+    } finally { await closeHarness(harness) }
   })
 
   it("retains an unfinished draft chunk across the call reminder and saves the exact combined body", async () => {

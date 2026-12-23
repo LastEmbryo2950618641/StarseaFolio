@@ -37,16 +37,13 @@ afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true })
 })
 async function book(respond: Parameters<typeof piAuthorFixture>[0], beforePhase?: (phase: string) => Promise<void>, compression?: Parameters<typeof piAuthorFixture>[1]) {
-  const model = piAuthorFixture(respond, compression)
-  const harness = await openChapterHarness("独立 Pi 回合", { model: beforePhase === undefined ? model : {
-    ...model, async execute(request, options) {
-      await beforePhase(request.phase)
-      return model.execute(request, options)
-    },
-  } })
+  const activity: boolean[] = []
+  const model = piAuthorFixture(respond, compression, beforePhase)
+  const harness = await openChapterHarness("独立 Pi 回合", { model, onWorkActivity: busy => activity.push(busy) })
   roots.push(harness.root); facades.add(harness.facade)
   await prepareChapterPlanning(harness)
-  return harness
+  activity.length = 0
+  return { ...harness, activity }
 }
 async function rpc<T = SynopsisConversationSendResult>(facade: BackendFacade, { projectId, workspaceRootRef }: Scope, method: string, payload: object = {}) {
   const reply = await facade.handle({ protocolVersion: PROTOCOL_VERSION, requestId: randomUUID(), method,
@@ -548,8 +545,15 @@ it.each(["skip", "option"] as const)("shows one follow-up after work and handles
     return snapshot.pendingQuestion!
   })
   expect(calls).toBe(2)
+  expect(h.activity).toEqual([true, false])
+  expect(h.container.activity.hasTasks).toBe(true)
+  const runtime = h.container.getCurrentRuntime()
+  await rpc(h.facade, h, "project.open")
+  expect(h.container.getCurrentRuntime()).toBe(runtime)
   await answerQuestion(h, { sessionId, questionId: pending.questionId, answer: kind === "skip" ? { kind } : { kind, optionIndex: 0 } })
   const done = await running
+  expect(h.activity).toEqual([true, false, true, false])
+  expect(h.container.activity.hasTasks).toBe(false)
   expect(calls).toBe(kind === "skip" ? 2 : 4)
   expect(done.messages.at(-1)?.content).toBe(kind === "skip" ? summary : `${summary}\n\n只出现了一次灯声。`)
   expect(nativeRows(h, sessionId).filter(m => m.role === "toolResult" && m.toolName === "ask_question")).toMatchObject([
@@ -1049,6 +1053,8 @@ it("ends a waiting question on Stop without starting a second model request", as
   const stopped = await rpc(h.facade, h, "synopsis.conversation.discardLastUserTurn", { sessionId })
   await running
   expect(stopped.messages.at(-1)?.error).toBe("用户停止对话")
+  expect(h.activity).toEqual([true, false])
+  expect(h.container.activity.hasTasks).toBe(false)
   expect((await peekQuestion(h, sessionId)).pendingQuestion).toBeUndefined()
   expect(nativeRows(h, sessionId)).toMatchObject([
     { role: "assistant", stopReason: "toolUse" },
@@ -1337,6 +1343,8 @@ it.each(["reject", "stop"] as const)("does not run a later tool in the same batc
   const waiting = await chat(h, "把两条站台描写分开记。", { confirmationMode: "user_all" })
   const id = waiting.messages.at(-1)?.choices?.find(c => c.action === "confirm_discuss_write")?.confirmationId
   expect(id).toBeTruthy(); await missing(h, path); await missing(h, second)
+  expect(h.activity).toEqual([true, false])
+  expect(h.container.activity.hasTasks).toBe(true)
   if (decision === "reject") {
     const result = await chat(h, "取消这项操作", { discussWriteDecision: { confirmationId: id, decision } })
     expect(result.messages.at(-1)?.content).toContain("作者已取消")
@@ -1350,8 +1358,38 @@ it.each(["reject", "stop"] as const)("does not run a later tool in the same batc
   expect(view.messages.flatMap(m => [...(m.choices ?? [])]).filter(c => c.confirmationId === id)).toHaveLength(0)
   expect(view.messages.at(-1)?.toolRuns?.some(r => r.status === "running" || r.status === "completed")).toBe(false)
   if (decision === "stop") expect(view.messages.at(-1)?.error).toBe("用户停止对话")
+  expect(h.activity).toEqual([true, false])
+  expect(h.container.activity.hasTasks).toBe(false)
   await expect(chat(h, "确认", { discussWriteDecision: { confirmationId: id, decision: "approve" } })).rejects.toThrow("确认请求已失效")
   expect(calls).toBe(1); await missing(h, path); await missing(h, second)
+})
+
+it.each(["approve", "close"] as const)("keeps a paused write across same-book reopen and releases its owner on %s", async decision => {
+  let calls = 0
+  const h = await book(() => ++calls === 1 ? batch(create(path, "held-write")) : fauxAssistantMessage("已写入。"))
+  const waiting = await chat(h, "保存灯声，先确认。", { confirmationMode: "user_all" })
+  const confirmationId = waiting.messages.at(-1)?.choices?.find(c => c.action === "confirm_discuss_write")?.confirmationId
+  expect(confirmationId).toBeTruthy()
+  await missing(h, path)
+  expect(h.activity).toEqual([true, false])
+  expect(h.container.activity.hasTasks).toBe(true)
+  const runtime = h.container.getCurrentRuntime()!
+  await rpc(h.facade, h, "project.open")
+  expect(h.container.getCurrentRuntime()).toBe(runtime)
+  const approve = () => chat(h, "批准", { discussWriteDecision: { confirmationId, decision: "approve" } })
+  if (decision === "approve") {
+    await approve()
+    expect(await readFile(join(h.workspaceRootRef, path), "utf8")).toBe(body)
+    expect(h.activity).toEqual([true, false, true, false])
+    expect(calls).toBe(2)
+  } else {
+    await runtime.close()
+    expect(h.activity).toEqual([true, false])
+    expect(calls).toBe(1)
+    await missing(h, path)
+  }
+  expect(h.container.activity.hasTasks).toBe(false)
+  await expect(approve()).rejects.toThrow("确认请求已失效")
 })
 
 it("shows confirmation controls only while their owning callback is live; an unfinished export cannot restore them", async () => {
@@ -1522,7 +1560,8 @@ it.each(["aborted", "error"] as const)("keeps an already-verified write if the p
     if (++n === 1) return batch(create(path, "persisted-write"))
     expect(n).toBe(2)
     expect(context.messages.at(-1)?.role === "toolResult" || context.messages.some(m => m.role === "toolResult" && m.toolCallId === "persisted-write" && !m.isError)).toBe(true)
-    return fauxAssistantMessage(fauxText("不完整的答复"), { stopReason: stop, errorMessage: message })
+    return fauxAssistantMessage([fauxThinking("尚未完成的推敲"), fauxText("不完整的答复"), create(path, "unfinished-write")],
+      { stopReason: stop, errorMessage: message })
   })
   await expect(chat(h, "保存灯声。不要改章节。" )).rejects.toThrow(stop === "aborted" ? /模型.*中断/u : message)
   const result = await rpc(h.facade, h, "synopsis.conversation.list")
@@ -1530,7 +1569,11 @@ it.each(["aborted", "error"] as const)("keeps an already-verified write if the p
   expect(last.error).toBeTruthy(); expect(last.error).not.toContain("用户停止")
   expect(last.toolRuns).toMatchObject([{ runId: "persisted-write", status: "completed" }])
   expect(await readFile(join(h.workspaceRootRef, path), "utf8")).toBe(body)
-  expect(nativeRows(h, result.session.sessionId).filter(m => m.role === "toolResult")).toMatchObject([{ toolCallId: "persisted-write", isError: false }])
+  const rows = nativeRows(h, result.session.sessionId)
+  expect(rows.filter(m => m.role === "toolResult")).toMatchObject([{ toolCallId: "persisted-write", isError: false }])
+  expect(rows.at(-1)).toMatchObject({ role: "assistant", stopReason: stop, errorMessage: message, content: [] })
+  expect(JSON.stringify([last, rows])).not.toMatch(/不完整的答复|尚未完成的推敲|unfinished-write/u)
+  expect(h.container.activity.hasTasks).toBe(false)
 })
 
 it("continues a reply the provider cut off at its ceiling with a wider one instead of failing the turn", async () => {

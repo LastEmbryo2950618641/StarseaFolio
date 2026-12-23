@@ -1,4 +1,4 @@
-import { projectProxyFetch } from "../pi-author-model.js"
+import { projectModelFetch } from "../pi-author-model.js"
 import type { DeepSeekRuntimeConfig } from "@starseafolio/config"
 
 import type {
@@ -29,6 +29,8 @@ import {
   type DeepSeekMessage,
   type SecretProvider,
 } from "../deepseek/deepseek-model-adapter.js"
+
+import { permanentModelError } from "../model-request-retry.js"
 
 const ANTHROPIC_VERSION = "2023-06-01"
 const ANTHROPIC_USER_AGENT = "StarseaFolio/0.1"
@@ -80,7 +82,7 @@ export class AnthropicMessagesModelAdapter implements AIModelPort {
     const client = createAnthropicMessagesClient({
       baseUrl: config.baseUrl,
       getApiKey: () => secrets.getSecret(config.apiKeyRef),
-      ...(fetchImpl ? { fetchImpl } : config.proxyUrl ? { fetchImpl: projectProxyFetch(config.proxyUrl) } : {}),
+      fetchImpl: fetchImpl ?? projectModelFetch(config),
       timeoutMs: config.timeoutMs,
     })
     this.inner = new DeepSeekAiModelAdapter(config, secrets, prompts, client)
@@ -165,7 +167,7 @@ async function completeAnthropicMessages(
     throw new DeepSeekModelError(
       "response",
       `Anthropic HTTP ${String(response.status)}: ${errorText.slice(0, 500) || response.statusText}`,
-      errorText,
+      errorText, undefined, { status: response.status, headers: response.headers, permanent: permanentModelError(errorText) },
     )
   }
 

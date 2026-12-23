@@ -16,6 +16,7 @@ export type HttpBackendStartResult = Readonly<{
 export async function startHttpBackend(
   env: NodeJS.ProcessEnv = process.env,
   localWorkbench?: HttpWsTransportOptions["localWorkbench"],
+  onWorkActivity?: (busy: boolean) => void,
 ): Promise<HttpBackendStartResult> {
   const applicationDataRoot = resolve(env.WORLDSEED_APP_DATA_ROOT ?? join(process.cwd(), ".worldseed-data"))
   const promptPackageRoot = resolve(env.WORLDSEED_PROMPT_ROOT ?? fileURLToPath(new URL("../../../packages/prompt-contracts/", import.meta.url)))
@@ -36,6 +37,7 @@ export async function startHttpBackend(
   const container = await BackendContainer.open({
     applicationDataRoot,
     promptPackageRoot,
+    ...(onWorkActivity ? { onWorkActivity } : {}),
     ...(nikowenkuRuntimeDirectory === undefined ? {} : { nikowenkuRuntimeDirectory }),
   })
   const facade = new BackendFacade(container, {

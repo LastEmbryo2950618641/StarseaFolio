@@ -1,4 +1,4 @@
-import { createReadStream } from "node:fs"
+import { createReadStream, writeFileSync } from "node:fs"
 import { mkdir, realpath, stat, writeFile } from "node:fs/promises"
 import { extname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -87,6 +87,20 @@ async function serveWorkbench(req, res, url) {
   return true
 }
 
+// Private, one-bit signal to the native process. No WebView timers, HTTP endpoints or book contents.
+// Refresh only while busy: if the runtime stalls, the native CPU lease will expire on its own.
+const activityFile = join(filesDirectory, "creative-work.active")
+let heartbeat
+function reportActivity(busy) {
+  clearInterval(heartbeat)
+  const publish = () => {
+    try { writeFileSync(activityFile, busy ? "1" : "", { mode: 0o600 }) }
+    catch (error) { console.warn("Cannot notify the Android work service", error.code) }
+  }
+  publish()
+  if (busy) heartbeat = setInterval(publish, 60_000).unref()
+}
+
 // Keep this module separate from the bundle: the resource root must be set before backend imports evaluate.
 const { startHttpBackend } = await import("./backend.mjs")
 const { transport } = await startHttpBackend({
@@ -97,7 +111,7 @@ const { transport } = await startHttpBackend({
   WORLDSEED_HTTP_PORT: String(port),
   WORLDSEED_HTTP_CORS_ORIGIN: `http://${host}:${port}`,
   WORLDSEED_API_TOKEN: token,
-}, serveWorkbench)
+}, serveWorkbench, reportActivity)
 await writeFile(join(root, "ready"), "ready\n").catch(async (error) => {
   await transport.close()
   throw error

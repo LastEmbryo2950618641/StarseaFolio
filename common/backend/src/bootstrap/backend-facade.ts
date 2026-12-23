@@ -165,6 +165,13 @@ export type BackendFacadeOptions = Readonly<{
   localManualDrafts?: boolean
 }>
 
+// Long-running commands without their own discussion lease. Detached jobs also track their completion below.
+const workCommands = new Set<ClientRequest["method"]>([
+  "project.refreshWorkMetadata", "chapter.reviewRevision", "chapter.submitRevision", "chapter.graphRevision.retry",
+  "synopsis.conversation.refreshChoices", "synopsis.conversation.beginTurn", "turn.start", "turn.resume",
+  "world.query", "world.evolve", "folio.action.enqueue", "folio.action.drain",
+])
+
 export class BackendFacade {
   private readonly tasks = new Map<string, TaskRecord>()
   private readonly automaticEvolutionTasks = new Set<string>()
@@ -200,7 +207,8 @@ export class BackendFacade {
       method: request.method,
     })
     try {
-      const data = await this.dispatch(request)
+      const execution = this.dispatch(request)
+      const data = await (workCommands.has(request.method) ? this.container.activity.track(execution) : execution)
       runtimeLog("debug", "backend-facade", "request.completed", {
         requestId: request.requestId,
         method: request.method,
@@ -1440,7 +1448,7 @@ export class BackendFacade {
       onPrepared: () => { markPrepared?.() },
       signal: abortController.signal,
     })
-    void execution.then(
+    this.container.activity.track(execution.then(
       (result) => {
         const current = this.tasks.get(taskId)
         if (current?.abortController !== abortController || current.status === "cancelled" || current.status === "paused") return
@@ -1471,7 +1479,7 @@ export class BackendFacade {
         })
         this.handleAutomaticEvolutionStopped(input.projectId, taskId, false)
       },
-    )
+    ))
     await Promise.race([
       prepared,
       execution.then(() => undefined),
@@ -1644,7 +1652,8 @@ export class BackendFacade {
       deadlineMs: input.deadlineMs,
       maxRetrievalRounds: input.maxRetrievalRounds,
     })
-    void record.orchestrator.resume(input, payload.mode, { signal: abortController.signal }).then(
+    const execution = record.orchestrator.resume(input, payload.mode, { signal: abortController.signal })
+    this.container.activity.track(execution.then(
       (result) => {
         const current = this.tasks.get(payload.taskId)
         if (current?.abortController !== abortController || current.status === "cancelled" || current.status === "paused") return
@@ -1685,7 +1694,7 @@ export class BackendFacade {
         })
         this.handleAutomaticEvolutionStopped(record.turnInput.projectId, payload.taskId, false)
       },
-    )
+    ))
     return handle
   }
 
@@ -1702,7 +1711,7 @@ export class BackendFacade {
     }>,
   ): void {
     if (input.workflow === "revision") {
-      void runtime.createChapterRevisionService().completeGraphSync(taskId).then(async (revision) => {
+      const finalize = runtime.createChapterRevisionService().completeGraphSync(taskId).then(async (revision) => {
         if (revision === undefined) return
         try {
           await runtime.saveAutomaticHistory({
@@ -1722,6 +1731,7 @@ export class BackendFacade {
           })
         }
       })
+      this.container.activity.track(finalize)
       return
     }
     if (result.kind === "evolution" && input.executionOrigin?.kind === "automatic_evolution") {
@@ -1729,7 +1739,7 @@ export class BackendFacade {
       return
     }
     if (result.kind !== "turn") return
-    void this.finalizeTurnAndScheduleEvolution(runtime, result, input)
+    this.container.activity.track(this.finalizeTurnAndScheduleEvolution(runtime, result, input))
   }
 
   private async finalizeTurnAndScheduleEvolution(

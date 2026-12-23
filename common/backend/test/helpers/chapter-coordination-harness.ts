@@ -66,6 +66,7 @@ export async function openChapterHarness(
   displayName = "Conversation Test",
   options?: Readonly<{
     model?: AIModelPort
+    onWorkActivity?: (busy: boolean) => void
     workStyleGateReady?: boolean
     creativeSetupReady?: boolean
     chapterFileTools?: ChapterFileToolsPort
@@ -80,6 +81,7 @@ export async function openChapterHarness(
     applicationDataRoot,
     promptPackageRoot,
     model: options?.model ?? new FakeAiModelAdapter(randomUUID),
+    ...(options?.onWorkActivity ? { onWorkActivity: options.onWorkActivity } : {}),
     ...(options?.chapterFileTools === undefined ? {} : { chapterFileTools: options.chapterFileTools }),
   })
   const facade = new BackendFacade(container)

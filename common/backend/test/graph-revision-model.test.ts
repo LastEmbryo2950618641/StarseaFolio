@@ -68,6 +68,34 @@ describe("graph revision model", () => {
     expect(updates.mock.calls[3]?.[0]).toMatchObject({ attempt: 2, contentCharacters: 2 })
   })
 
+  it("resets counts and first-token grace on retry, ignoring late deltas even in the abort tick", async () => {
+    vi.useFakeTimers()
+    try {
+      const controller = new AbortController()
+      const updates = vi.fn<(activity: GraphRevisionModelActivity | undefined) => void>()
+      const forward = vi.fn()
+      const execute = vi.fn<AIModelPort["execute"]>(() => new Promise<never>(() => undefined))
+      const pending = createGraphRevisionModel({ execute }, updates, { idleTimeoutMs: 1000, firstTokenTimeoutMs: 5000 })
+        .execute(request(), { signal: controller.signal, onPartial: forward })
+      const rejection = expect(pending).rejects.toThrow("user cancelled")
+      const partial = execute.mock.calls[0]![1]!.onPartial!
+      await vi.advanceTimersByTimeAsync(4000)
+      partial({ reasoningDelta: "旧思考", contentDelta: "旧正文" })
+      partial({ resetAttempt: true })
+      await vi.advanceTimersByTimeAsync(4000)
+      expect(updates.mock.calls.at(-1)?.[0]).toMatchObject({ stage: "waiting", attempt: 2, reasoningCharacters: 0, contentCharacters: 0 })
+      partial({ contentDelta: "{}" })
+      expect(updates.mock.calls.at(-1)?.[0]).toMatchObject({ stage: "responding", attempt: 2, reasoningCharacters: 0, contentCharacters: 2 })
+      controller.abort(new Error("user cancelled"))
+      partial({ resetAttempt: true })
+      partial({ contentDelta: "late" })
+      await rejection
+      expect(forward.mock.calls.map(([p]) => p)).toEqual([{ reasoningDelta: "旧思考", contentDelta: "旧正文" }, { resetAttempt: true }, { contentDelta: "{}" }])
+      expect(updates).toHaveBeenLastCalledWith(undefined)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally { vi.useRealTimers() }
+  })
+
   it("ends a stalled provider even if it ignores cancellation, without late activity", async () => {
     vi.useFakeTimers()
     try {

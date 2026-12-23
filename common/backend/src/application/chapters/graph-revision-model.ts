@@ -2,9 +2,9 @@ import type { GraphRevisionModelActivity } from "@starseafolio/contracts"
 import type { AIModelPort } from "../turns/ports/ai-model-port.js"
 
 export type GraphRevisionModelConfig = Readonly<{
-  /** Max silence between streamed chunks after the first token. Default 120s. */
+  /** Max silence between streamed chunks after the first token. Default 300s. */
   idleTimeoutMs?: number
-  /** Max wait for the first streamed token (prefill / queue). Default 300s. */
+  /** Max wait for the first streamed token (prefill / queue). Default 900s. */
   firstTokenTimeoutMs?: number
 }>
 
@@ -73,7 +73,15 @@ export function createGraphRevisionModel(
           ...(contextMessages === undefined ? {} : { contextMessages }),
           contextChainId: `${options?.contextChainId ?? request.projectId}:graph-revision:${request.taskId}`,
           onPartial: (partial) => {
-            if (!active) return
+            if (!active || signal.aborted) return
+            if (partial.resetAttempt) {
+              receivedFirstToken = false
+              heartbeat()
+              activity = { ...activity, stage: "waiting", attempt: activity.attempt + 1, lastActivityAtMs: Date.now(), reasoningCharacters: 0, contentCharacters: 0 }
+              onActivity(activity)
+              options?.onPartial?.(partial)
+              return
+            }
             if (!partial.reasoningDelta && !partial.contentDelta) return
             receivedFirstToken = true
             heartbeat()
@@ -86,7 +94,7 @@ export function createGraphRevisionModel(
             options?.onPartial?.(partial)
           },
           onSchemaRepair: () => {
-            if (!active) return
+            if (!active || signal.aborted) return
             // Repair round starts a new generation; allow first-token grace again.
             receivedFirstToken = false
             heartbeat()

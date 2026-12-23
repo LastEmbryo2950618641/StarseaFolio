@@ -9,7 +9,7 @@ import { canonicalizeEvidenceReadId } from "../context/evidence-version-key.js"
 import { MODEL_CONTEXT_DELTA_HEADER, ModelContextAppender } from "../context/model-context-appender.js"
 import { CONTEXT_FOLD_SUMMARY_PROTOCOL } from "../context/context-compacting-execution.js"
 import type { AuthorModelBinding, IngestionSkillSession, PhaseModelExecution, PhaseModelUsage, TurnPhaseInput } from "../turns/ports/ai-model-port.js"
-import { authorReadRequests } from "./pi-author-turn.js"
+import { authorReadRequests, failedAssistant } from "./pi-author-turn.js"
 
 const INGEST_TOOLS = ["load_skill", "submit_phase_result"] as const
 
@@ -33,7 +33,7 @@ function nativeMessage(row: ModelContextMessage): AssistantMessage | ToolResultM
   if (row.kind !== "pi_message" || !row.content) return undefined
   const message = JSON.parse(row.content) as AssistantMessage | ToolResultMessage
   if (!Array.isArray(message?.content) || !Number.isFinite(message.timestamp)) return undefined
-  if (row.role === "assistant" && message.role === "assistant") return message
+  if (row.role === "assistant" && message.role === "assistant") return failedAssistant(message) ? undefined : message
   if (message.role === "toolResult" && typeof message.toolCallId === "string") return message
   return undefined
 }
@@ -259,7 +259,7 @@ export async function runPiIngestPhase(input: PiIngestPhaseInput): Promise<Phase
     await input.persist([{
       role: message.role === "assistant" ? "assistant" : "system",
       kind: "pi_message",
-      content: JSON.stringify(message),
+      content: JSON.stringify(message.role === "assistant" && failedAssistant(message) ? { ...message, content: [] } : message),
       ...scope,
     }])
   })
@@ -269,6 +269,8 @@ export async function runPiIngestPhase(input: PiIngestPhaseInput): Promise<Phase
     await agent.prompt(appended.map((message) => ({ role: "user" as const, content: message.content ?? "", timestamp: input.now() })))
     input.signal?.throwIfAborted()
     if (submitted === undefined) {
+      const last = assistants.at(-1)
+      if (last && failedAssistant(last) && last.errorMessage) throw new Error(`章节入库模型响应中断：${last.errorMessage}`)
       throw new Error("章节入库的 Pi 回合没有提交阶段结果。")
     }
     return {

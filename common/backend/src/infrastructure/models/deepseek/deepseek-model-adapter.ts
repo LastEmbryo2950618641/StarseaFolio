@@ -1,7 +1,7 @@
 import OpenAI from "openai"
 import { createHash } from "node:crypto"
 import { createGeminiClient } from "../gemini-client.js"
-import { projectProxyFetch } from "../pi-author-model.js"
+import { projectModelFetch } from "../pi-author-model.js"
 
 import {
   PROTOCOL_VERSION,
@@ -92,7 +92,7 @@ export type DeepSeekCompletionInput = Readonly<{
   signal?: AbortSignal
   thinking?: { type: "enabled" | "disabled" }
   reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-  onPartial?: (partial: Readonly<{ reasoningDelta?: string; contentDelta?: string }>) => void
+  onPartial?: ModelExecutionOptions["onPartial"]
   tools?: readonly unknown[]
   toolChoice?: "auto" | "none"
 }>
@@ -133,12 +133,16 @@ export class DeepSeekModelError extends Error {
     message: string,
     public readonly rawResponse?: string,
     public readonly usage?: PhaseModelExecution["usage"],
+    public readonly http?: ModelHttpFailure,
   ) {
     super(message)
   }
 }
 
+import { setTimeout as delay } from "node:timers/promises"
 import { bindPiAuthorModel } from "../pi-author-model.js"
+import { modelRetryDelay, permanentModelError, retryableHttp, transientModelError, type ModelHttpFailure } from "../model-request-retry.js"
+import { downgradedOutputCap, isOutputCeilingRejection } from "../output-cap-policy.js"
 
 export class DeepSeekAiModelAdapter implements AIModelPort {
   public readonly authorModel
@@ -247,9 +251,10 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
   private async repairAuxiliaryJson(
     client: DeepSeekCompletionClient, file: PhaseJsonFile, raw: string, error: unknown,
     signal: AbortSignal | undefined, onResponse: (response: DeepSeekCompletionResponse) => void,
+    budget: { maxAttempts: number; onAttempt(): void },
   ): Promise<string> {
     signal?.throwIfAborted()
-    const response = await client.complete({
+    const response = await this.completeWithRetry(client, {
       model: this.config.model,
       messages: [{ role: "user", content: [
         "只调用一次 edit_phase_json 修复当前临时文件。set/remove 使用字段路径；语法错误使用唯一片段 replace_text。不要输出整份结果。不得补造授权、事实或正文。",
@@ -258,7 +263,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       ].join("\n") }],
       tools: [phaseJsonEditTool], maxTokens: this.outputCeiling,
       ...this.completionThinking(), ...(signal === undefined ? {} : { signal }),
-    })
+    }, budget)
     onResponse(response)
     signal?.throwIfAborted()
     const calls = response.toolCalls ?? []
@@ -305,8 +310,8 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       while (modelCalls < attempts) {
         signal?.throwIfAborted()
         if (file !== undefined) {
-          modelCalls += 1
-          candidate = await this.repairAuxiliaryJson(client, file, candidate, validationError, signal, addUsage)
+          candidate = await this.repairAuxiliaryJson(client, file, candidate, validationError, signal, addUsage,
+            { maxAttempts: attempts - modelCalls, onAttempt: () => { modelCalls += 1 } })
           validationError = undefined
         } else {
           const response = await this.completeWithRetry(client, {
@@ -411,15 +416,14 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     }
     const completeReview = async (skillsAllowed: boolean) => {
       signal.throwIfAborted()
-      modelCalls += 1
-      const response = await client.complete({
+      const response = await this.completeWithRetry(client, {
         model: this.config.model,
         messages: [...messages],
         thinking: { type: "disabled" },
         ...this.jsonCompletionFormat(draftStyleReviewJsonSchema(skillsAllowed ? availableSkills : [])),
         signal,
         maxTokens: this.outputCeiling,
-      })
+      }, { maxAttempts: this.config.maxAttempts, onAttempt: () => { modelCalls += 1 } })
       const measured = readUsage(response.usage)
       usages.push(measured)
       if (response.usage != null) lastRequestInputTokens = measured.inputTokens
@@ -437,8 +441,8 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         } catch (error) {
           if (repairUsed || this.config.maxSchemaRepairAttempts === 0) throw error
           repairUsed = true
-          modelCalls += 1
-          const patched = await this.repairAuxiliaryJson(client, file, raw, error, signal, (patch) => { usages.push(readUsage(patch.usage)) })
+          const patched = await this.repairAuxiliaryJson(client, file, raw, error, signal, (patch) => { usages.push(readUsage(patch.usage)) },
+            { maxAttempts: this.config.maxAttempts, onAttempt: () => { modelCalls += 1 } })
           return validate(patched, skillsAllowed)
         }
       } finally {
@@ -1092,15 +1096,14 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     if (apiKey.trim().length === 0) {
       throw new DeepSeekModelError("configuration", "DeepSeek API key is empty")
     }
-    const proxyFetch = this.config.proxyUrl ? projectProxyFetch(this.config.proxyUrl) : undefined
-    if (this.config.apiProtocol === "gemini_generate_content") return createGeminiClient(this.config, apiKey, proxyFetch)
+    if (this.config.apiProtocol === "gemini_generate_content") return createGeminiClient(this.config, apiKey)
     const clientOptions = {
       apiKey,
       baseURL: this.config.baseUrl,
       timeout: this.config.timeoutMs,
       maxRetries: 0,
       defaultHeaders: { "User-Agent": OPENAI_COMPATIBLE_USER_AGENT },
-      ...(proxyFetch ? { fetch: proxyFetch } : {}),
+      fetch: projectModelFetch(this.config),
     } as unknown as ConstructorParameters<typeof OpenAI>[0]
     const client = new OpenAI(clientOptions)
     return {
@@ -1204,9 +1207,12 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
             const chunkFinish = readString(choice?.finish_reason)
             if (chunkFinish !== undefined) finishReason = chunkFinish
           }
+          // An EOF is not a successful completion. In particular, never parse or execute
+          // fragments of tool arguments collected before a proxy closed the stream.
+          if (!finishReason) throw new Error("Chat Completions stream ended without finish_reason")
           return {
             content: content.length === 0 ? null : content,
-            finishReason: finishReason ?? null,
+            finishReason,
             ...(responseId === undefined ? {} : { responseId }),
             messageFieldNames: ["content", "reasoning_content"],
             ...(toolCalls.size === 0 ? {} : {
@@ -1246,25 +1252,35 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
     budget?: { maxAttempts: number; onAttempt(): void },
   ): Promise<DeepSeekCompletionResponse> {
     const maxAttempts = Math.min(this.config.maxAttempts, budget?.maxAttempts ?? Infinity)
-    let attempt = 0
-    for (;;) {
+    let maxTokens = input.maxTokens
+    for (let attempt = 1; ; attempt++) {
       input.signal?.throwIfAborted()
-      attempt += 1
       budget?.onAttempt()
+      let streamed = false
+      const partial = input.onPartial
       try {
-        return await client.complete(input)
-      } catch (error) {
-        runtimeLog(input.signal?.aborted || attempt >= maxAttempts || !isRetryable(error) ? "error" : "warn", "deepseek-model", "completion.attempt_failed", {
-          model: input.model,
-          attempt,
-          maxAttempts,
-          aborted: input.signal?.aborted ?? false,
-          retryable: isRetryable(error),
-          error: errorDetails(error),
+        return await client.complete({ ...input,
+          ...(maxTokens === undefined ? {} : { maxTokens }),
+          ...(partial ? { onPartial: (delta) => { streamed = true; partial(delta) } } : {}),
         })
-        if (input.signal?.aborted || attempt >= maxAttempts || !isRetryable(error)) {
-          throw new DeepSeekModelError("network", `DeepSeek request failed: ${formatError(error)}`)
-        }
+      } catch (error) {
+        if (streamed) partial?.({ resetAttempt: true })
+        const message = formatError(error)
+        const http = completionHttpFailure(error)
+        const permanent = http?.permanent || permanentModelError(message) || (http && [401, 402, 403].includes(http.status))
+        const nextCap = !streamed && !permanent && maxTokens !== undefined && attempt <= 3
+          ? downgradedOutputCap(maxTokens, message) : undefined
+        const retryable = !permanent && (nextCap !== undefined || (!isOutputCeilingRejection(message) && (http
+          ? retryableHttp(http.status, http.headers)
+          : error instanceof OpenAI.APIConnectionError || transientModelError(message)
+            || (error instanceof DeepSeekModelError && error.kind === "network"))))
+        const final = input.signal?.aborted || attempt >= maxAttempts || !retryable
+        runtimeLog(final ? "error" : "warn", "deepseek-model", "completion.attempt_failed", {
+          model: input.model, attempt, maxAttempts, aborted: input.signal?.aborted ?? false, retryable, error: errorDetails(error),
+        })
+        if (final) throw new DeepSeekModelError("network", `DeepSeek request failed: ${message}`)
+        if (nextCap !== undefined) maxTokens = nextCap
+        else await delay(modelRetryDelay(attempt, http?.headers), undefined, { signal: input.signal })
       }
     }
   }
@@ -2159,14 +2175,12 @@ function nonEmptyReasoning(value: string | null | undefined): string | undefined
   return value.trim().length === 0 ? undefined : value
 }
 
-function isRetryable(error: unknown): boolean {
-  if (error instanceof OpenAI.APIConnectionError) return true
-  if (error instanceof TypeError) return true
-  if (!(error instanceof OpenAI.APIError)) return false
-  return error.status === 408
-    || error.status === 409
-    || error.status === 429
-    || (error.status !== undefined && error.status >= 500)
+function completionHttpFailure(error: unknown): ModelHttpFailure | undefined {
+  if (error instanceof OpenAI.APIError && error.status !== undefined) {
+    return { status: error.status, headers: error.headers ?? new Headers(),
+      permanent: permanentModelError(JSON.stringify(error.error ?? {})) }
+  }
+  return error instanceof Error && "http" in error ? error.http as ModelHttpFailure | undefined : undefined
 }
 
 function formatError(error: unknown): string {

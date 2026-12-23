@@ -176,6 +176,7 @@ import {
   clearSynopsisSendCancellation,
   isSynopsisSendCancelled,
   markSynopsisSendCancelled,
+  synopsisSendSignal,
   SynopsisSendCancelledError,
 } from "./synopsis-send-cancellation.js"
 import {
@@ -345,6 +346,7 @@ const VOLUME_BOUNDARY_LABEL: Record<VolumeBoundaryAction, string> = { start: "�
 const volumeBoundaryMarker = (action: VolumeBoundaryAction): string => `<volume-${action}/>`
 
 export type SynopsisConversationServiceDependencies = SynopsisWorkflowToolCallbacks & Readonly<{
+  activity?: import("../work-activity.js").WorkActivity
   chapters: ChapterResolveService
   chapterFileTools: ChapterFileToolsPort
   revisions?: ChapterRevisionService
@@ -395,7 +397,11 @@ type DiscussPendingConfirmation = Readonly<{
 const pendingDiscussConfirmations = new Map<ProjectId, DiscussPendingConfirmation>()
 // The HTTP/RPC reply may already have returned a confirmation card while its original
 // send is still running. Keep its actual completion separate from each client reply.
-const activeDiscussSends = new Map<ProjectId, Promise<void>>()
+const activeDiscussSends = new Map<ProjectId, {
+  workspaceRootRef: string
+  done: Promise<void>
+  activity: ReturnType<NonNullable<SynopsisConversationServiceDependencies["activity"]>["begin"]> | undefined
+}>()
 
 type SynopsisConversationSendInput = Parameters<SynopsisConversationService["sendTurn"]>[0]
 
@@ -829,10 +835,17 @@ export class SynopsisConversationService {
   }
 
   public async cancelPendingQuestion(projectId: ProjectId, workspaceRootRef: string, sessionId?: string): Promise<void> {
-    if (!synopsisConversationStreamHub.hasPendingQuestion(projectId, workspaceRootRef, sessionId)) return
+    const pending = pendingDiscussConfirmations.get(projectId)
+    const waitingForWrite = pending?.workspaceRootRef === workspaceRootRef && (sessionId === undefined || pending.sessionId === sessionId)
+    if (!waitingForWrite && !synopsisConversationStreamHub.hasPendingQuestion(projectId, workspaceRootRef, sessionId)) return
+    await this.cancelActiveSend(projectId, workspaceRootRef)
+  }
+
+  public async cancelActiveSend(projectId: ProjectId, workspaceRootRef: string): Promise<void> {
     const active = activeDiscussSends.get(projectId)
+    if (active?.workspaceRootRef !== workspaceRootRef) return
     markSynopsisSendCancelled(projectId)
-    await active
+    await active.done
   }
 
   public async contextUsage(input: Readonly<{
@@ -916,12 +929,17 @@ export class SynopsisConversationService {
     }
     clearSynopsisSendCancellation(input.projectId)
     let resolveFinished!: () => void
-    activeDiscussSends.set(input.projectId, new Promise<void>(resolve => { resolveFinished = resolve }))
+    const activity = this.dependencies.activity?.begin()
+    const done = new Promise<void>(resolve => { resolveFinished = resolve })
+    activeDiscussSends.set(input.projectId, { workspaceRootRef: input.workspaceRootRef, done, activity })
+    const cancellation = synopsisSendSignal(input.projectId)
+    const sendSignal = input.signal ? AbortSignal.any([cancellation, input.signal]) : cancellation
     return new Promise((respond, fail) => {
       let response: DiscussSendResponse = { respond, fail }
       const checkpoint = async (session: SynopsisConversationSession, summary: string, operationSignal?: AbortSignal): Promise<boolean> => {
-        const signal = operationSignal ?? input.signal
-        signal?.throwIfAborted()
+        // Host-side approvals need to observe Stop / runtime close even without a tool signal.
+        const signal = operationSignal ? AbortSignal.any([sendSignal, operationSignal]) : sendSignal
+        signal.throwIfAborted()
         const id = this.dependencies.createId()
         const content = `等待确认：${summary}`
         const choices = [
@@ -936,11 +954,12 @@ export class SynopsisConversationService {
         await this.dependencies.conversation.appendMessage(message)
         const currentSession = await this.withVolumeLifecycle(input.workspaceRootRef, session)
         const messages = await this.dependencies.conversation.listMessagesForProject(input.projectId)
-        signal?.throwIfAborted()
+        signal.throwIfAborted()
         return new Promise<boolean>((resolve) => {
           const complete = (approved: boolean, nextResponse?: DiscussSendResponse) => {
-            signal?.removeEventListener("abort", cancel)
+            signal.removeEventListener("abort", cancel)
             if (nextResponse !== undefined) response = nextResponse
+            if (approved && !signal.aborted) activity?.resume()
             synopsisConversationStreamHub.resumeHostWork(input.projectId, this.dependencies.now())
             resolve(approved)
           }
@@ -950,14 +969,14 @@ export class SynopsisConversationService {
           }
           pendingDiscussConfirmations.set(input.projectId, { id, workspaceRootRef: input.workspaceRootRef, sessionId: session.sessionId,
             chapterSequence: session.chapterSequence, messageId, content, choices, respond: complete })
-          signal?.addEventListener("abort", cancel, { once: true })
+          signal.addEventListener("abort", cancel, { once: true })
           synopsisConversationStreamHub.complete(input.projectId, this.dependencies.now(), { content })
+          activity?.pause()
           response.respond({ session: currentSession, messages: this.withLiveConfirmation(input, messages) })
-          if (signal?.aborted) cancel()
         })
       }
-      const finish = () => { activeDiscussSends.delete(input.projectId); resolveFinished() }
-      void this.sendTurn(input, checkpoint).then(
+      const finish = () => { activeDiscussSends.delete(input.projectId); activity?.finish(); resolveFinished() }
+      void this.sendTurn({ ...input, signal: sendSignal }, checkpoint).then(
         (result) => { finish(); response.respond(result) },
         (error: unknown) => { finish(); response.fail(error) },
       )
@@ -1344,8 +1363,14 @@ export class SynopsisConversationService {
       const initialVolumePlanningState = await this.readVolumePlanningState(input.workspaceRootRef, initialVolume)
       const initialVolumePlanningContext = await this.readVolumePlanningContext(input.workspaceRootRef, initialVolume, initialVolumePlanningState)
       const volumePlanningGateWasReady = initialVolumePlanningContext.ready && volume.wordsReady
-      if (preciseHostAction === "start_compose") {
-        // Explicit start is the only precise action allowed to author the three composition artifacts.
+      // Workflow and provenance are independent: an explicit brief remains an author message.
+      const authorCompose = freeChatTurn && agentMode !== "plan" && boundaryAction === undefined
+        && (volume.lifecycle.phase === "writing" || volume.lifecycle.phase === "revision")
+        && volume.interview?.scenePause === undefined && workStyleGateReadyAtStart && volumePlanningGateWasReady
+        && (input.chapterSequence === undefined || input.chapterSequence === session.chapterSequence)
+        && requestsFullChapterComposition(input.message, session.chapterSequence)
+      const fullCompose = preciseHostAction === "start_compose" || authorCompose
+      if (fullCompose) {
         writeScope = {
           synopsis: synopsisReady ? "rewrite" : "create",
           outline: outlineReadyAtStart ? "rewrite" : "create",
@@ -1377,7 +1402,6 @@ export class SynopsisConversationService {
       const userEditedOutlineSinceAgent = session.lastOutlineAgentDigest !== undefined
         && outlineDigest !== undefined
         && session.lastOutlineAgentDigest !== outlineDigest
-      const fullCompose = preciseHostAction === "start_compose"
       const independentMaterials = fullCompose || authorTurn
       const confirmingSynopsis = fullCompose && writeScope?.outline !== undefined
       const nowMs = this.dependencies.now()
@@ -1477,7 +1501,7 @@ export class SynopsisConversationService {
       // an unverified label to an author's brief or voice reference (including after reopen).
       const earlierAuthorMessages = priorMessages.filter((message) => message.role === "user" && message.inputOrigin === "author"
         && !message.hidden && message.content.trim().length > 0)
-      const startComposeRequirements = preciseHostAction === "start_compose"
+      const startComposeRequirements = fullCompose
         ? earlierAuthorMessages.slice(-8).map((message) => message.content.trim().slice(0, 2_000)) : []
       // Read the preceding published body only if an independent review actually runs.
       const reviewVoiceReferences = async (): Promise<DraftVoiceReferences> => {
@@ -1521,16 +1545,16 @@ export class SynopsisConversationService {
         ...(wizardTurn && !initialVolumePlanningContext.ready && input.maxModelCalls !== undefined
           ? { maxModelCalls: Math.max(1, input.maxModelCalls - routingCalls) } : {}),
         ...(freeChatTurn || (fullCompose && workStyleGateReadyAtStart && volumePlanningGateWasReady) ? {
-          piTurn: { source: fullCompose ? "start_compose" : "author",
+          piTurn: { source: freeChatTurn ? "author" : "start_compose",
             synopsisExists: synopsisSnapshot !== undefined, outlineExists: outlineSnapshot !== undefined,
-            interactiveQuestions: freeChatTurn && input.interactiveQuestions === true },
+            interactiveQuestions: freeChatTurn && !fullCompose && input.interactiveQuestions === true },
         } : {}),
         ...(freeChatTurn ? { authorVolumeContext: {
           ...volume.lifecycle, volumeFolderName: volume.folder,
           planningReady: volumePlanningGateWasReady, missingPlanning: initialVolumePlanningContext.missing,
           styleStatus: styleGateState.status,
         } } : {}),
-        ...(fullCompose ? { authorMessage: null } : {}),
+        ...(preciseHostAction === "start_compose" ? { authorMessage: null } : {}),
         ...(batchAutomation ? { batchAutomation: true } : {}),
         // Allows mid-chapter continueTurn / skip choice gate for single & partial custom.
         ...((batchProceed || withinChapterAuto) ? { batchProceed: true } : {}),
@@ -1554,7 +1578,7 @@ export class SynopsisConversationService {
         ...(writeScope === undefined ? {} : { writeScope }),
         allowWorkflowTools: workStyleGateReadyAtStart,
         allowChapterWorkflowTools: workStyleGateReadyAtStart && volumePlanningGateWasReady,
-        ...(wizardTurn && workStyleGateReadyAtStart
+        ...((wizardTurn || authorCompose) && workStyleGateReadyAtStart
           ? { volumePlanning: initialVolumePlanningContext }
           : {}),
         ...(wizardTurn && !workStyleGateReadyAtStart
@@ -1619,6 +1643,7 @@ export class SynopsisConversationService {
         return { session: await this.withVolumeLifecycle(input.workspaceRootRef, fresh),
           messages: [...await this.projectMessages(input)], proceedProgress,
           ...(draft === undefined ? {} : { appendedDraft: draft }), ...(usage === undefined ? {} : { usage }),
+          ...(discussResult.compositionReview ? { compositionReview: discussResult.compositionReview } : {}),
           ...(discussResult.budgetAdvisory === undefined ? {} : { budgetAdvisory: discussResult.budgetAdvisory }) }
       }
       const availableProseStylePaths = discussResult.availableProseStylePaths ?? []
@@ -3412,7 +3437,7 @@ export class SynopsisConversationService {
     if (active) {
       // The owner records final tool results before persisting the interrupted bubble.
       // Taking an early snapshot here used to leave a stopped write marked as running.
-      await active
+      await active.done
       return this.list({ projectId: input.projectId, workspaceRootRef: input.workspaceRootRef })
     }
     const session = input.sessionId === undefined
@@ -3990,7 +4015,7 @@ export class SynopsisConversationService {
       : fullCompose ? "full" : input.directMaterialEdit === true ? "edit" : undefined
     const authorLoopText = renderRuntimePrompt("discuss-tools", "author-loop")
     const piTurn = input.piTurn
-    const authorTurn = piTurn !== undefined && piTurn.source !== "start_compose"
+    const authorTurn = piTurn?.source === "author" && !fullCompose
     const workStyleText = input.workStyleGate !== undefined && input.creativeSetup === undefined
     const basePhasePrompt = workStyleText
       ? await this.dependencies.prompts.loadPrompt("book-cold-start")
@@ -4503,7 +4528,10 @@ export class SynopsisConversationService {
     let chapterSequence = input.chapterSequence
     let committedBody = input.chapterBodyMarkdown
     let focusedDraftMarkdown = input.latestDraftMarkdown
-    const compositionRevisions = fullCompose && piTurn?.source === "start_compose" ? this.dependencies.revisions : undefined
+    const compositionRevisions = fullCompose && piTurn ? this.dependencies.revisions : undefined
+    if (fullCompose && piTurn && !compositionRevisions) {
+      throw new SynopsisInvalidStateError("章节版本服务不可用，不能跳过双审直接写入草稿。")
+    }
     const compositionBase = await compositionRevisions?.readCompositionDraftBase(input.projectId, chapterSequence)
     const existingDraft = compositionBase?.version
     let temporaryDraft: SynopsisTemporaryDraftReceipt | undefined = existingDraft === undefined ? undefined : {
@@ -4525,8 +4553,20 @@ export class SynopsisConversationService {
     const observedBookDigests = new Map<string, string>()
     const currentSynopsisMarkdown = () => pendingWrites?.synopsisBody ?? observedPlanning.synopsis
     const currentOutlineMarkdown = () => pendingWrites?.outlineBody ?? observedPlanning.outline
+    // Both file aliases and chapter tools reach these callbacks. Check before accepting even
+    // the first draft chunk; existing valid material is usable without rewriting it.
+    const requireCompositionPlanning = (target: "outline" | "draft") => {
+      if (!fullCompose) return
+      if (!hasPlanningContent(observedPlanning.synopsis, true)) {
+        throw new SynopsisInvalidStateError(`须先有有效剧情梗概，再写入${target === "outline" ? "细纲" : "临时稿"}。`)
+      }
+      if (target === "draft" && !hasPlanningContent(observedPlanning.outline, false)) {
+        throw new SynopsisInvalidStateError("须先有有效剧情细纲，再写入临时稿。")
+      }
+    }
     // The provider sees these snapshots. Do not rebase a whole-file replacement silently onto a manual save.
     const savePiPlanning = async (kind: "synopsis" | "outline", request: SynopsisWriteSynopsisInput) => {
+      if (kind === "outline") requireCompositionPlanning("outline")
       const path = planningPaths?.[kind]
       if (!path) throw new SynopsisInvalidStateError("当前焦点章缺少可写的规划路径。")
       const base = observedPlanning[kind]
@@ -4579,6 +4619,7 @@ export class SynopsisConversationService {
     const repair: DraftRepairSlot = {}
     const editDraft = async (request: Parameters<SynopsisConversationService["executeEditDraftTool"]>[0]): Promise<SynopsisEditDraftResult> => {
       if (compositionRevisions === undefined) return this.executeEditDraftTool(request, authorTurn ? repair : undefined)
+      requireCompositionPlanning("draft")
       const base = temporaryDraft
       if (base === undefined) throw new ChapterPatchError("本轮没有可修订的临时稿，请先写入完整正文。", { code: "edit_base_missing" })
       if (request.baseDigest !== undefined && request.baseDigest !== base.baseDigest) {
@@ -4710,6 +4751,7 @@ export class SynopsisConversationService {
               },
           ...(this.dependencies.revisions === undefined ? {} : {
                 writeDraft: async (request): Promise<SynopsisWriteDraftResult> => {
+                  requireCompositionPlanning("draft")
                   if (input.writeScope !== undefined && input.writeScope.draft !== "write"
                     && input.writeScope.advance !== true && input.confirmWrite === undefined) {
                     throw new SynopsisInvalidStateError("本轮未授权写入草稿。")
@@ -5036,10 +5078,17 @@ export class SynopsisConversationService {
       let nextFocusSequence: number | undefined
       let publicationCompleted = false
       let focusDiscussionOnly = false
-      const askAuthor = (question: Omit<PendingSynopsisAuthorQuestion, "questionId" | "chapterSequence">, signal: AbortSignal) =>
-        synopsisConversationStreamHub.waitForQuestionAnswer(input.projectId, input.workspaceRootRef, input.sessionId, {
-          ...question, questionId: this.dependencies.createId(), chapterSequence: nextFocusSequence ?? chapterSequence,
-        }, signal)
+      const askAuthor = async (question: Omit<PendingSynopsisAuthorQuestion, "questionId" | "chapterSequence">, signal: AbortSignal) => {
+        const activity = activeDiscussSends.get(input.projectId)?.activity
+        activity?.pause()
+        try {
+          return await synopsisConversationStreamHub.waitForQuestionAnswer(input.projectId, input.workspaceRootRef, input.sessionId, {
+            ...question, questionId: this.dependencies.createId(), chapterSequence: nextFocusSequence ?? chapterSequence,
+          }, signal)
+        } finally {
+          if (!signal.aborted) activity?.resume()
+        }
+      }
       const publishAndAdvance: typeof publishDraft = publishDraft && (async (operation) => {
         const source = await activeFocus()
         if (!source) throw new SynopsisInvalidStateError("焦点章已变化，发布确认已失效。")
@@ -5709,6 +5758,7 @@ export class SynopsisConversationService {
           : []),
       ]
       let streamedReasoning = ""
+      let beforeStream: { thinking: string; content: string } | undefined
       const thinkingRound = attempt + 1
       let compactedEstimate: number | undefined
       let firstVolumeCandidate: string | undefined
@@ -5948,6 +5998,13 @@ export class SynopsisConversationService {
             contextChainId: input.sessionId,
             onPartial: (partial) => {
               const stamp = this.dependencies.now()
+              beforeStream ??= synopsisConversationStreamHub.peek(input.projectId, input.sessionId)
+              if (partial.resetAttempt) {
+                streamedReasoning = ""
+                synopsisConversationStreamHub.setThinking(input.projectId, beforeStream.thinking, stamp)
+                synopsisConversationStreamHub.setContent(input.projectId, beforeStream.content, stamp)
+                return
+              }
               if (partial.reasoningDelta !== undefined) {
                 streamedReasoning += partial.reasoningDelta
                 if (streamedReasoning.trimStart().startsWith("{")) {
@@ -10257,6 +10314,35 @@ function withDraftConfirmationChoice(
     action: "promote_draft_to_body",
     publishDraftVersionId: draft.draftVersionId,
   }, ...rest]
+}
+
+/** Route an explicit command, not free-form prose that happens to name the three artifacts. */
+function requestsFullChapterComposition(message: string, chapterSequence: number): boolean {
+  // Keep a marker for quoted text so a quoted command cannot become a bare command.
+  // Also avoid treating punctuation or negative dialogue inside a brief as workflow controls.
+  const text = message.normalize("NFKC")
+    .replace(/“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"|`[^`]*`/gu, "□")
+    .replace(/[^\S\n]+/gu, "").trim()
+  const command = text.replace(/^(?:请你?|麻烦你?|帮我|给我|现在|直接|一次性|一口气|按顺序|依次){0,8}/u, "")
+  const firstSentence = /^[^。!?;\n]*[。!?;]?/u.exec(command)?.[0] ?? ""
+  if (firstSentence.endsWith("?") || /(?:上[一]?章|下[一]?章|整卷|全卷|全书)/u.test(firstSentence)) return false
+  for (const [label] of firstSentence.matchAll(/第[\d零一二三四五六七八九十百]+章/gu)) {
+    if (parseChapterSequenceFromLabel(label) !== chapterSequence) return false
+  }
+  // A later scope limitation still wins over an earlier imperative. Neither asking not to
+  // publish nor plot dialogue limits the three composition artifacts or their reviews.
+  const limited = /^(?:请你?|本轮|这次|暂时|现在|先|暂){0,5}(?:(?:只|仅)(?:想要|需要|想|要|是|先|做){0,3}(?:讨论|聊|问|看|写|改|润色|生成|输出|给|梗概|细纲|草稿)|(?:不要|不用|不必|不需要|不做|不写|别|停止|取消|不)(?:帮我|再|继续|开始|进入|进行|做|走|自动){0,4}(?:构思|写|改|生成|审核|双审|保存|落盘|梗概|细纲|草稿)|(?:讨论|聊聊|解释|举例|假设|例如|示例|不是让你))/u
+  const oneArtifactIsEnough = /^(?:请|先|帮我)?(?:写|给|生成|输出)(?:个|一份|本章)?(?:梗概|细纲|草稿)(?:即可|就好|就行|就够了)$/u
+  if (text.split(/[,:;。!、\n]/u).some(clause => limited.test(clause) || oneArtifactIsEnough.test(clause))) return false
+
+  const chapter = String.raw`(?:本章|当前章|这(?:一)?章|第[\d零一二三四五六七八九十百]+章)`
+  const scope = `(?:(?:为|对|给|把|将)?${chapter}的?)?`
+  const end = String.raw`(?=$|[,:;。!、\n]|(?:并|再|然后|接着)(?:写|做|进行|走|双审))`
+  const workflow = new RegExp(`^${scope}(?:(?:开始|继续|进入|启动|开启|重新(?:开始)?|做|进行|执行|完成)(?:完整构思|构思阶段|构思流程|构思)${chapter}?|(?:完整)?构思${chapter})${end}`, "u")
+  if (workflow.test(command) || /^(?:完整)?构思[。!]?$/u.test(command)) return true
+
+  const nextStep = String.raw`(?:[,、:;。\n→]|以及|和|及|并且?|再|然后|接着|最后|先|写[出完好]?|完成|生成){1,10}`
+  return new RegExp(`^${scope}先?(?:写[出完好]?|完成|生成)${scope}(?:剧情)?梗概${nextStep}(?:剧情)?细纲${nextStep}(?:临时草稿|临时稿|草稿)${end}`, "u").test(command)
 }
 
 function conversationInputOrigin(input: SynopsisConversationSendInput): NonNullable<SynopsisConversationMessage["inputOrigin"]> {

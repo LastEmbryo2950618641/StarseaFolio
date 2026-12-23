@@ -30,12 +30,14 @@ import type { Kysely } from "kysely"
 import type { RegistryDatabase } from "../infrastructure/sqlite/database-types.js"
 import { readBundledPromptMarkdown } from "../core/runtime-prompt.js"
 import { ProjectRuntime } from "./project-runtime.js"
+import { WorkActivity } from "../application/work-activity.js"
 import { BookTransferService } from "../infrastructure/filesystem/book-transfer.js"
 import { SharedPresentationLibrary } from "../infrastructure/filesystem/shared-presentation-library.js"
 import type { ChapterFileToolsPort } from "../application/chapters/chapter-file-tools-port.js"
 
 export type BackendContainerOptions = Readonly<{
   applicationDataRoot: string
+  onWorkActivity?: (busy: boolean) => void
   promptPackageRoot: string
   nikowenkuRuntimeDirectory?: string
   chapterFileTools?: ChapterFileToolsPort
@@ -48,6 +50,7 @@ export type BackendContainerOptions = Readonly<{
 }>
 
 export class BackendContainer {
+  public readonly activity: WorkActivity
   public readonly workspace: NodeWorkspaceAdapter
   private readonly sharedPresentation: SharedPresentationLibrary
   public readonly bookTransfer: BookTransferService
@@ -73,6 +76,7 @@ export class BackendContainer {
     options: BackendContainerOptions,
     registryDatabase: Kysely<RegistryDatabase>,
   ) {
+    this.activity = new WorkActivity(options.onWorkActivity)
     this.registryDatabase = registryDatabase
     this.sharedPresentation = new SharedPresentationLibrary(
       resolve(options.applicationDataRoot),
@@ -213,6 +217,9 @@ export class BackendContainer {
 
   private async openRuntime(store: InternalProjectStore, workspaceRootRef: string, projectId: string): Promise<void> {
     const previous = this.currentRuntime
+    // A recreated workbench may re-open the same book while its Node job is still running or awaiting the author.
+    if (this.activity.hasTasks && previous?.projectId === projectId && !previous.isClosed()
+      && previous.workspaceRootRef === resolve(workspaceRootRef)) return
     this.currentRuntime = undefined
     if (previous !== undefined && !previous.isClosed()) {
       await previous.close()
@@ -228,6 +235,7 @@ export class BackendContainer {
       this.nikowenkuRuntimeDirectory,
       this.promptLibrary,
       this.chapterFileTools,
+      this.activity,
     )
     await this.currentRuntime.ensureSettingsLineageSeeded()
     await this.currentRuntime.rematerializeMissingPublishedBodies()

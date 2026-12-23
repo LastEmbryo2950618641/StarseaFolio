@@ -33,7 +33,7 @@ export async function runComposeTurn(input: Readonly<{
   onStage?: (event: ComposeEvent) => void
   options?: Omit<ModelExecutionOptions, "outputMode" | "phasePrompt" | "onPartial">
 }>): Promise<ComposeRunnerResult> {
-  const parser = new ComposeStreamParser()
+  let parser = new ComposeStreamParser()
   const events: ComposeEvent[] = []
   const execution = await input.model.execute(input.request, {
     ...input.options,
@@ -41,6 +41,11 @@ export async function runComposeTurn(input: Readonly<{
     outputMode: "text",
     onPartial: (partial) => {
       input.onPartial?.(partial)
+      if (partial.resetAttempt) {
+        parser = new ComposeStreamParser()
+        events.length = 0
+        return
+      }
       if (partial.contentDelta === undefined) return
       for (const event of parser.push(partial.contentDelta)) {
         events.push(event)

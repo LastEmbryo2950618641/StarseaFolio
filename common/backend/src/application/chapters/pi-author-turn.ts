@@ -29,11 +29,15 @@ export function authorReadRequests(args: unknown, createId: () => string, maxCan
   })
 }
 
+export function failedAssistant(message: AssistantMessage): boolean {
+  return message.stopReason === "error" || message.stopReason === "aborted"
+}
+
 function nativeMessage(row: ModelContextMessage): AssistantMessage | ToolResultMessage | undefined {
   if (row.kind !== "pi_message" || !row.content) return undefined
   const message = JSON.parse(row.content) as AssistantMessage | ToolResultMessage
   if (!Array.isArray(message?.content) || !Number.isFinite(message.timestamp)) throw new Error("创作会话的原生消息损坏，未重放。")
-  if (row.role === "assistant" && message.role === "assistant") return message
+  if (row.role === "assistant" && message.role === "assistant") return failedAssistant(message) ? undefined : message
   if (row.role === "system" && message.role === "toolResult" && typeof message.toolCallId === "string") return message
   throw new Error("创作会话原生消息的来源不一致，未重放。")
 }
@@ -234,7 +238,7 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
   let halted: string | undefined
   let failedKey = "", failedRound = 0, failures = 0, draftEditing = false, consumed = 0
   let priorRead = "", repeats = 0
-  const ordinary = input.entry.source === "author"
+  const ordinary = input.entry.source === "author" && input.compositionStep === undefined
   // Advisory only: never block a sibling tool, end Pi's turn or schedule an extra request.
   const advised = new Set<"rounds" | "usage" | "read" | "error">()
   const pendingAdvice: string[] = []
@@ -443,13 +447,17 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
       tools, messages: restoreHistory(input.history, binding.model, ids, summaryMessages) },
     sessionId: input.sessionId, toolExecution: "sequential",
     streamFn(selected, context, options) {
-      // Pi owns the retry policy and scheduling. The host only displays its events.
+      // Replaying an unfinished response must not reset earlier tool results or completed rounds.
       const stream = needsFollowUp() ? binding.streamWithRequiredTool ?? binding.streamFn : binding.streamFn
       return stream(selected, context, {
         ...options,
         maxTokens: outputCap,
         onRetry: (retry) => {
           if (signal.aborted) return
+          if (retry.phase === "waiting") {
+            hub.setContent(projectId, composed, now())
+            hub.setThinking(projectId, "", now())
+          }
           hub.setNetworkRetry(projectId, retry, now())
         },
         onResponse: async (response, model) => {
@@ -589,8 +597,14 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
       hub.upsertToolRun(projectId, { ...run, runId: event.toolCallId, status: "running", round }, now())
     }
     if (event.type === "message_end") {
-      const m = event.message
-      if (m.role !== "assistant" && m.role !== "toolResult") return
+      const raw = event.message
+      if (raw.role !== "assistant" && raw.role !== "toolResult") return
+      // A custom binding or an interrupted SDK can finish with the live partial still attached.
+      const m = raw.role === "assistant" && failedAssistant(raw) ? { ...raw, content: [] } : raw
+      if (m !== raw) {
+        hub.setContent(projectId, composed, now())
+        hub.setThinking(projectId, "", now())
+      }
       const [id] = await input.persist([{ role: m.role === "assistant" ? "assistant" : "system", kind: "pi_message", turnId, content: JSON.stringify(m) }])
       if (id !== undefined) ids.set(m, id)
       active.add(m)

@@ -1,7 +1,8 @@
 import type { Context, AssistantMessage, Model, Tool } from "@earendil-works/pi-ai"
 import type { DeepSeekRuntimeConfig } from "@starseafolio/config"
 import type { DeepSeekCompletionClient, DeepSeekMessage } from "./deepseek/deepseek-model-adapter.js"
-import { bindPiAuthorModel } from "./pi-author-model.js"
+import { bindPiAuthorModel, projectModelFetch } from "./pi-author-model.js"
+import { modelHttpFailure, type ModelHttpFailure } from "./model-request-retry.js"
 
 function contextFor(model: string, messages: readonly DeepSeekMessage[], tools: readonly unknown[]): Context {
   const names = new Map<string, string>()
@@ -28,14 +29,20 @@ function contextFor(model: string, messages: readonly DeepSeekMessage[], tools: 
 }
 
 /** Reuse Pi's native Google codec for phase, review and compaction requests. The caller owns retries. */
-export function createGeminiClient(config: DeepSeekRuntimeConfig, apiKey: string, request = globalThis.fetch): DeepSeekCompletionClient {
+export function createGeminiClient(config: DeepSeekRuntimeConfig, apiKey: string, request = projectModelFetch(config)): DeepSeekCompletionClient {
   const { model } = bindPiAuthorModel(config, async () => apiKey)
   return { async complete(input) {
     const { normalizeContext } = await import("@earendil-works/pi-ai")
     const { streamSimple } = await import("@earendil-works/pi-ai/api/google-generative-ai")
     const tools = input.toolChoice === "none" ? [] : input.tools ?? []
+    let http: ModelHttpFailure | undefined
     const stream = streamSimple({ ...model as Model<"google-generative-ai">, id: input.model }, normalizeContext(contextFor(input.model, input.messages, tools)), {
-      apiKey, fetch: request, timeoutMs: config.timeoutMs, maxRetries: 0, maxTokens: input.maxTokens ?? config.maxOutputTokens,
+      apiKey, timeoutMs: config.timeoutMs, maxRetries: 0, maxTokens: input.maxTokens ?? config.maxOutputTokens,
+      fetch: async (url, init) => {
+        const response = await request(url, init)
+        if (!response.ok) http = await modelHttpFailure(response)
+        return response
+      },
       ...(input.signal ? { signal: input.signal } : {}),
       ...(input.thinking?.type === "enabled" && config.reasoningEffort !== "none" ? { reasoning: config.reasoningEffort } : {}),
       onPayload: payload => {
@@ -51,7 +58,10 @@ export function createGeminiClient(config: DeepSeekRuntimeConfig, apiKey: string
       if (event.type === "thinking_delta") input.onPartial?.({ reasoningDelta: event.delta })
     }
     const result = await stream.result()
-    if (result.stopReason === "error" || result.stopReason === "aborted") throw new Error(result.errorMessage ?? "Gemini 请求失败")
+    if (result.stopReason === "error" || result.stopReason === "aborted") {
+      input.signal?.throwIfAborted()
+      throw Object.assign(new Error(result.errorMessage ?? "Gemini 请求失败"), { http })
+    }
     const calls = result.content.filter(part => part.type === "toolCall")
     const u = result.usage
     return { content: result.content.map(part => part.type === "text" ? part.text : "").join(""),
