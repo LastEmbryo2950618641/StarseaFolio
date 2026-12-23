@@ -228,6 +228,10 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
       } catch { summary = "" }
     }
     const usage = readUsage(response.usage)
+    if (input.businessStage === "ingestion" && responseIsIncomplete(response)) {
+      throw new DeepSeekModelError("response", `入库上下文摘要未完成（${response.finishReason}），未替换原资料。`, undefined,
+        { ...usage, model: this.info.model, latencyMs: Math.max(0, Date.now() - startedAt) })
+    }
     if (summary.length === 0) {
       throw new DeepSeekModelError("response", "Context compression returned empty content", response.content ?? undefined,
         { ...usage, model: this.info.model, latencyMs: Math.max(0, Date.now() - startedAt) })

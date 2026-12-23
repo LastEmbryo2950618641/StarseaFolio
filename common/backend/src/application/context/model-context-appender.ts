@@ -5,7 +5,7 @@ export const MODEL_CONTEXT_DELTA_HEADER = "Worldseed context delta JSON:"
 // Match the persisted field as well as the explicit marker for pre-upgrade checkpoints.
 export function protectedRevisionBody(message: VisibleModelContextMessage, turnId: string): string | undefined {
   if (message.turnId !== turnId || message.kind !== "phase_request") return undefined
-  const delta = asRecord(parseDelta(message.content)[0])
+  const delta = asRecord(parseModelContextDelta(message.content)[0])
   const input = asRecord(delta.input)
   return (delta.protectedInput === "revision_body" || input.workflow === "revision") && typeof input.userInput === "string"
     ? input.userInput : undefined
@@ -21,7 +21,7 @@ export class ModelContextAppender {
   ): unknown {
     const source = asRecord(modelRequest)
     const input = asRecord(source.input)
-    const previousDeltas = previousMessages.flatMap((message) => parseDelta(message.content))
+    const previousDeltas = previousMessages.flatMap((message) => parseModelContextDelta(message.content))
     const previousInputs = previousDeltas.map((delta) => asRecord(asRecord(delta).input))
     const firstRequestInTurn = !previousMessages.some((message) => (
       message.turnId === request.turnId && message.kind === "phase_request"
@@ -367,7 +367,7 @@ function slimGovernanceSettlementsForContext(
   }
 }
 
-function parseDelta(content: string): unknown[] {
+export function parseModelContextDelta(content: string): unknown[] {
   if (!content.startsWith(`${MODEL_CONTEXT_DELTA_HEADER}\n`)) return []
   try {
     return [JSON.parse(content.slice(MODEL_CONTEXT_DELTA_HEADER.length + 1)) as unknown]

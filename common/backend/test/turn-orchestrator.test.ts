@@ -67,6 +67,35 @@ afterEach(async () => {
 })
 
 describe("TurnOrchestrator", () => {
+  it("rolls back the replacement summary and counts if hiding the source fails", async () => {
+    const { persistence, database, projectId } = await createFixture()
+    const { chainId } = await persistence.ensureModelContextChain({ projectId, protocolVersion: "worldseed.v1",
+      systemRulesContent: "入库系统规则", systemRulesDigest: digest("入库系统规则"), createdAtMs: Date.now() })
+    const scope = { projectId, chainId, createdAtMs: Date.now() }
+    await persistence.appendModelContextMessages({ ...scope, messages: [{ role: "user", kind: "phase_request", content: "压缩前的材料" }] })
+    const messages = () => persistence.listModelContextMessages(chainId)
+    const chain = () => database.selectFrom("model_context_chains").selectAll().where("id", "=", chainId).executeTakeFirstOrThrow()
+    const before = await messages()
+    const originalChain = await chain()
+    const replace = () => persistence.appendModelContextMessages({ ...scope,
+      replaceMessageIds: [before.find(row => row.kind === "phase_request")!.messageId],
+      messages: [{ role: "user", kind: "phase_instruction", content: "替代摘要" }] })
+    await sql`CREATE TEMP TRIGGER fail_context_hide BEFORE UPDATE OF hidden_at ON model_context_messages
+      WHEN NEW.hidden_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'test hide interrupted'); END`.execute(database)
+    try {
+      await expect(replace()).rejects.toThrow("test hide interrupted")
+      expect(await messages()).toEqual(before)
+      expect(await chain()).toEqual(originalChain)
+    } finally {
+      await sql`DROP TRIGGER fail_context_hide`.execute(database)
+    }
+    await replace()
+    const visible = await messages()
+    expect(visible.map(row => row.content)).toEqual(["入库系统规则", "替代摘要"])
+    expect(await chain()).toMatchObject({ message_count: originalChain.message_count + 1,
+      token_estimate: visible.reduce((sum, row) => sum + row.tokenEstimate, 0) })
+  })
+
   it.each(["usage", "overflow"] as const)("compacts turn history using %s and preserves the task during retry", async (mode) => {
     const fixture = await createFixture()
     const fake = new FakeAiModelAdapter(randomUUID)
@@ -4447,7 +4476,7 @@ describe("TurnOrchestrator", () => {
       .toEqual({ status: "completed" })
   })
 
-  it("runs chapter ingest on the Pi author model and keeps later phases on the same transcript", async () => {
+  it.each([false, true])("runs chapter ingest on the Pi author model and keeps later phases on the same transcript (large history: %s)", async largeHistory => {
     const fixture = await createFixture()
     const fake = new FakeAiModelAdapter(randomUUID)
     const first = await fixture.createOrchestrator(fake, fixture.commit).execute({
@@ -4462,16 +4491,35 @@ describe("TurnOrchestrator", () => {
     const chapter = (await fixture.documentRepository.listCommittedChapters(fixture.projectId))[0]
     if (chapter === undefined) throw new Error("Expected a committed chapter")
     const sourceUnits = await fixture.documentRepository.listSourceUnits(fixture.projectId, chapter.sourceId)
-    const provider = createFauxCore({ tokensPerSecond: 0 })
+    const chain = await fixture.database.selectFrom("model_context_chains").select("id").executeTakeFirstOrThrow()
+    const oldMarker = "上一章的临时材料"
+    if (largeHistory) {
+      await fixture.database.updateTable("phase_runs").set({
+        usage_json: sql<string>`json_set(usage_json, '$.lastRequestInputTokens', 229909)`,
+      }).where("task_id", "=", first.taskId).execute()
+      await fixture.persistence.appendModelContextMessages({ chainId: chain.id, projectId: fixture.projectId,
+        createdAtMs: Date.now(), messages: [0, 1].map(i => ({ role: "user", kind: "phase_request", taskId: first.taskId,
+          turnId: randomUUID(), content: `${oldMarker}${i}${"旧".repeat(145_000)}` })) })
+      expect(await fixture.persistence.readLatestContextInputTokens(chain.id)).toBe(229909)
+    }
+    const provider = createFauxCore({ tokensPerSecond: 0, models: [{ id: "pi-ingest-test", contextWindow: 300_000, maxTokens: 16_384 }] })
     const transcripts: string[][] = []
+    const caps: (number | undefined)[] = []
+    const compressed: string[] = []
     const phases = ["settings_extraction", "work_style_revision", "graph_governance"] as const
     let phaseIndex = 0
     const model: AIModelPort = {
-      info: fake.info,
+      info: { ...fake.info, contextWindowTokens: 300_000 },
+      async compressContext({ texts, businessStage }) {
+        expect(businessStage).toBe("ingestion")
+        compressed.push(...texts)
+        return { summary: "前章历史已整理", usage: { inputTokens: 1000, outputTokens: 20, latencyMs: 1 } }
+      },
       authorModel: {
         model: provider.getModel(),
         thinkingLevel: "off",
         streamFn(selected, context, options) {
+          caps.push(options?.maxTokens)
           provider.appendResponses([async () => {
             transcripts.push(context.messages.map((message) => JSON.stringify({ role: message.role, content: "content" in message ? message.content : "" })))
             if (context.messages.at(-1)?.role === "toolResult") return fauxAssistantMessage("已提交")
@@ -4526,7 +4574,8 @@ describe("TurnOrchestrator", () => {
       },
     }
 
-    const result = await fixture.createOrchestrator(model, fixture.commit).execute({
+    const events: string[] = []
+    const result = await fixture.createOrchestrator(model, fixture.commit, { log: (_level, event) => { events.push(event) } }).execute({
       workflow: "revision",
       adaptiveGraphGovernance: true,
       projectId: fixture.projectId,
@@ -4534,6 +4583,8 @@ describe("TurnOrchestrator", () => {
       internalStore: fixture.store,
       userInput: "# 第一章 修订版\n\n[no-change] 用户只修改排版。",
       chapterSequence: 1,
+      projectSettings: { ...defaultProjectSettings, execution: { ...defaultProjectSettings.execution,
+        contextCompactionThresholdRatio: 0.9, contextCompressionTargetRatio: 0.3 } },
       existingSourceUnitIds: sourceUnits.map((unit) => unit.id),
       allowWorkspaceChapterReads: false,
     })
@@ -4541,6 +4592,28 @@ describe("TurnOrchestrator", () => {
     expect(result).toMatchObject({ kind: "evolution", graphMutationCount: 0 })
     expect(phaseIndex).toBeGreaterThan(1)
     expect(transcripts.at(-1)?.length ?? 0).toBeGreaterThan(transcripts[0]?.length ?? 0)
+    expect(caps).toEqual([16384, 16384, 16384])
+    if (!largeHistory) {
+      expect(compressed).toHaveLength(0)
+      return
+    }
+    expect(events).not.toContain("context.preinherit_compaction.applied")
+    expect(events).toContain("context.compaction.applied")
+    expect(compressed.filter(text => text.includes(oldMarker))).toHaveLength(2)
+    expect(compressed.some(text => text.includes("用户只修改排版"))).toBe(false)
+    for (const [index, transcript] of transcripts.entries()) {
+      expect(JSON.parse(transcript[0]!)).toMatchObject({ role: "system" })
+      expect(transcript.some(t => t.includes(oldMarker))).toBe(false)
+      expect(transcript.some(t => t.includes("前章历史已整理"))).toBe(true)
+      expect(transcript.filter(t => t.includes("用户只修改排版"))).toHaveLength(1)
+      expect(transcript.at(-1)).toContain(`当前步骤：${phases[index]}`)
+    }
+    const messages = await fixture.database.selectFrom("model_context_messages").selectAll().where("chain_id", "=", chain.id).execute()
+    const visible = messages.filter(row => row.hidden_at === null)
+    expect(messages.filter(row => row.hidden_at !== null && row.content_text?.includes(oldMarker))).toHaveLength(2)
+    expect(visible.some(row => row.task_id === result.taskId && row.kind === "phase_instruction" && row.content_text?.includes("前章历史已整理"))).toBe(true)
+    const persisted = await fixture.database.selectFrom("model_context_chains").select("token_estimate").where("id", "=", chain.id).executeTakeFirstOrThrow()
+    expect(persisted.token_estimate).toBe(visible.reduce((sum, row) => sum + row.token_estimate, 0))
   })
 
   it("writes extracted settings before graph governance and passes them into that context", async () => {

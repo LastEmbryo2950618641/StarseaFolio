@@ -32,7 +32,8 @@ export function streamWithinOutputCeiling(
           forwarded = true
           out.push(event)
           if (event.type === "done") {
-            if (ceilingKey !== undefined) acceptedCeilings.set(ceilingKey, maxTokens)
+            // A successful short request says nothing about the provider's upper bound.
+            if (ceilingKey !== undefined && downgrades > 0) acceptedCeilings.set(ceilingKey, maxTokens)
             out.end(event.message)
             return
           }

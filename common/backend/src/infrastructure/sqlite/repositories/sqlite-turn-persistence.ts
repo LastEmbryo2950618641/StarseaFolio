@@ -293,12 +293,7 @@ export class SqliteTurnPersistence implements TurnPersistencePort {
     return [...evidenceById.values()]
   }
 
-  public async appendModelContextMessages(input: Readonly<{
-    chainId: string
-    projectId: ProjectId
-    createdAtMs: number
-    messages: readonly import("@starseafolio/contracts").ModelContextMessageDraft[]
-  }>): Promise<void> {
+  public async appendModelContextMessages(input: Parameters<TurnPersistencePort["appendModelContextMessages"]>[0]): Promise<void> {
     if (input.messages.length === 0) return
     await this.database.transaction().execute(async (transaction) => {
       const chain = await transaction.selectFrom("model_context_chains").selectAll()
@@ -328,12 +323,32 @@ export class SqliteTurnPersistence implements TurnPersistencePort {
         }
       })
       await transaction.insertInto("model_context_messages").values(rows).executeTakeFirstOrThrow()
+      const removedTokens = await this.markContextHidden(transaction, input.chainId, input.replaceMessageIds ?? [], input.createdAtMs)
       await transaction.updateTable("model_context_chains").set({
         message_count: chain.message_count + rows.length,
-        token_estimate: chain.token_estimate + rows.reduce((total, row) => total + row.token_estimate, 0),
+        token_estimate: Math.max(0, chain.token_estimate - removedTokens) + rows.reduce((total, row) => total + row.token_estimate, 0),
         updated_at: input.createdAtMs,
       }).where("id", "=", input.chainId).executeTakeFirstOrThrow()
     })
+  }
+
+  private async markContextHidden(
+    transaction: Transaction<ProjectDatabase>, chainId: string, messageIds: readonly string[], hiddenAtMs: number,
+  ): Promise<number> {
+    if (messageIds.length === 0) return 0
+    const hiddenMessages = await transaction.selectFrom("model_context_messages")
+      .select(["id", "token_estimate"])
+      .where("chain_id", "=", chainId)
+      .where("id", "in", [...messageIds])
+      .where("hidden_at", "is", null)
+      .execute()
+    if (hiddenMessages.length === 0) return 0
+    await transaction.updateTable("model_context_messages").set({ hidden_at: hiddenAtMs })
+      .where("chain_id", "=", chainId)
+      .where("id", "in", hiddenMessages.map(message => message.id))
+      .where("hidden_at", "is", null)
+      .execute()
+    return hiddenMessages.reduce((total, message) => total + message.token_estimate, 0)
   }
 
   public async hideModelContextMessages(
@@ -343,21 +358,9 @@ export class SqliteTurnPersistence implements TurnPersistencePort {
   ): Promise<void> {
     if (messageIds.length === 0) return
     await this.database.transaction().execute(async (transaction) => {
-      const hiddenMessages = await transaction.selectFrom("model_context_messages")
-        .select(["id", "token_estimate"])
-        .where("chain_id", "=", chainId)
-        .where("id", "in", [...messageIds])
-        .where("hidden_at", "is", null)
-        .execute()
-      if (hiddenMessages.length === 0) return
+      const removedTokens = await this.markContextHidden(transaction, chainId, messageIds, hiddenAtMs)
       const chain = await transaction.selectFrom("model_context_chains").selectAll()
         .where("id", "=", chainId).executeTakeFirstOrThrow()
-      await transaction.updateTable("model_context_messages").set({ hidden_at: hiddenAtMs })
-        .where("chain_id", "=", chainId)
-        .where("id", "in", hiddenMessages.map((message) => message.id))
-        .where("hidden_at", "is", null)
-        .execute()
-      const removedTokens = hiddenMessages.reduce((total, message) => total + message.token_estimate, 0)
       await transaction.updateTable("model_context_chains").set({
         token_estimate: Math.max(0, chain.token_estimate - removedTokens),
         updated_at: hiddenAtMs,

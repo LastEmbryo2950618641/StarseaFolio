@@ -126,7 +126,7 @@ type PiCompaction = Readonly<{
   onUsage: (usage: PhaseModelUsage) => void
 }>
 
-function foldText(message: Message): string {
+export function foldText(message: Message): string {
   if (message.role === "system") {
     return JSON.stringify({ content: message.content, sections: message.sections, toolsAdded: message.toolsAdded, toolsRemoved: message.toolsRemoved })
   }
@@ -137,7 +137,7 @@ function foldText(message: Message): string {
   } : {}) })
 }
 
-function requestWeight(message: Message): number {
+export function requestWeight(message: Message): number {
   const reasoning = message.role === "assistant" ? message.content.filter(block => block.type === "thinking") : []
   return estimateModelMessageTokens(foldText(message)) + (reasoning.length ? estimateModelMessageTokens(JSON.stringify(reasoning)) : 0)
 }
@@ -148,7 +148,7 @@ const protectedActiveTools = new Set(["ask_question", "switch_focus", "publish_d
 const MAX_OUTPUT_CONTINUATIONS = 4
 
 /** Only allow complete native exchanges to leave the provider transcript together. */
-function collectPiFoldGroups(messages: readonly Message[], ids: WeakMap<Message, string>, active: WeakSet<Message>): Message[][] {
+export function collectPiFoldGroups(messages: readonly Message[], ids: WeakMap<Message, string>, active: WeakSet<Message>): Message[][] {
   const groups: Message[][] = []
     const latestAssistant = messages.findLast(message => message.role === "assistant" && active.has(message))
   const latestUser = messages.findLast(message => message.role === "user")

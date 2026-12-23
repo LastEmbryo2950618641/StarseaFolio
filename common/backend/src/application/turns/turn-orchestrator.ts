@@ -121,6 +121,7 @@ import {
   buildContextBudgetContent,
   collectReadableEvidenceIds,
   CONTEXT_FOLD_SUMMARY_PROTOCOL,
+  type ContextCompactionEvent,
   executeWithContextCompaction,
   estimateModelMessageTokens,
   filterNovelContextExchangeMessages,
@@ -1220,6 +1221,10 @@ export class TurnOrchestrator {
       windowTokens,
       targetRatio,
       ...(input.workflow === "revision" ? { businessStage: "ingestion" as const } : {}),
+      ...(input.workflow === "revision" && this.dependencies.model.authorModel ? {
+        compressionOutputTokens: this.dependencies.model.authorModel.model.maxTokens,
+        requireReduction: true,
+      } : {}),
       observedInputTokens,
       createMessageId: () => this.dependencies.createId(),
     })
@@ -1236,24 +1241,13 @@ export class TurnOrchestrator {
       throw new Error(folded.blocked)
     }
     if (folded.hiddenMessageIds.length === 0) return
-    await this.dependencies.persistence.hideModelContextMessages(
+    await this.dependencies.persistence.appendModelContextMessages({
       chainId,
-      folded.hiddenMessageIds,
-      this.dependencies.now(),
-    )
-    if (folded.foldMessages.length > 0) {
-      await this.dependencies.persistence.appendModelContextMessages({
-        chainId,
-        projectId: input.projectId,
-        createdAtMs: this.dependencies.now(),
-        messages: folded.foldMessages.map((message) => ({
-          role: message.role,
-          kind: message.kind,
-          content: message.content,
-          taskId,
-        })),
-      })
-    }
+      projectId: input.projectId,
+      createdAtMs: this.dependencies.now(),
+      replaceMessageIds: folded.hiddenMessageIds,
+      messages: folded.foldMessages.map(message => ({ ...message, taskId })),
+    })
     this.log("info", "context.preinherit_compaction.applied", {
       taskId,
       chainId,
@@ -3346,6 +3340,27 @@ export class TurnOrchestrator {
             }),
           },
         ]
+        const onCompacted = async (event: ContextCompactionEvent) => {
+          await this.dependencies.persistence.appendModelContextMessages({
+            chainId: input.modelContextChainId,
+            projectId: input.input.projectId,
+            createdAtMs: this.dependencies.now(),
+            replaceMessageIds: event.hiddenMessageIds,
+            messages: event.foldMessages.map(message => ({ ...message, taskId: currentContext.taskId,
+              turnId: request.turnId, phase: input.phase })),
+          })
+          this.log("info", "context.compaction.applied", {
+            taskId: currentContext.taskId,
+            phase: input.phase,
+            reason: event.reason,
+            hiddenMessageCount: event.hiddenMessageIds.length,
+            foldMessageCount: event.foldMessages.length,
+            estimatedInputTokens: event.estimatedInputTokens,
+            remainingMessageCount: event.remainingMessageCount,
+          })
+        }
+        const compaction = { triggerRatio, targetRatio, onCompacted,
+          ...(lastRequestInputTokens === undefined ? {} : { lastRequestInputTokens }) }
         const ingestBinding = isIngestion ? this.dependencies.model.authorModel : undefined
         if (ingestBinding !== undefined) {
           const [ingestRules, ingestShared] = await Promise.all([
@@ -3355,6 +3370,9 @@ export class TurnOrchestrator {
           execution = await runPiIngestPhase({
             binding: ingestBinding,
             request,
+            compaction: { ...compaction, ...(this.dependencies.model.compressContext === undefined ? {} : {
+              compressContext: this.dependencies.model.compressContext.bind(this.dependencies.model),
+            }) },
             history: hydratedMessages.flatMap((message) => message.content === undefined ? [] : [{ ...message, content: message.content }]),
             systemPrompt: [
               ingestRules.text,
@@ -3377,36 +3395,7 @@ export class TurnOrchestrator {
         } else execution = await executeWithContextCompaction({
           model: this.dependencies.model,
           request,
-          ...(lastRequestInputTokens === undefined ? {} : { lastRequestInputTokens }),
-          triggerRatio,
-          targetRatio,
-          onCompacted: async (event) => {
-            await this.dependencies.persistence.hideModelContextMessages(input.modelContextChainId, event.hiddenMessageIds, this.dependencies.now())
-            if (event.foldMessages.length > 0) {
-              await this.dependencies.persistence.appendModelContextMessages({
-                chainId: input.modelContextChainId,
-                projectId: input.input.projectId,
-                createdAtMs: this.dependencies.now(),
-                messages: event.foldMessages.map((message) => ({
-                  role: message.role,
-                  kind: message.kind,
-                  content: message.content,
-                  taskId: currentContext.taskId,
-                  turnId: request.turnId,
-                  phase: input.phase,
-                })),
-              })
-            }
-            this.log("info", "context.compaction.applied", {
-              taskId: currentContext.taskId,
-              phase: input.phase,
-              reason: event.reason,
-              hiddenMessageCount: event.hiddenMessageIds.length,
-              foldMessageCount: event.foldMessages.length,
-              estimatedInputTokens: event.estimatedInputTokens,
-              remainingMessageCount: event.remainingMessageCount,
-            })
-          },
+          ...compaction,
           createMessageId: () => this.dependencies.createId(),
           options: {
             contextChainId: input.modelContextChainId,

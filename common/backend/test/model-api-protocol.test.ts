@@ -29,6 +29,27 @@ describe("Pi author model output budget", () => {
     expect(binding.model.maxTokens).not.toBe(16_384)
   })
 
+  it("does not pin later Responses requests to a smaller successful profile or one-off cap", async () => {
+    const requested: number[] = []
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(chunk)
+      requested.push(JSON.parse(Buffer.concat(chunks).toString()).max_output_tokens)
+      res.writeHead(200, { "Content-Type": "text/event-stream" }).end(localReply("openai_responses"))
+    })
+    const baseUrl = await listen(server)
+    try {
+      for (const maxOutputTokens of [8192, 16384, 32768]) {
+        const binding = bindPiAuthorModel({ ...defaultDeepSeekRuntimeConfig, baseUrl, apiProtocol: "openai_responses",
+          model: "deepseek-flash", contextWindowTokens: 300000, maxOutputTokens }, async () => "local-test-key")
+        const agent = new Agent({ initialState: { model: binding.model }, streamFn: binding.streamFn })
+        await agent.prompt("短句。")
+        expect(agent.state.errorMessage).toBeUndefined()
+      }
+      expect(requested).toEqual([8192, 16384, 32768])
+    } finally { await close(server) }
+  })
+
   it("answers a provider that refuses the configured ceiling with the ceiling it does allow", async () => {
     const requested: number[] = []
     const server = createServer(async (req, res) => {

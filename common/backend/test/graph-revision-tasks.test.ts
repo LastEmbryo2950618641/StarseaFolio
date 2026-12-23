@@ -8,7 +8,10 @@ import { PROTOCOL_VERSION, type BackendMethod, type GraphRevisionTask } from "@s
 import { graphRevisionProgress } from "../src/application/chapters/graph-revision-progress.js"
 import { FakeAiModelAdapter } from "../src/infrastructure/models/fake-ai-model-adapter.js"
 import { NodeWorkspaceAdapter } from "../src/infrastructure/filesystem/node-workspace-adapter.js"
-import { openChapterHarness, seedCommittedChapter } from "./helpers/chapter-coordination-harness.js"
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai"
+import { digest } from "../src/core/identity/digest.js"
+import { openChapterHarness, prepareChapterPlanning, seedCommittedChapter } from "./helpers/chapter-coordination-harness.js"
+import { piAuthorFixture, piCall } from "./helpers/pi-author-fixture.js"
 
 describe("graph revision progress", () => {
   it("does not invent a total while routing and counts retries only once", () => {
@@ -163,6 +166,80 @@ describe("graph revision task operations", () => {
       await rm(harness.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   }, 30000)
+
+  it("continues a truncated Pi first publication from its SQLite checkpoint and writes exactly once", async () => {
+    const requests: string[] = []
+    const phases: string[] = []
+    const fragment = "旧版半截提交"
+    const body = "雨已经停了，站台下的铜铃却响了三声。"
+    const heading = "第一章 雨夜旧站台"
+    const model = piAuthorFixture(() => { throw new Error("Unexpected author request") }, {
+      contextWindow: 300_000,
+      ingestReply(context) {
+        requests.push(JSON.stringify(context.messages))
+        if (requests.length === 1) return piCall("load_skill", { skillId: "ingestion-settings-extraction" })
+        if (requests.length <= 3) return fauxAssistantMessage(fauxToolCall("submit_phase_result", { reason: fragment }), { stopReason: "length" })
+        return undefined
+      },
+    }, async (phase, instruction) => { if (instruction) phases.push(phase) })
+    const harness = await openChapterHarness("Pi publication checkpoint", { model })
+    const publish = vi.spyOn(harness.workspace, "publishChapter")
+    const { projectId, workspaceRootRef } = harness
+    const call = async <T>(method: BackendMethod, payload = {}): Promise<T> => {
+      const response = await harness.facade.handle({ protocolVersion: PROTOCOL_VERSION, requestId: randomUUID(), method,
+        payload: { projectId, workspaceRootRef, ...payload } })
+      if (!response.ok) throw new Error(response.error.message)
+      return response.data as T
+    }
+    const task = async () => (await call<GraphRevisionTask[]>("chapter.graphRevision.list"))[0]!
+    try {
+      await prepareChapterPlanning(harness)
+      const service = harness.container.getCurrentRuntime()!.createChapterRevisionService()
+      const { revisionTaskId } = await service.startForChapterSequence({ projectId, workspaceRootRef,
+        chapterSequence: 1, heading, body, source: "manual" })
+      await call("chapter.submitRevision", { revisionTaskId, mode: "direct", forced: true })
+      await expect.poll(async () => (await task()).status, { timeout: 15000 }).toBe("failed")
+      const failed = await task()
+      expect(failed).toMatchObject({ canContinue: true, progress: { completed: 0, phase: "settings_extraction" } })
+      expect(failed.graphSyncTaskId).toBeTruthy()
+      expect(requests).toHaveLength(3)
+      expect(requests[1]).toContain("skill_loaded")
+      expect(requests[2]).toContain("上次未完整提交")
+      expect(requests[2]).not.toContain(fragment)
+      expect(publish).not.toHaveBeenCalled()
+      expect(await call("chapter.list")).toEqual([])
+      await harness.container.getCurrentRuntime()!.close()
+      const db = new Database(join(harness.applicationDataRoot, "projects", projectId, "project.sqlite"))
+      try {
+        const run = db.prepare("SELECT usage_json FROM phase_runs WHERE task_id = ? AND status = 'failed'").get(failed.graphSyncTaskId) as { usage_json: string }
+        expect(JSON.parse(run.usage_json)).toMatchObject({ modelCalls: 3 })
+        // v199 stored the partial assistant content and no phase usage. Recreate that on the temporary database only.
+        const last = db.prepare(`SELECT id, content_text FROM model_context_messages WHERE task_id = ?
+          AND kind = 'pi_message' ORDER BY sequence_no DESC LIMIT 1`).get(failed.graphSyncTaskId) as { id: string; content_text: string }
+        expect(JSON.parse(last.content_text)).toMatchObject({ stopReason: "length", content: [] })
+        const legacy = JSON.stringify({ ...JSON.parse(last.content_text), content: [{ type: "text", text: fragment }] })
+        db.prepare("UPDATE model_context_messages SET content_text = ?, content_digest = ? WHERE id = ?").run(legacy, digest(legacy), last.id)
+        db.prepare("UPDATE phase_runs SET usage_json = '{}' WHERE task_id = ? AND status = 'failed'").run(failed.graphSyncTaskId)
+      } finally { db.close() }
+      expect(await task()).toMatchObject({ canContinue: true, graphSyncTaskId: failed.graphSyncTaskId })
+      await call("chapter.graphRevision.retry", { revisionTaskId, mode: "continue" })
+      await expect.poll(async () => (await task()).status, { timeout: 15000 }).toBe("completed")
+      expect(await task()).toMatchObject({ revisionTaskId, graphSyncTaskId: failed.graphSyncTaskId, canContinue: false })
+      expect(requests[3]).toContain("skill_loaded")
+      expect(requests[3]!.split(body)).toHaveLength(2)
+      expect(requests.slice(3).join("")).not.toContain(fragment)
+      expect(phases).toEqual(["settings_extraction", "work_style_revision", "graph_governance"])
+      expect(publish).toHaveBeenCalledTimes(1)
+      const chapters = await call<{ chapterId: string; publishPath: string }[]>("chapter.list")
+      expect(chapters).toHaveLength(1)
+      expect(readFileSync(join(workspaceRootRef, chapters[0]!.publishPath), "utf8")).toBe(`# ${heading}\n\n${body}`)
+      expect(await call("chapter.read", { chapterId: chapters[0]!.chapterId })).toMatchObject({ heading, body })
+    } finally {
+      publish.mockRestore()
+      await harness.container.close()
+      await rm(harness.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  }, 40000)
 
   it("retries a failed graph phase without repeating completed stages", async () => {
     const fake = new FakeAiModelAdapter()

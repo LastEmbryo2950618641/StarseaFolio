@@ -9,6 +9,7 @@ export function piAuthorFixture(respond: FauxResponseFactory, settings?: {
   compressContext?: NonNullable<AIModelPort["compressContext"]>
   /** Observes the output ceiling each provider request is sent with. */
   onRequest?: (maxTokens: number | undefined) => void
+  ingestReply?: (context: TranscriptContext) => ReturnType<typeof fauxAssistantMessage> | undefined
 }, beforePhase?: (phase: string, instruction?: { prompt: string; systemRules: string }) => Promise<void>): AIModelPort {
   const provider = createFauxCore({ tokensPerSecond: 0, ...(settings ? { models: [{ id: "faux-creative", contextWindow: settings.contextWindow }] } : {}) })
   const business = new FakeAiModelAdapter()
@@ -20,6 +21,8 @@ export function piAuthorFixture(respond: FauxResponseFactory, settings?: {
       // consume an author reply when ingestion submits a phase, including after resume.
       if (getCurrentTools(context.messages).some(tool => tool.name === "submit_phase_result")) {
         provider.appendResponses([async () => {
+          const scripted = settings?.ingestReply?.(context)
+          if (scripted !== undefined) return scripted
           const instruction = context.messages.at(-1)
           const content = instruction?.role === "user" ? instruction.content : ""
           const text = typeof content === "string" ? content : content.flatMap(c => c.type === "text" ? [c.text] : []).join("")

@@ -305,6 +305,8 @@ export interface TurnPersistencePort {
     projectId: ProjectId
     createdAtMs: number
     messages: readonly ModelContextMessageDraft[]
+    /** Hide the source rows in the same transaction as the replacement summaries. */
+    replaceMessageIds?: readonly string[]
   }>): Promise<void>
   createContext(input: CreateTurnContextRecord): Promise<void>
   initializeRuntimeBudgetWindows(input: InitializeRuntimeBudgetWindowsInput): Promise<void>

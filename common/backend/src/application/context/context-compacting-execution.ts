@@ -258,7 +258,10 @@ function totalMessageTokens(messages: readonly VisibleModelContextMessage[]): nu
   return messages.reduce((sum, message) => sum + messageTokens(message), 0)
 }
 
-function compressLimitTokens(windowTokens: number): number {
+function compressLimitTokens(windowTokens: number, outputTokens?: number): number {
+  if (outputTokens !== undefined) {
+    return Math.max(0, windowTokens - COMPRESS_PROMPT_RESERVE_TOKENS - Math.max(COMPRESS_OUTPUT_RESERVE_TOKENS, outputTokens) - 4096)
+  }
   return Math.max(1_000, windowTokens - COMPRESS_PROMPT_RESERVE_TOKENS - COMPRESS_OUTPUT_RESERVE_TOKENS)
 }
 
@@ -280,6 +283,21 @@ export function selectOldestHalfByTokens(
   }
   // Guarantees progress for shrink loops when early messages are tiny.
   return selected.length < ordered.length ? selected : ordered.slice(0, countCap)
+}
+
+/** Pack complete groups in sequence order. Halving by count can spend all the
+ * bounded ingestion rounds on tiny instructions before reaching a large delta. */
+function wholeIngestionChunk(ordered: readonly VisibleModelContextMessage[], limit: number): VisibleModelContextMessage[] {
+  const chunk: VisibleModelContextMessage[] = []
+  let remaining = limit
+  for (const message of ordered) {
+    const tokens = messageTokens(message)
+    if (tokens > limit) continue // Cannot replace an indivisible message with a summary of only its prefix.
+    if (tokens > remaining) break
+    chunk.push(message)
+    remaining -= tokens
+  }
+  return chunk
 }
 
 /** Shrink a chunk until its estimated tokens fit the compress call limit. */
@@ -358,6 +376,8 @@ export async function foldContextMessages(input: {
   targetRatio: number
   /** Request content outside the foldable projection, such as Pi's live tool batch. */
   fixedInputTokens?: number
+  /** The ingestion adapter requests the profile's full output ceiling even for a short summary. */
+  compressionOutputTokens?: number
   /** Bound the auxiliary work at a single Pi request boundary. */
   maxFolds?: number
   /** Keep groups intact and keep only summaries that actually reduce the request. */
@@ -382,7 +402,7 @@ export async function foldContextMessages(input: {
   let foldsApplied = 0
   const newSummaryIds = new Set<string>()
   const targetTokens = Math.max(1, Math.floor(input.windowTokens * input.targetRatio))
-  const limit = compressLimitTokens(input.windowTokens)
+  const limit = compressLimitTokens(input.windowTokens, input.compressionOutputTokens)
   const fixedInputTokens = input.fixedInputTokens ?? 0
   const baselineLocal = totalMessageTokens(messages) + fixedInputTokens
   const outgoingEstimate = (): number => {
@@ -398,7 +418,9 @@ export async function foldContextMessages(input: {
       .filter(message => !input.sourceMessageIds || !newSummaryIds.has(message.messageId))
     if (foldable.length === 0) break
 
-    const candidates = input.requireReduction ? foldable.filter(message => messageTokens(message) <= limit) : selectOldestHalfByTokens(foldable)
+    const candidates = input.compressionOutputTokens !== undefined
+      ? wholeIngestionChunk(foldable, limit)
+      : input.requireReduction ? foldable.filter(message => messageTokens(message) <= limit) : selectOldestHalfByTokens(foldable)
     const { messages: chunk, truncatedContent } = shrinkChunkToCompressLimit(candidates, limit)
     if (chunk.length === 0) break
 
