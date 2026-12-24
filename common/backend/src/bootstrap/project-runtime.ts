@@ -287,7 +287,7 @@ export class ProjectRuntime {
       const live = job !== undefined
       const status = complete ? "completed" : retired ? "retired"
         : row.task_status === "cancelled" ? "cancelled"
-          : live ? "running" : row.graph_sync_status === "running" || publishing ? "interrupted"
+          : live ? "running" : row.task_status === "paused" || row.graph_sync_status === "running" || publishing ? "interrupted"
             : row.graph_sync_status === "failed" ? "failed" : "pending"
       let error: string | undefined
       if (!complete && !live && publishing) error = "章节入库任务已结束，章节发布尚未完成，请重试恢复。"
@@ -630,7 +630,7 @@ export class ProjectRuntime {
         await repository.updateState({
           revisionTaskId: failed.revisionTaskId,
           status: nextStatus,
-          graphSyncStatus: graphTask?.status === "completed" ? "running" : "failed",
+          graphSyncStatus: graphTask?.status === "completed" ? "running" : graphTask?.status === "paused" ? "pending" : "failed",
           updatedAtMs: Date.now(),
         })
         if (

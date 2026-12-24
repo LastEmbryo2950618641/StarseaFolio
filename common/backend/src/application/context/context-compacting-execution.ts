@@ -37,9 +37,13 @@ export type ContextCompactionEvent = Readonly<{
   remainingMessageCount: number
 }>
 
+// The rendered prompt needs another split before dispatch. No call occurred.
+export class SummaryInputTooLarge extends Error {}
+
 export function readContextLengthError(error: unknown): { inputTokens?: number; limitTokens?: number } | undefined {
   const message = error instanceof Error ? error.message : String(error)
-  if (!/context_length_exceeded|maximum context length|context window.{0,60}(exceed|limit)|exceed.{0,60}context|too many tokens/i.test(message)) return undefined
+  if (/rate_limit|rate limit|tokens per (minute|second)|\bTPM\b/iu.test(message)) return undefined
+  if (!/context_length_exceeded|maximum context length|context (?:window|length).{0,60}(?:exceed|limit|too (?:large|long))|exceed.{0,60}context|too many tokens|prompt (?:is )?too long|input (?:is too long|(?:length|token count).{0,50}exceed)|上下文(?:长度|窗口)?(?:超限|过长|超出|超过)/i.test(message)) return undefined
   const inputMatch = message.match(/([\d,]+)\s+in the messages/i)
     ?? message.match(/requested\s+([\d,]+)\s+tokens/i)
   const limitMatch = message.match(/maximum context length(?:\s+is|\s+of)?\s+([\d,]+)\s+tokens/i)
@@ -287,17 +291,53 @@ export function selectOldestHalfByTokens(
 
 /** Pack complete groups in sequence order. Halving by count can spend all the
  * bounded ingestion rounds on tiny instructions before reaching a large delta. */
-function wholeIngestionChunk(ordered: readonly VisibleModelContextMessage[], limit: number): VisibleModelContextMessage[] {
+function wholeIngestionChunk(ordered: readonly VisibleModelContextMessage[], limit: number, wanted: number): VisibleModelContextMessage[] {
+  if (limit <= 0) return []
   const chunk: VisibleModelContextMessage[] = []
-  let remaining = limit
+  let weight = 0
   for (const message of ordered) {
     const tokens = messageTokens(message)
-    if (tokens > limit) continue // Cannot replace an indivisible message with a summary of only its prefix.
-    if (tokens > remaining) break
+    if (chunk.length && weight + tokens > limit) break
     chunk.push(message)
-    remaining -= tokens
+    weight += tokens
+    // A single oversized group is split losslessly by compressIngestionChunk.
+    if (weight >= limit || weight >= wanted) break
   }
   return chunk
+}
+
+/** A group is the unit of replacement, not necessarily of a summary request.
+ * Never hide a row until every piece (including a final short suffix) succeeded. */
+async function compressIngestionChunk(
+  texts: readonly string[], limit: number, compress: (texts: readonly string[]) => Promise<string>,
+): Promise<string> {
+  const weight = texts.reduce((sum, text) => sum + estimateModelMessageTokens(text), 0)
+  let rejection: unknown
+  if (weight <= limit) {
+    try {
+      return await compress(texts)
+    } catch (error) {
+      if (!(error instanceof SummaryInputTooLarge) && !readContextLengthError(error)
+        && !(error instanceof Error && /入库上下文摘要未完成|Context compression returned empty content/u.test(error.message))) throw error
+      rejection = error
+    }
+  }
+  let left: readonly string[], right: readonly string[]
+  if (texts.length > 1) {
+    const mid = Math.ceil(texts.length / 2)
+    left = texts.slice(0, mid)
+    right = texts.slice(mid)
+  } else {
+    const text = texts[0]!
+    let mid = Math.floor(text.length / 2)
+    if (mid && /[\uDC00-\uDFFF]/u.test(text[mid]!)) mid--
+    if (!mid) throw rejection ?? new Error("摘要请求已无可用输入空间，请调整窗口后继续入库。")
+    left = [text.slice(0, mid)]
+    right = [text.slice(mid)]
+  }
+  const first = await compressIngestionChunk(left, limit, compress)
+  const second = await compressIngestionChunk(right, limit, compress)
+  return `${first}\n${second}`
 }
 
 /** Shrink a chunk until its estimated tokens fit the compress call limit. */
@@ -401,6 +441,7 @@ export async function foldContextMessages(input: {
   const foldMessages: ContextFoldMessageDraft[] = []
   let foldsApplied = 0
   const newSummaryIds = new Set<string>()
+  const unreduced = new Set<string>()
   const targetTokens = Math.max(1, Math.floor(input.windowTokens * input.targetRatio))
   const limit = compressLimitTokens(input.windowTokens, input.compressionOutputTokens)
   const fixedInputTokens = input.fixedInputTokens ?? 0
@@ -415,13 +456,14 @@ export async function foldContextMessages(input: {
     input.signal?.throwIfAborted()
     if (outgoingEstimate() <= targetTokens) break
     const foldable = listFoldableMessages(messages, input.currentTurnId)
-      .filter(message => !input.sourceMessageIds || !newSummaryIds.has(message.messageId))
+      .filter(message => !unreduced.has(message.messageId) && (!input.sourceMessageIds || !newSummaryIds.has(message.messageId)))
     if (foldable.length === 0) break
 
-    const candidates = input.compressionOutputTokens !== undefined
-      ? wholeIngestionChunk(foldable, limit)
-      : input.requireReduction ? foldable.filter(message => messageTokens(message) <= limit) : selectOldestHalfByTokens(foldable)
-    const { messages: chunk, truncatedContent } = shrinkChunkToCompressLimit(candidates, limit)
+    const layered = input.compressionOutputTokens !== undefined
+    const candidates = input.requireReduction ? foldable.filter(message => messageTokens(message) <= limit) : selectOldestHalfByTokens(foldable)
+    const { messages: chunk, truncatedContent } = layered
+      ? { messages: wholeIngestionChunk(foldable, limit, Math.max(1024, Math.ceil(totalMessageTokens(foldable) / 2))), truncatedContent: undefined }
+      : shrinkChunkToCompressLimit(candidates, limit)
     if (chunk.length === 0) break
 
     const texts = truncatedContent === undefined ? chunk.map(message => message.content) : [truncatedContent]
@@ -433,24 +475,35 @@ export async function foldContextMessages(input: {
       const text = memory.sources.get(messageId)
       return text ? [{ id: messageId, text, fragment: index + 1 }] : []
     }) : []
-    const compressed = await input.model.compressContext({
-      texts,
-      ...(memory && sources.length ? { authorMemory: { sources, existing: memory.existing } } : {}),
-      ...(input.businessStage === undefined ? {} : { businessStage: input.businessStage }),
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    }).catch((error: unknown) => {
-      if (input.onCompressionUsage && error && typeof error === "object" && "usage" in error) {
-        const usage = error.usage as Partial<PhaseModelExecution["usage"]> | undefined
-        if (typeof usage?.inputTokens === "number" && typeof usage.outputTokens === "number") {
-          input.onCompressionUsage(usage as PhaseModelExecution["usage"])
-          // Avoid counting this as a second, failed business call in the outer catch.
-          throw new Error(error instanceof Error ? error.message : String(error), { cause: error })
+    const compress = async (parts: readonly string[]) => {
+      input.signal?.throwIfAborted()
+      const result = await input.model.compressContext!({
+        texts: parts,
+        ...(memory && sources.length ? { authorMemory: { sources, existing: memory.existing } } : {}),
+        ...(input.businessStage === undefined ? {} : { businessStage: input.businessStage }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      }).catch((error: unknown) => {
+        if (input.onCompressionUsage && error && typeof error === "object" && "usage" in error) {
+          const usage = error.usage as Partial<PhaseModelExecution["usage"]> | undefined
+          if (typeof usage?.inputTokens === "number" && typeof usage.outputTokens === "number") {
+            input.onCompressionUsage(usage as PhaseModelExecution["usage"])
+            // Do not count the same failure as another business request in the outer catch.
+            throw new Error(error instanceof Error ? error.message : String(error), { cause: error })
+          }
         }
-      }
-      throw error
-    })
-    input.onCompressionUsage?.(compressed.usage)
-    input.signal?.throwIfAborted()
+        if (layered && readContextLengthError(error) && !(error instanceof SummaryInputTooLarge)) {
+          input.onCompressionUsage?.({ modelCalls: 1, inputTokens: 0, outputTokens: 0, latencyMs: 0 })
+        }
+        throw error
+      })
+      input.onCompressionUsage?.(result.usage)
+      input.signal?.throwIfAborted()
+      if (!result.summary.trim()) throw new Error("Context compression returned empty content")
+      return result
+    }
+    const compressed = layered
+      ? { summary: await compressIngestionChunk(texts, limit, async parts => (await compress(parts)).summary), memories: undefined }
+      : await compress(texts)
     const foldedIds = chunk.map((message) => message.messageId)
     const sourceIds = input.sourceMessageIds === undefined ? foldedIds : chunk.flatMap(input.sourceMessageIds)
     const foldContent = buildFoldSummaryContent({
@@ -464,7 +517,12 @@ export async function foldContextMessages(input: {
       kind: "phase_instruction",
       content: foldContent,
     }
-    if (input.requireReduction && estimateModelMessageTokens(foldContent) >= totalMessageTokens(chunk)) break
+    if (input.requireReduction && estimateModelMessageTokens(foldContent) >= totalMessageTokens(chunk)) {
+      if (!layered) break
+      // A short instruction that cannot shrink must not block a later, large row.
+      for (const id of foldedIds) unreduced.add(id)
+      continue
+    }
     if (sources.length && compressed.memories?.length) memory?.accepted(compressed.memories, sources)
     foldMessages.push(foldDraft)
     const hideSet = new Set(foldedIds)

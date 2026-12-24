@@ -8,6 +8,8 @@ import { describe, expect, it, vi } from "vitest"
 
 import { createModelFromSelection } from "../src/infrastructure/models/model-factory.js"
 import { MODEL_CONTEXT_DELTA_HEADER, restorePiIngestHistory, runPiIngestPhase, type PiIngestPhaseInput } from "../src/application/chapters/pi-ingest-turn.js"
+import { requestWeight } from "../src/application/chapters/pi-author-turn.js"
+import { parseModelContextDelta } from "../src/application/context/model-context-appender.js"
 import type { AuthorModelBinding } from "../src/application/turns/ports/ai-model-port.js"
 
 function request(phase: PhaseRequestEnvelope["phase"], taskId: string, turnId: string, body: string): PhaseRequestEnvelope {
@@ -72,8 +74,11 @@ function priorRow(req: PhaseRequestEnvelope, content: string): ModelContextMessa
 function phaseFixture(respond: Parameters<typeof binding>[0]) {
   const req = request("settings_extraction", randomUUID(), randomUUID(), "本章唯一确认稿")
   const history: ModelContextMessage[] = []
-  const persist = async (drafts: readonly ModelContextMessageDraft[]) => {
-    for (const draft of drafts) history.push({ ...priorRow(req, draft.content!), ...draft, sequence: history.length + 1 })
+  const persist = async (drafts: readonly ModelContextMessageDraft[], replaced: readonly string[] = []) => {
+    const sequence = (history.at(-1)?.sequence ?? 0) + 1
+    const added = drafts.map((draft, index) => ({ ...priorRow(req, draft.content!), ...draft, sequence: sequence + index }))
+    history.splice(0, history.length, ...history.filter(row => !replaced.includes(row.messageId)), ...added)
+    return added.map(row => row.messageId)
   }
   const author = binding(respond)
   const input: PiIngestPhaseInput = { binding: { ...author, model: { ...author.model, maxTokens: 16_384, contextWindow: 50_000 } },
@@ -85,8 +90,12 @@ function phaseFixture(respond: Parameters<typeof binding>[0]) {
 const submit = () => fauxAssistantMessage(fauxToolCall("submit_phase_result", submission), { stopReason: "toolUse" })
 
 describe("Pi ingest turn", () => {
-  it.each(["complete", "submission", "summary"])("keeps the configured 16K on the wire after a skill reports a nearly full 300K context (%s)", async scenario => {
+  it.each(["complete", "submission", "summary", "overflow", "network"]) ("keeps the configured 16K on the wire after a skill on a 300K context (%s)", async scenario => {
     const truncated = scenario === "submission"
+    const overflow = scenario === "overflow"
+    const network = scenario === "network"
+    const load = vi.fn(skill().load)
+    const summaryPayloads: string[] = []
     const caps: number[] = []
     const summaryCaps: number[] = []
     const payloads: string[] = []
@@ -97,7 +106,8 @@ describe("Pi ingest turn", () => {
       const payload = JSON.parse(Buffer.concat(chunks).toString())
       if (!payload.stream) {
         summaryCaps.push(payload.max_output_tokens)
-        const cut = scenario === "summary"
+        summaryPayloads.push(JSON.stringify(payload.input))
+        const cut = scenario === "summary" && summaryCaps.length === 1
         const text = cut ? "摘要残片" : "前情摘要"
         res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
           id: "resp_compression", object: "response", status: cut ? "incomplete" : "completed",
@@ -109,11 +119,19 @@ describe("Pi ingest turn", () => {
       }
       caps.push(payload.max_output_tokens)
       payloads.push(JSON.stringify(payload.input))
+      if ((overflow || network) && caps.length === 2) {
+        const message = overflow ? "context_length_exceeded: input token count exceeds limit with max_output_tokens" : "Rate limit exceeded"
+        res.writeHead(overflow ? 400 : 429, { "Content-Type": "application/json", "Retry-After": "0" })
+          .end(JSON.stringify({ error: { message, type: overflow ? "invalid_request_error" : "rate_limit_error" } }))
+        return
+      }
       const first = caps.length === 1
       const cut = truncated && caps.length === 2
       const item = { type: "function_call", id: `fc_${caps.length}`, call_id: `call_${caps.length}`,
         name: first ? "load_skill" : "submit_phase_result", arguments: cut ? '{"reason":"截断的参数' : JSON.stringify(first ? { skillId } : submission) }
-      const usage = first ? { input_tokens: 296889, input_tokens_details: { cached_tokens: 256 }, output_tokens: 44, total_tokens: 296933 }
+      const usage = first && overflow ? { input_tokens: 150000, output_tokens: 44, total_tokens: 150044 }
+        : overflow ? { input_tokens: 305000, output_tokens: 80, total_tokens: 305080 }
+        : first ? { input_tokens: 296889, input_tokens_details: { cached_tokens: 256 }, output_tokens: 44, total_tokens: 296933 }
         : cut ? { input_tokens: 5100, output_tokens: 16, total_tokens: 5116 } : { input_tokens: 5000, output_tokens: 80, total_tokens: 5080 }
       const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
       const status = cut ? "incomplete" : "completed"
@@ -129,28 +147,31 @@ describe("Pi ingest turn", () => {
       const promptRoot = fileURLToPath(new URL("../../packages/prompt-contracts/", import.meta.url))
       const port = createModelFromSelection(promptRoot, { model: "deepseek-flash", apiProtocol: "openai_responses",
         baseUrl: `http://127.0.0.1:${address.port}`, apiKey: "local-test", contextWindowTokens: 300_000,
-        maxOutputTokens: 16_384, reasoningEffort: "none", thinkingModeEnabled: true, maxAttempts: 1 })
+        maxOutputTokens: 16_384, reasoningEffort: "none", thinkingModeEnabled: true, maxAttempts: 2 })
       const req = request("settings_extraction", randomUUID(), randomUUID(), "本章确认稿")
       const old = priorRow(req, "上一章资料".repeat(30_000))
       const execution = runPiIngestPhase({ binding: port.authorModel!, request: { ...req, remainingBudget: {
         ...req.remainingBudget, maxInputTokens: 900_000, remainingInputTokens: 900_000, maxOutputTokens: 80_000, remainingOutputTokens: 80_000,
-      } }, history: [old], systemPrompt: "入库", phasePrompt: "当前步骤：settings_extraction", skill: skill(),
+      } }, history: [old], systemPrompt: "入库", phasePrompt: "当前步骤：settings_extraction", skill: { id: skillId, load },
       compaction: { triggerRatio: 0.9, targetRatio: 0.5, compressContext: port.compressContext!.bind(port), onCompacted },
       async persist() {}, now: Date.now })
-      if (scenario === "summary") {
-        await expect(execution).rejects.toMatchObject({ message: expect.stringContaining("摘要未完成"),
-          usage: { modelCalls: 2, inputTokens: 396889, outputTokens: 54 } })
-        expect(onCompacted).not.toHaveBeenCalled()
-        expect(caps).toEqual([16384])
-        expect(summaryCaps).toEqual([16384])
-        return
-      }
       const result = await execution
-      expect(summaryCaps).toEqual([16384])
+      expect(load).toHaveBeenCalledOnce()
+      expect(summaryCaps).toEqual(scenario === "summary" ? [16384, 16384, 16384] : [16384])
+      for (const payload of summaryPayloads) expect(payload).not.toContain("本章确认稿")
       expect(onCompacted).toHaveBeenCalledOnce()
-      expect(caps).toEqual(truncated ? [16384, 16384, 16384] : [16384, 16384])
+      expect(caps).toEqual(truncated || network || overflow ? [16384, 16384, 16384] : [16384, 16384])
       expect(payloads[0]).toContain("上一章资料")
-      for (const payload of payloads.slice(1)) {
+      expect(payloads[0]!.split("本章确认稿")).toHaveLength(2)
+      if (network) expect(payloads[1] === payloads[2]).toBe(true)
+      if (overflow) {
+        expect(payloads[1]).toContain("上一章资料")
+        expect(payloads[1]).toContain("仅提取确认稿设定")
+        expect(payloads[1]!.split("本章确认稿")).toHaveLength(2)
+        expect(onCompacted).toHaveBeenCalledWith(expect.objectContaining({ reason: "context_length_error" }))
+      }
+      for (const payload of payloads.slice(overflow ? 2 : 1)) {
+        expect(payload).not.toContain("摘要残片")
         expect(payload).not.toContain("上一章资料")
         for (const text of ["本章确认稿", "前情摘要", "仅提取确认稿设定", "function_call_output"]) expect(payload).toContain(text)
         expect(payload.split("本章确认稿")).toHaveLength(2)
@@ -160,7 +181,10 @@ describe("Pi ingest turn", () => {
         expect(payloads[2]).not.toContain("截断的参数")
         expect(payloads[2]).not.toContain("call_2")
       }
-      expect(result.usage).toMatchObject({ modelCalls: truncated ? 4 : 3, inputTokens: truncated ? 406989 : 401889,
+      expect(result.result.outcome).toBe("continue")
+      if (overflow) expect(result.usage).toMatchObject({ modelCalls: 4, inputTokens: 555000, outputTokens: 134, lastRequestInputTokens: 305000 })
+      else if (scenario === "summary") expect(result.usage).toMatchObject({ modelCalls: 5, inputTokens: 601889, outputTokens: 154 })
+      else expect(result.usage).toMatchObject({ modelCalls: truncated ? 4 : 3, inputTokens: truncated ? 406989 : 401889,
         outputTokens: truncated ? 150 : 134, cacheHitInputTokens: 256, lastRequestInputTokens: 5000 })
     } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())) }
   })
@@ -267,19 +291,189 @@ describe("Pi ingest turn", () => {
     expect(result.usage.modelCalls).toBe(3)
   })
 
-  it("leaves an oversized indivisible history entry intact instead of replacing it with a prefix summary", async () => {
+  it("splits a large row again after a provider rejection and replaces only after its suffix was summarized", async () => {
     const respond = vi.fn(submit)
     const { input, history } = phaseFixture(respond)
     const original = priorRow(input.request, "旧".repeat(35000) + "必须保留的尾部")
     history.push(original)
-    const onCompacted = vi.fn()
-    const compressContext = vi.fn()
-    await expect(runPiIngestPhase({ ...input, compaction: { triggerRatio: 0.9, targetRatio: 0.5,
-      compressContext, onCompacted } })).rejects.toThrow("预留 16384")
-    expect(history[0]).toEqual(original)
-    expect(onCompacted).not.toHaveBeenCalled()
-    expect(compressContext).not.toHaveBeenCalled()
-    expect(respond).not.toHaveBeenCalled()
+    const pieces: string[] = []
+    const onCompacted = vi.fn(async () => { expect(pieces.join("")).toBe(original.content) })
+    const result = await runPiIngestPhase({ ...input, compaction: { triggerRatio: 0.9, targetRatio: 0.5,
+      async compressContext({ texts }) {
+        if (texts.join("").length > 10000) throw new Error("context_length_exceeded")
+        pieces.push(...texts)
+        return { summary: "前情", usage: { inputTokens: 10, outputTokens: 2, latencyMs: 1 } }
+      }, onCompacted } })
+    expect(pieces).toHaveLength(4)
+    expect(onCompacted).toHaveBeenCalledWith(expect.objectContaining({ hiddenMessageIds: [original.messageId] }))
+    expect(respond).toHaveBeenCalledOnce()
+    expect(result.usage.modelCalls).toBe(7) // 2 rejected, 4 summaries, 1 business request
+  })
+
+  it.each([false, true])("keeps one bound v104 document through 369 reads, skill, correction and resume (legacy=%s)", async legacy => {
+    const prose = `确认稿首句「灯」\n${"雨".repeat(7120)}\n确认稿尾句。`
+    const body = `# 第三十五章 旧站台\n\n${prose}`
+    const readEvidence = Array.from({ length: 369 }, (_, i) => ({
+      ownerKind: i < 9 ? "workspace:world_rules" : i < 27 ? "workspace:presentation" : "node",
+      ownerId: `owner-${i}`, readId: `read-${i}`, digest: `v104-${i}`, versionKey: `v104-${i}`,
+      semanticText: i < 9 ? `有效世界规则${i}` : i === 30 ? prose : `材料${i}：${"证".repeat(710)}`,
+    }))
+    const workspaceCatalog = { text: "目录标识" + "目".repeat(16950) }
+    const submitted: string[] = []
+    const reads: string[] = []
+    const reports: number[] = []
+    const { input, history, persist } = phaseFixture(context => {
+      const deltas = context.messages.flatMap(m => typeof m.content === "string" ? parseModelContextDelta(m.content) : []) as { input: { userInput?: string } }[]
+      const bodies = deltas.flatMap(d => d.input.userInput === undefined ? [] : [d.input.userInput])
+      expect(bodies.length === 1 && bodies[0] === body).toBe(true)
+      const sent = JSON.stringify(context.messages)
+      expect(sent.split("确认稿尾句").length).toBe(2)
+      expect(sent.includes("有效世界规则8")).toBe(true)
+      expect(sent.includes("ingestEvidenceKeys")).toBe(false)
+      reports.push(context.messages.reduce((sum, m) => sum + requestWeight(m as Parameters<typeof requestWeight>[0]), 0))
+      submitted.push(sent)
+      if (submitted.length === 1) return fauxAssistantMessage(fauxToolCall("load_skill", { skillId }), { stopReason: "toolUse" })
+      if (submitted.length === 2) return fauxAssistantMessage(fauxToolCall("submit_phase_result", { ...submission, citedReadIds: ["evidence_9999"] }), { stopReason: "toolUse" })
+      return submit()
+    })
+    const request = { ...input.request, remainingBudget: { ...input.request.remainingBudget, remainingCalls: 398,
+      maxCalls: 400, maxInputTokens: 9000000, remainingInputTokens: 9000000 },
+      input: { ...input.request.input as object, userInput: body, workspaceCatalog, readEvidence } }
+    const scope = { taskId: request.taskId, phase: request.phase, turnId: request.turnId }
+    const mixed = `${MODEL_CONTEXT_DELTA_HEADER}\n${JSON.stringify({ protectedInput: "revision_body", phase: request.phase, input: request.input })}`
+    expect(requestWeight({ role: "user", content: mixed, timestamp: Date.now() }) + 16384 + 4096).toBeGreaterThan(300000)
+    if (legacy) await persist([{ ...scope, kind: "phase_request", role: "user", content: mixed }])
+    const validateSubmission = vi.fn((result: { citedReadIds: string[] }) => {
+      if (result.citedReadIds.includes("evidence_9999")) throw new Error("该引用未读取，请重新提交")
+    })
+    const config: PiIngestPhaseInput = { ...input, request, validateSubmission,
+      binding: { ...input.binding, model: { ...input.binding.model, contextWindow: 300000 } },
+      compaction: { triggerRatio: 0.9, targetRatio: 0.5,
+        async compressContext({ texts }) {
+          reads.push(...texts)
+          return { summary: "前情摘要", usage: { inputTokens: 10000, outputTokens: 12, latencyMs: 1 } }
+        },
+        async onCompacted(event) {
+          expect(event.hiddenMessageIds.every(id => history.some(row => row.messageId === id))).toBe(true)
+          return persist(event.foldMessages.map(m => ({ ...m, ...scope })), event.hiddenMessageIds)
+        } } }
+    await runPiIngestPhase(config)
+    expect(submitted).toHaveLength(3)
+    expect(validateSubmission).toHaveBeenCalledTimes(2)
+    expect(submitted[2]!.includes("该引用未读取")).toBe(true)
+    expect(submitted[2]!.includes("skill_loaded")).toBe(true)
+    expect(reads.length).toBeGreaterThan(1)
+    expect(reads.some(text => text.includes("目录标识"))).toBe(true)
+    expect(reads.some(text => /确认稿首句|确认稿尾句|有效世界规则/u.test(text))).toBe(false)
+    const count = reads.length
+    await runPiIngestPhase({ ...config, history: structuredClone(history), skill: skill() })
+    expect(reads.length).toBe(count)
+    expect(submitted[3]!.includes("目录标识")).toBe(false)
+    expect(submitted[3]!.includes("前情摘要")).toBe(true)
+    expect(reports.every(tokens => tokens + 16384 + 4096 <= 300000)).toBe(true)
+    expect(reports[0]).toBeLessThanOrEqual(150000)
+    expect(history.filter(m => m.content?.includes('"ingestPart":"body"'))).toHaveLength(1)
+    expect(request.input.readEvidence[30]!.semanticText === prose).toBe(true)
+  })
+
+  it("folds more than three batches and folds their summaries again using persisted ids", async () => {
+    const { input, history, persist } = phaseFixture(ctx => {
+      const sent = JSON.stringify(ctx.messages)
+      expect(sent.includes("高层摘要")).toBe(true)
+      expect(sent.includes("一层资料")).toBe(false)
+      expect(sent.split("本章唯一确认稿").length).toBe(2)
+      return submit()
+    })
+    for (let index = 0; index < 6; index++) history.push({ ...priorRow(input.request, `一层资料${index}${"甲".repeat(22000)}`), sequence: index })
+    const firstLayer = new Set<string>()
+    const originalIds = history.map(m => m.messageId)
+    const replaced: string[] = []
+    const result = await runPiIngestPhase({ ...input, request: { ...input.request,
+      remainingBudget: { ...input.request.remainingBudget, remainingCalls: 30 } },
+      compaction: { triggerRatio: 0.9, targetRatio: 0.4,
+        async compressContext({ texts }) {
+          const isSummary = texts.some(text => text.includes("context-fold-summary-v1"))
+          return { summary: isSummary ? "高层摘要" : "低层摘要" + "乙".repeat(7000), usage: { inputTokens: 100, outputTokens: 10, latencyMs: 1 } }
+        },
+        async onCompacted(event) {
+          expect(event.hiddenMessageIds.every(id => history.some(row => row.messageId === id))).toBe(true)
+          replaced.push(...event.hiddenMessageIds)
+          const ids = await persist(event.foldMessages.map(m => ({ ...m, taskId: input.request.taskId, turnId: input.request.turnId })), event.hiddenMessageIds)
+          if (!firstLayer.size) for (const id of ids) firstLayer.add(id)
+          return ids
+        } } })
+    expect(firstLayer.size).toBe(6)
+    expect(originalIds.every(id => replaced.includes(id))).toBe(true)
+    expect(replaced.some(id => firstLayer.has(id))).toBe(true)
+    expect(result.usage.modelCalls).toBeGreaterThan(7)
+  })
+
+  it.each([false, true])("prefers explicit rereads but can split an oversized reread (oversized=%s)", async oversized => {
+    const sent: string[] = []
+    const { input, history } = phaseFixture(ctx => { sent.push(JSON.stringify(ctx.messages)); return submit() })
+    const evidence = { readId: "read-1", readIdAliases: ["回查"], ownerKind: "node", ownerId: "same", versionKey: "v2",
+      digest: "v2", semanticText: "补读首部" + "新".repeat(oversized ? 36000 : 6000) + "补读尾部" }
+    if (!oversized) history.push(priorRow(input.request, "旧资料".repeat(9000)))
+    const summaries: string[] = []
+    await runPiIngestPhase({ ...input, request: { ...input.request, input: { ...input.request.input as object,
+      readEvidence: [evidence], resurfacedReadIds: ["回查"] } },
+      compaction: { triggerRatio: 0.9, targetRatio: 0.5, onCompacted: vi.fn(), async compressContext({ texts }) {
+        summaries.push(...texts)
+        return { summary: "资料摘要", usage: { inputTokens: 10, outputTokens: 5, latencyMs: 1 } }
+      } } })
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.includes("补读尾部")).toBe(!oversized)
+    expect(sent[0]!.includes("旧资料")).toBe(false)
+    expect(summaries.some(text => text.includes("补读首部"))).toBe(oversized)
+    expect(summaries.some(text => text.includes("补读尾部"))).toBe(oversized)
+    expect(summaries.some(text => text.includes("本章唯一确认稿"))).toBe(false)
+    expect(sent[0]!.split("本章唯一确认稿").length).toBe(2)
+  })
+
+  it("reuses the successful skill receipt after reopening but includes changed evidence from the same owner", async () => {
+    const load = vi.fn(skill().load)
+    const sent: string[] = []
+    const { input, history } = phaseFixture(ctx => {
+      sent.push(JSON.stringify(ctx.messages))
+      return sent.length % 2 === 1 ? fauxAssistantMessage(fauxToolCall("load_skill", { skillId }), { stopReason: "toolUse" }) : submit()
+    })
+    const phase = (version: string) => runPiIngestPhase({ ...input, skill: { id: skillId, load }, history: structuredClone(history),
+      request: { ...input.request, input: { ...input.request.input as object, readEvidence: [{ readId: "read-2", ownerId: "node-7",
+        ownerKind: "node", versionKey: version, digest: version, semanticText: `新证据${version}` }] } } })
+    await phase("v1")
+    await phase("v2")
+    expect(load).toHaveBeenCalledOnce()
+    expect(sent[3]).toContain("skill_already_loaded")
+    expect(sent[3]).toContain("新证据v2")
+    expect(sent[3]!.split("本章唯一确认稿").length).toBe(2)
+  })
+
+  it("folds a superseded live tool batch by both stored IDs but preserves the latest correction", async () => {
+    const sent: string[] = []
+    const { input, history, persist } = phaseFixture(ctx => {
+      sent.push(JSON.stringify(ctx.messages))
+      if (sent.length > 2) return submit()
+      return fauxAssistantMessage(fauxToolCall("submit_phase_result", { ...submission, reason: `错${sent.length}` + "错".repeat(17000) },
+        { id: `call-${sent.length}` }), { stopReason: "toolUse" })
+    })
+    const replaced: string[] = []
+    await runPiIngestPhase({ ...input, validateSubmission(result) {
+      if (result.reason.startsWith("错")) throw new Error(`纠正${result.reason.slice(0, 2)}`)
+    }, compaction: { triggerRatio: 0.9, targetRatio: 0.5,
+      async compressContext() { return { summary: "已废弃的提交", usage: { inputTokens: 100, outputTokens: 10, latencyMs: 1 } } },
+      async onCompacted(event) {
+        for (const id of event.hiddenMessageIds) {
+          const row = history.find(m => m.messageId === id)!
+          const parsed = JSON.parse(row.content!)
+          replaced.push(parsed.role === "assistant" ? parsed.content[0].id : parsed.toolCallId)
+        }
+        return persist(event.foldMessages, event.hiddenMessageIds)
+      },
+    } })
+    expect(replaced).toEqual(["call-1", "call-1"])
+    expect(sent[2]!.includes("call-1")).toBe(false)
+    expect(sent[2]!.includes("call-2")).toBe(true)
+    expect(sent[2]!.includes("纠正错2")).toBe(true)
   })
 
   it("folds only the old evidence version, keeps the ledger and honors explicit alias reads", async () => {
@@ -329,7 +523,10 @@ describe("Pi ingest turn", () => {
     })).rejects.toThrow("read ECONNABORTED")
     const last = history.at(-1)!
     expect(JSON.parse(last.content!)).toMatchObject({ stopReason, errorMessage: "read ECONNABORTED", content: [] })
-    expect(restorePiIngestHistory([...history, { ...last, content: JSON.stringify(partial) }]).map(m => m.role)).toEqual(["user", "user"])
+    const restored = restorePiIngestHistory([...history, { ...last, content: JSON.stringify(partial) }])
+    expect(restored.map(m => m.role)).toEqual(["user", "user", "user"]) // body, controls, instruction
+    expect(JSON.stringify(restored).split("灯亮了。")).toHaveLength(2)
+    expect(JSON.stringify(restored)).not.toContain("未完成入库")
   })
 
   it("appends the next ingest phase onto the same Pi transcript instead of rebuilding the chapter body", async () => {
@@ -417,5 +614,83 @@ describe("Pi ingest turn", () => {
     expect(secondTranscript.length).toBeGreaterThan(firstTranscript.length)
     expect(secondTranscript.slice(0, firstTranscript.length)).toEqual(firstTranscript)
     expect(secondTranscript.filter((message) => JSON.stringify(message).includes(body))).toHaveLength(1)
+  })
+
+  it("shrinks every retry after repeated provider context refusals without a hard failure", async () => {
+    const provider = createFauxCore({ tokensPerSecond: 0 })
+    const sent: string[] = []
+    const { input, history, persist } = phaseFixture(() => submit())
+    const author: AuthorModelBinding = {
+      model: provider.getModel(),
+      thinkingLevel: "off",
+      streamFn(model, context, options) {
+        sent.push(JSON.stringify(context.messages))
+        if (sent.length <= 2) throw new Error("context_length_exceeded: input token count exceeds limit with max_output_tokens")
+        provider.appendResponses([() => submit()])
+        return provider.streamSimple(model, context, options)
+      },
+    }
+    for (let index = 0; index < 8; index++) {
+      history.push({ ...priorRow(input.request, `旧批次${index}${"甲".repeat(5000)}`), sequence: index })
+    }
+    const outcome = await runPiIngestPhase({ ...input,
+      binding: { ...author, model: { ...author.model, maxTokens: 16_384, contextWindow: 50_000 } },
+      request: { ...input.request, remainingBudget: { ...input.request.remainingBudget, remainingCalls: 40,
+        maxInputTokens: 900_000, remainingInputTokens: 900_000, maxOutputTokens: 900_000, remainingOutputTokens: 900_000 } },
+      compaction: { triggerRatio: 0.9, targetRatio: 0.3,
+        async compressContext() { return { summary: "逐层摘要", usage: { inputTokens: 100, outputTokens: 10, latencyMs: 1 } } },
+        async onCompacted(event) {
+          return persist(event.foldMessages.map(message => ({ ...message,
+            taskId: input.request.taskId, turnId: input.request.turnId, phase: input.request.phase })), event.hiddenMessageIds)
+        },
+      },
+    })
+    expect(sent).toHaveLength(3)
+    for (let index = 1; index < sent.length; index++) {
+      expect(sent[index]!.length).toBeLessThan(sent[index - 1]!.length)
+      expect(sent[index]!.split("本章唯一确认稿")).toHaveLength(2)
+    }
+    expect(outcome.result.outcome).toBe("continue")
+    expect(outcome.usage.lastRequestInputTokens).toBeGreaterThan(0)
+  })
+
+  it("keeps folding later large material when an early batch cannot shrink", async () => {
+    const sent: string[] = []
+    const { input, history, persist } = phaseFixture(context => { sent.push(JSON.stringify(context.messages)); return submit() })
+    history.push({ ...priorRow(input.request, "短小控制记录"), sequence: 0 },
+      { ...priorRow(input.request, `大材料首${"乙".repeat(35_000)}大材料尾`), sequence: 1 })
+    const batches: string[][] = []
+    const result = await runPiIngestPhase({ ...input, compaction: { triggerRatio: 0.9, targetRatio: 0.3,
+      async compressContext({ texts }) {
+        batches.push([...texts])
+        return { summary: texts.some(text => text.includes("大材料")) ? "大材料摘要" : "短记录的详细复述" + "述".repeat(1000),
+          usage: { inputTokens: 100, outputTokens: 10, latencyMs: 1 } }
+      },
+      async onCompacted(event) {
+        return persist(event.foldMessages.map(message => ({ ...message,
+          taskId: input.request.taskId, turnId: input.request.turnId, phase: input.request.phase })), event.hiddenMessageIds)
+      },
+    } })
+    expect(batches.length).toBeGreaterThanOrEqual(3)
+    expect(batches.some(batch => batch.some(text => text.includes("大材料首")))).toBe(true)
+    expect(batches.some(batch => batch.some(text => text.includes("大材料尾")))).toBe(true)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain("大材料摘要")
+    expect(sent[0]).not.toContain("大材料尾")
+    expect(sent[0]!.split("本章唯一确认稿")).toHaveLength(2)
+    expect(result.usage.modelCalls).toBeGreaterThan(3)
+  })
+
+  it("pauses recoverably when only the last business call remains and the window is still too small", async () => {
+    const respond = vi.fn(submit)
+    const { input, history } = phaseFixture(respond)
+    history.push(priorRow(input.request, "旧".repeat(30_000)))
+    const compressContext = vi.fn()
+    await expect(runPiIngestPhase({ ...input,
+      request: { ...input.request, remainingBudget: { ...input.request.remainingBudget, remainingCalls: 1 } },
+      compaction: { triggerRatio: 0.9, targetRatio: 0.5, compressContext, onCompacted: vi.fn() },
+    })).rejects.toMatchObject({ name: "IngestContextPause", message: expect.stringContaining("入库等待继续"), usage: { modelCalls: 0 } })
+    expect(compressContext).not.toHaveBeenCalled()
+    expect(respond).not.toHaveBeenCalled()
   })
 })

@@ -293,9 +293,9 @@ export class SqliteTurnPersistence implements TurnPersistencePort {
     return [...evidenceById.values()]
   }
 
-  public async appendModelContextMessages(input: Parameters<TurnPersistencePort["appendModelContextMessages"]>[0]): Promise<void> {
-    if (input.messages.length === 0) return
-    await this.database.transaction().execute(async (transaction) => {
+  public async appendModelContextMessages(input: Parameters<TurnPersistencePort["appendModelContextMessages"]>[0]): Promise<readonly string[]> {
+    if (input.messages.length === 0) return []
+    return this.database.transaction().execute(async (transaction) => {
       const chain = await transaction.selectFrom("model_context_chains").selectAll()
         .where("id", "=", input.chainId).executeTakeFirstOrThrow()
       const rows = input.messages.map((message, index) => {
@@ -329,6 +329,7 @@ export class SqliteTurnPersistence implements TurnPersistencePort {
         token_estimate: Math.max(0, chain.token_estimate - removedTokens) + rows.reduce((total, row) => total + row.token_estimate, 0),
         updated_at: input.createdAtMs,
       }).where("id", "=", input.chainId).executeTakeFirstOrThrow()
+      return rows.map(row => row.id)
     })
   }
 

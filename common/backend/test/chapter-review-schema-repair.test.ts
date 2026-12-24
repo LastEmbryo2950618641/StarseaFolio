@@ -19,21 +19,27 @@ describe("chapter review schema repair", () => {
     const model = new DeepSeekAiModelAdapter(defaultDeepSeekRuntimeConfig,
       { getSecret: () => Promise.resolve("test-key") },
       new NodePromptResourceAdapter(fileURLToPath(new URL("../../../common/packages/prompt-contracts/", import.meta.url))),
-      { complete: async () => ({
-        content: JSON.stringify({
+      { complete: async (input) => {
+        requests++
+        if (requests > invalidResponses) {
+          expect(input.tools).toEqual([expect.objectContaining({ function: expect.objectContaining({ name: "edit_phase_json" }) })])
+          const edits = [
+            { op: "set", path: ["artifact", "issues"], value: [] },
+            { op: "set", path: ["artifact", "recommendation"], value: "no_issue" },
+            { op: "set", path: ["artifact", "finalSelfReview"], value: "No continuity conflicts in the supplied draft." },
+          ]
+          return { content: null, toolCalls: [{ name: "edit_phase_json", arguments: JSON.stringify({ edits }) }] }
+        }
+        return { content: JSON.stringify({
           outcome: "continue",
           requestedReads: [],
           citedReadIds: [],
           unresolvedDependencies: [],
           reason: "Checked the submitted draft.",
           selfReview: "Only the supplied chapter was reviewed.",
-          artifact: ++requests <= invalidResponses ? {} : {
-            issues: [],
-            recommendation: "no_issue",
-            finalSelfReview: "No continuity conflicts in the supplied draft.",
-          },
-        }),
-      }) },
+          artifact: {},
+        }) }
+      } },
     )
     const harness = await openChapterHarness("Review schema recovery", { model })
     const call = async <T>(method: BackendMethod, payload = {}): Promise<T> => {

@@ -129,7 +129,7 @@ import {
   foldContextMessages,
   mergeEvidenceVersions,
 } from "../context/index.js"
-import { runPiIngestPhase } from "../chapters/pi-ingest-turn.js"
+import { IngestContextPause, runPiIngestPhase } from "../chapters/pi-ingest-turn.js"
 import {
   assessGraphStructureCapacity,
   findGraphCapacityViolations,
@@ -573,7 +573,11 @@ export class TurnOrchestrator {
       systemRulesDigest: baseRules.digest,
       createdAtMs,
     })
-    await this.compactInheritedModelContext(input, modelContextChain.chainId, taskId)
+    // Native ingestion folds at the PI request boundary, after separating the bound
+    // manuscript from inherited evidence and pairing calls with their receipts.
+    if (workflow !== "revision" || !this.dependencies.model.authorModel) {
+      await this.compactInheritedModelContext(input, modelContextChain.chainId, taskId)
+    }
     const budget = createBudget(input, createdAtMs)
     this.log("debug", "turn.started", {
       taskId,
@@ -1017,10 +1021,12 @@ export class TurnOrchestrator {
       phase = "work_style_revision"
       await this.runWorkStyleRevision(input, state)
     } catch (error) {
-      await this.dependencies.commit.resetPending(state.scopeId).catch(() => undefined)
+      if (!(error instanceof IngestContextPause)) {
+        await this.dependencies.commit.resetPending(state.scopeId).catch(() => undefined)
+      }
       await this.dependencies.persistence.updateTask(
         state.taskId,
-        "awaiting_user_decision",
+        error instanceof IngestContextPause ? "paused" : "awaiting_user_decision",
         phase,
         this.dependencies.now(),
         createInterruptionRecord(error, phase, state.phaseRuns.get(phase), this.dependencies.now()),
@@ -1175,10 +1181,12 @@ export class TurnOrchestrator {
         ...cacheRateResult(state.totalUsage),
       }
     } catch (error) {
-      await this.dependencies.commit.resetPending(state.scopeId).catch(() => undefined)
+      if (!(error instanceof IngestContextPause)) {
+        await this.dependencies.commit.resetPending(state.scopeId).catch(() => undefined)
+      }
       await this.dependencies.persistence.updateTask(
         state.taskId,
-        "awaiting_user_decision",
+        error instanceof IngestContextPause ? "paused" : "awaiting_user_decision",
         phase,
         this.dependencies.now(),
         createInterruptionRecord(error, phase, state.phaseRuns.get(phase), this.dependencies.now()),
@@ -2338,7 +2346,11 @@ export class TurnOrchestrator {
           visibleEvidenceCount: visibleEvidence.length,
           retrievalGapCount: retrievalGaps.length,
         })
-        assertUsageWithinBudget(state.budget, windowUsage, this.dependencies.now())
+        // Native ingestion checks the remaining task budget before the next
+        // model call. A complete, validated submission is already checkpointed.
+        if (workflow !== "revision" || !this.dependencies.model.authorModel) {
+          assertUsageWithinBudget(state.budget, windowUsage, this.dependencies.now())
+        }
         await this.dependencies.persistence.updateTask(
           state.taskId,
           phase === "commit_review" || (workflow === "turn" && phase === "frontier_settlement")
@@ -2466,7 +2478,7 @@ export class TurnOrchestrator {
       })
       await this.dependencies.persistence.updateTask(
         state.taskId,
-        "awaiting_user_decision",
+        normalizedError instanceof IngestContextPause ? "paused" : "awaiting_user_decision",
         failedPhase,
         interruptedAtMs,
         interruption,
@@ -3340,8 +3352,8 @@ export class TurnOrchestrator {
             }),
           },
         ]
-        const onCompacted = async (event: ContextCompactionEvent) => {
-          await this.dependencies.persistence.appendModelContextMessages({
+        const saveCompaction = async (event: ContextCompactionEvent) => {
+          const ids = await this.dependencies.persistence.appendModelContextMessages({
             chainId: input.modelContextChainId,
             projectId: input.input.projectId,
             createdAtMs: this.dependencies.now(),
@@ -3358,8 +3370,9 @@ export class TurnOrchestrator {
             estimatedInputTokens: event.estimatedInputTokens,
             remainingMessageCount: event.remainingMessageCount,
           })
+          return ids
         }
-        const compaction = { triggerRatio, targetRatio, onCompacted,
+        const compaction = { triggerRatio, targetRatio,
           ...(lastRequestInputTokens === undefined ? {} : { lastRequestInputTokens }) }
         const ingestBinding = isIngestion ? this.dependencies.model.authorModel : undefined
         if (ingestBinding !== undefined) {
@@ -3370,7 +3383,17 @@ export class TurnOrchestrator {
           execution = await runPiIngestPhase({
             binding: ingestBinding,
             request,
-            compaction: { ...compaction, ...(this.dependencies.model.compressContext === undefined ? {} : {
+            validateSubmission: result => {
+              // Keep correctable host validation inside the tool exchange. The
+              // normal postcondition checks still guard the actual transaction.
+              assertCitationsWereRead(currentContext, result.citedReadIds)
+              assertCitationsAreVisible(request, result.citedReadIds)
+              if (!result.requestedReads.length) {
+                this.parseAndValidatePhaseArtifact(input.phase, result.artifact, currentContext.taskId,
+                  currentPhaseRunId, input.sourceUnitIds.length)
+              }
+            },
+            compaction: { ...compaction, onCompacted: saveCompaction, ...(this.dependencies.model.compressContext === undefined ? {} : {
               compressContext: this.dependencies.model.compressContext.bind(this.dependencies.model),
             }) },
             history: hydratedMessages.flatMap((message) => message.content === undefined ? [] : [{ ...message, content: message.content }]),
@@ -3381,14 +3404,13 @@ export class TurnOrchestrator {
             ].join("\n\n"),
             phasePrompt: `当前步骤：${input.phase}\n\n${prompt.text}`,
             ...(ingestion?.skill === undefined ? {} : { skill: ingestion.skill }),
-            persist: async (messages) => {
-              await this.dependencies.persistence.appendModelContextMessages({
-                chainId: input.modelContextChainId,
-                projectId: input.input.projectId,
-                createdAtMs: this.dependencies.now(),
-                messages,
-              })
-            },
+            persist: (messages, replaceMessageIds) => this.dependencies.persistence.appendModelContextMessages({
+              chainId: input.modelContextChainId,
+              projectId: input.input.projectId,
+              createdAtMs: this.dependencies.now(),
+              messages,
+              ...(replaceMessageIds?.length ? { replaceMessageIds } : {}),
+            }),
             now: () => this.dependencies.now(),
             ...(input.signal === undefined ? {} : { signal: input.signal }),
           })
@@ -3396,6 +3418,7 @@ export class TurnOrchestrator {
           model: this.dependencies.model,
           request,
           ...compaction,
+          onCompacted: async event => { await saveCompaction(event) },
           createMessageId: () => this.dependencies.createId(),
           options: {
             contextChainId: input.modelContextChainId,

@@ -14,7 +14,7 @@ const PLAUSIBLE_LIMIT = /^(?:[1-9]\d{2,6})$/u
 const OUTPUT_CEILING_FIELD = /(?:max_tokens|max_completion_tokens|max_output_tokens|maxTokens)/iu
 const OUTPUT_CEILING_FAULT = /(?:too large|exceed|above|greater than|at most|maximum|invalid|out of range|less than or equal|must be)/iu
 /** Input overflow is a context problem, not an output-ceiling problem; it must not shrink the output cap. */
-const INPUT_OVERFLOW = /(?:context (?:length|window)|prompt is too long|input (?:length|is too long)|too many tokens|token limit exceeded)/iu
+const INPUT_OVERFLOW = /(?:context_length_exceeded|context (?:length|window)|prompt (?:is )?too long|input (?:length|is too long|token count)|too many tokens|token limit exceeded|上下文(?:长度|窗口)?(?:超限|过长|超出|超过))/iu
 const REPORTED_LIMITS = [
   /(?:at most|no more than|up to|less than or equal to|<=|≤)\s*(?:is\s*)?(\d{2,7})/iu,
   /maximum(?: allowed)?(?: number of)?(?: output| completion)?(?: tokens)?[^0-9]{0,40}(\d{2,7})/iu,

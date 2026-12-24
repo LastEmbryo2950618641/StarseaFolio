@@ -45,6 +45,8 @@ import {
   parseDiscussNativeToolCall,
 } from "../../../application/chapters/discuss-provider-tools.js"
 import { renderRuntimePrompt } from "../../../core/runtime-prompt.js"
+import { SummaryInputTooLarge } from "../../../application/context/context-compacting-execution.js"
+import { estimateModelMessageTokens } from "../../../application/context/context-window-manager.js"
 import { parseAuthorMemoryEntries } from "../../../application/chapters/agent-memory.js"
 import {
   DEFAULT_PROSE_STYLE_RULE_PATH,
@@ -209,6 +211,12 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         content: renderRuntimePrompt("provider-auxiliary", "compression-request", { body }),
       },
     ]
+    if (input.businessStage === "ingestion" && this.config.contextWindowTokens > 0) {
+      const tokens = messages.reduce((sum, message) => sum + estimateModelMessageTokens(JSON.stringify(message)), 0)
+      if (tokens + this.outputCeiling + 4096 > this.config.contextWindowTokens) {
+        throw new SummaryInputTooLarge("摘要提示词与输出额度超出发送窗口，需继续拆分资料。")
+      }
+    }
     const startedAt = Date.now()
     const response = await this.completeWithRetry(client, {
       model: this.config.model,

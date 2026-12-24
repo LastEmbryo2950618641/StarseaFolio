@@ -167,6 +167,115 @@ describe("graph revision task operations", () => {
     }
   }, 30000)
 
+  it("pauses an impossible protected input before dispatch and resumes the same SQLite task after reopening", async () => {
+    const body = "第一盏灯留在旧站台，第二盏灯已经上车了。"
+    const requests: string[] = []
+    const summaryInputs: string[] = []
+    const phases: string[] = []
+    const model = piAuthorFixture(() => { throw new Error("Unexpected author request") }, {
+      contextWindow: 300000,
+      async compressContext({ texts }) {
+        summaryInputs.push(...texts)
+        return { summary: "旧检查点资料摘要", usage: { inputTokens: 1000, outputTokens: 10, latencyMs: 5 } }
+      },
+      ingestReply(context) { requests.push(JSON.stringify(context.messages)); return undefined },
+    }, async (phase, instruction) => { if (instruction) phases.push(phase) })
+    const harness = await openChapterHarness("Pi protected input checkpoint", { model })
+    const { projectId, workspaceRootRef } = harness
+    const publish = vi.spyOn(harness.workspace, "publishChapter")
+    const call = async <T>(method: BackendMethod, payload = {}): Promise<T> => {
+      const response = await harness.facade.handle({ protocolVersion: PROTOCOL_VERSION, requestId: randomUUID(), method,
+        payload: { projectId, workspaceRootRef, ...payload } })
+      if (!response.ok) throw new Error(response.error.message)
+      return response.data as T
+    }
+    const task = async () => (await call<GraphRevisionTask[]>("chapter.graphRevision.list"))[0]!
+    try {
+      await prepareChapterPlanning(harness)
+      const service = harness.container.getCurrentRuntime()!.createChapterRevisionService()
+      const { revisionTaskId } = await service.startForChapterSequence({ projectId, workspaceRootRef,
+        chapterSequence: 1, heading: "第一章 灯火", body, source: "manual" })
+      const configured = model.authorModel!.model
+      const normalWindow = configured.contextWindow
+      configured.contextWindow = configured.maxTokens + 4096
+      await call("chapter.submitRevision", { revisionTaskId, mode: "direct", forced: true })
+      await expect.poll(async () => (await task()).canContinue, { timeout: 15000 }).toBe(true)
+      const paused = await task()
+      expect(paused).toMatchObject({ status: "interrupted", canContinue: true, error: expect.stringContaining("入库等待继续"), progress: { completed: 0 } })
+      expect(paused.graphSyncTaskId).toBeTruthy()
+      expect(requests).toHaveLength(0)
+      expect(publish).not.toHaveBeenCalled()
+      await harness.container.getCurrentRuntime()!.close()
+      // Simulate a pre-upgrade, mixed manuscript/evidence checkpoint in this temporary book only.
+      const file = join(harness.applicationDataRoot, "projects", projectId, "project.sqlite")
+      const checkpoint = new Database(file)
+      let legacyId: string
+      let legacyDigest: string
+      try {
+        const row = checkpoint.prepare(`SELECT id, chain_id, token_estimate, content_text FROM model_context_messages WHERE task_id = ?
+          AND kind = 'phase_request' AND content_text LIKE '%"ingestPart":"body"%' AND hidden_at IS NULL`)
+          .get(paused.graphSyncTaskId) as { id: string; chain_id: string; token_estimate: number; content_text: string }
+        legacyId = row.id
+        const [header, text] = row.content_text.split("\n")
+        const original = JSON.parse(text!)
+        const mixed = `${header}\n${JSON.stringify({ protectedInput: "revision_body", phase: "settings_extraction", input: {
+          ...original.input, readEvidence: Array.from({ length: 369 }, (_, i) => ({
+            readId: `read-${i + 1}`, ownerKind: "node", ownerId: `checkpoint-${i}`, versionKey: `v104-${i}`,
+            digest: `digest-${i}`, semanticText: `旧检查点证据${i}：${"雨".repeat(790)}`,
+          })),
+        } })}`
+        legacyDigest = digest(mixed)
+        const tokens = Math.ceil(mixed.length / 4)
+        checkpoint.transaction(() => {
+          checkpoint.prepare("UPDATE model_context_messages SET content_text = ?, content_digest = ?, token_estimate = ? WHERE id = ?")
+            .run(mixed, legacyDigest, tokens, row.id)
+          checkpoint.prepare("UPDATE model_context_chains SET token_estimate = token_estimate + ? WHERE id = ?")
+            .run(tokens - row.token_estimate, row.chain_id)
+        })()
+      } finally { checkpoint.close() }
+      configured.contextWindow = normalWindow
+      expect(await task()).toMatchObject({ status: "interrupted", canContinue: true, graphSyncTaskId: paused.graphSyncTaskId })
+      await call("chapter.graphRevision.retry", { revisionTaskId, mode: "continue" })
+      await expect.poll(async () => (await task()).status, { timeout: 15000 }).toBe("completed")
+      expect(await task()).toMatchObject({ graphSyncTaskId: paused.graphSyncTaskId, canContinue: false })
+      expect(phases).toEqual(["settings_extraction", "work_style_revision", "graph_governance"])
+      expect(summaryInputs.some(text => text.includes("旧检查点证据"))).toBe(true)
+      expect(summaryInputs.some(text => text.includes(body))).toBe(false)
+      expect(requests).toHaveLength(3)
+      for (const sent of requests) {
+        expect(sent.split(body)).toHaveLength(2)
+        expect(sent).toContain("旧检查点资料摘要")
+        expect(sent).not.toContain("ingestEvidenceKeys")
+      }
+      const restored = new Database(file, { readonly: true })
+      try {
+        const rows = restored.prepare(`SELECT id, kind, content_text, hidden_at FROM model_context_messages
+          WHERE task_id = ? AND content_text IS NOT NULL ORDER BY sequence_no`).all(paused.graphSyncTaskId) as
+          { id: string; kind: string; content_text: string; hidden_at: number | null }[]
+        const original = rows.find(row => row.id === legacyId)!
+        expect(original.hidden_at).toEqual(expect.any(Number))
+        expect(digest(original.content_text)).toBe(legacyDigest)
+        const visible = rows.filter(row => row.hidden_at === null)
+        const manuscripts = visible.filter(row => row.kind === "phase_request" && row.content_text.includes(body))
+        expect(manuscripts).toHaveLength(1)
+        expect(manuscripts[0]!.content_text).toContain('"ingestPart":"body"')
+        expect(manuscripts[0]!.content_text).not.toContain("旧检查点证据")
+        const foldedIds = new Set(visible.filter(row => row.kind === "phase_instruction" && row.content_text.includes("旧检查点资料摘要"))
+          .flatMap(row => JSON.parse(row.content_text).foldedMessageIds as string[]))
+        const evidence = rows.filter(row => row.id !== legacyId && row.kind === "phase_request" && row.content_text.includes("旧检查点证据"))
+        expect(evidence.reduce((count, row) => count + JSON.parse(row.content_text.split("\n")[1]!).input.readEvidence.length, 0)).toBe(369)
+        expect(evidence.some(row => foldedIds.has(row.id))).toBe(true)
+        for (const row of evidence) expect(foldedIds.has(row.id)).toBe(row.hidden_at !== null)
+      } finally { restored.close() }
+      expect(publish).toHaveBeenCalledOnce()
+      expect(await call("chapter.list")).toHaveLength(1)
+    } finally {
+      publish.mockRestore()
+      await harness.container.close()
+      await rm(harness.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  }, 40000)
+
   it("continues a truncated Pi first publication from its SQLite checkpoint and writes exactly once", async () => {
     const requests: string[] = []
     const phases: string[] = []

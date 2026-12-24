@@ -1012,7 +1012,8 @@ export class ChapterRevisionService {
       await this.dependencies.revisions.updateState({
         revisionTaskId: revision.revisionTaskId,
         status: task?.status === "completed" ? "committing_content" : "awaiting_user_decision",
-        graphSyncStatus: task?.status === "completed" ? "running" : "failed", updatedAtMs: this.dependencies.now(),
+        graphSyncStatus: task?.status === "completed" ? "running" : task?.status === "paused" ? "pending" : "failed",
+        updatedAtMs: this.dependencies.now(),
       })
       await this.dependencies.revisions.updateFinalization({
         revisionTaskId: revision.revisionTaskId, status: "graph_sync_pending", updatedAtMs: this.dependencies.now(),

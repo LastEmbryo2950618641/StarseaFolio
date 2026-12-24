@@ -27,7 +27,7 @@ export class ModelContextAppender {
       message.turnId === request.turnId && message.kind === "phase_request"
     ))
     const resurfacedReadIds = arrayOfStrings(input.resurfacedReadIds)
-    const readEvidence = selectNewEvidence(input.readEvidence, previousInputs, resurfacedReadIds)
+    const readEvidence = selectNewEvidence(input.readEvidence, previousInputs, resurfacedReadIds, input.workflow === "revision")
     const presentationEvidence = readEvidence.filter(isPresentationEvidence).map(evidence =>
       projectEvidence === undefined ? evidence : projectEvidence(evidence))
     const factualEvidence = readEvidence.filter((evidence) => !isPresentationEvidence(evidence))
@@ -187,20 +187,33 @@ function selectChangedStructuralValue(
   return previousValues.at(-1) === serialized ? undefined : value
 }
 
+export function revisionEvidenceIdentity(value: unknown): string | undefined {
+  const item = asRecord(value)
+  if (typeof item.ownerKind !== "string" || typeof item.ownerId !== "string") return undefined
+  const content = item.digest ?? item.semanticText
+  if (typeof content !== "string" && typeof item.versionKey !== "string") return undefined
+  return JSON.stringify([item.ownerKind, item.ownerId, item.visibility, item.revisionId, item.versionKey, content])
+}
+
 function selectNewEvidence(
   value: unknown,
   previousInputs: readonly Record<string, unknown>[],
   resurfacedReadIds: readonly string[],
+  revision: boolean,
 ): unknown[] {
   if (!Array.isArray(value)) return []
   const resurfaced = new Set(resurfacedReadIds)
+  const keys = (item: unknown) => {
+    const version = revision ? revisionEvidenceIdentity(item) : undefined
+    return version === undefined ? evidenceIdentities(item) : [version]
+  }
   const previousIdentities = new Set(previousInputs.flatMap((input) => [
     ...arrayOfUnknowns(input.readEvidence),
     ...arrayOfUnknowns(input.presentationEvidence),
-  ].flatMap(evidenceIdentities)))
+  ].flatMap(keys)))
   return value.filter((evidence) => {
     if (evidenceReadIds(evidence).some((readId) => resurfaced.has(readId))) return true
-    const identities = evidenceIdentities(evidence)
+    const identities = keys(evidence)
     return identities.length === 0 || !identities.some((identity) => previousIdentities.has(identity))
   })
 }
