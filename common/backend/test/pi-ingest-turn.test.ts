@@ -738,6 +738,58 @@ describe("Pi ingest turn", () => {
     expect(read?.query.semanticTexts).toEqual(["御庭宫"])
   })
 
+  it("never accepts or validates a provisional artifact as the outcome of a read request", async () => {
+    const { input } = phaseFixture(() => fauxAssistantMessage(fauxToolCall("submit_phase_result", {
+      ...probeSubmission, artifact: { verificationProbeAssessments: [{ probeIndex: 0, verdict: "pass" }] },
+    }), { stopReason: "toolUse" }))
+    const result = await runPiIngestPhase(reviewPhase(input))
+    expect(result.result.outcome).toBe("request_read")
+    expect(result.result.artifact).toBeUndefined()
+  })
+
+  it("assigns a host ID to uncertainty the model retains after a retrieval gap", async () => {
+    const dependency = { description: "未命中来源", requiredFor: "验证旧称", disposition: "retain_uncertainty" }
+    const { input } = phaseFixture(() => fauxAssistantMessage(fauxToolCall("submit_phase_result", {
+      ...finalSubmission, unresolvedDependencies: [dependency],
+    }), { stopReason: "toolUse" }))
+    const executed = await runPiIngestPhase(reviewPhase(input))
+    expect(executed.result.unresolvedDependencies).toEqual([{ ...dependency, dependencyId: expect.stringMatching(/^[0-9a-f-]{36}$/u) }])
+    expect(executed.usage.modelCalls).toBe(1)
+  })
+
+  it("uses the model's nested probe query instead of searching the generic expected-evidence label", async () => {
+    const { input } = phaseFixture(() => fauxAssistantMessage(fauxToolCall("submit_phase_result", {
+      ...probeSubmission, requestedReads: [{ reason: "查询", expectedEvidence: "验证结果",
+        verificationProbe: { ...probeDescriptor, query: "旧站台 铜铃" } }],
+    }), { stopReason: "toolUse" }))
+    const executed = await runPiIngestPhase(reviewPhase(input))
+    expect(executed.result.requestedReads[0]?.query.semanticTexts).toEqual(["旧站台 铜铃"])
+  })
+
+  it("replaces a stale probe 0 with the current execution in the last control message, even after another read", async () => {
+    const sent: string[][] = []
+    const { input } = phaseFixture(context => {
+      sent.push(context.messages.flatMap(m => m.role === "user" && typeof m.content === "string" ? [m.content] : []))
+      return fauxAssistantMessage(fauxToolCall("submit_phase_result", probeSubmission), { stopReason: "toolUse" })
+    })
+    const review = reviewPhase(input)
+    for (const resultDigest of ["superseded-result", "current-result", "current-result"]) {
+      await runPiIngestPhase({ ...review, request: { ...review.request, input: {
+        ...input.request.input as object,
+        stageProjection: { kind: "graph_governance_review", projectionDigest: "stable", verificationProbeExecutions: [] },
+        verificationProbeExecutions: [{ probeIndex: 0, descriptor: probeDescriptor, status: "completed", resultDigest,
+          returnedReadRefs: [], returnedGraphRefs: [], returnedProposalRefs: ["local:op-1"] }],
+      } } })
+    }
+    for (const messages of sent.slice(1)) {
+      const deltas = messages.flatMap(parseModelContextDelta) as { input: { verificationProbeExecutions?: unknown[] } }[]
+      expect(deltas.at(-1)?.input.verificationProbeExecutions).toMatchObject([{ probeIndex: 0, resultDigest: "current-result" }])
+      expect(messages.join("")).not.toContain("superseded-result")
+      expect(messages.join("")).not.toContain('"verificationProbeExecutions":[]')
+      expect(messages.join("").split("current-result")).toHaveLength(2)
+    }
+  })
+
   it("returns the missing-probe gate as a correctable tool receipt instead of terminating ingestion", async () => {
     const coordinator = new VerificationProbeCoordinator()
     let calls = 0

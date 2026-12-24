@@ -103,6 +103,19 @@ describe("graph governance stage projections", () => {
     })).toThrow(/reasonIndex must reference an existing/)
   })
 
+  it("shows missing return paths as missing and keeps explicit references rather than guessing graph owners", () => {
+    const artifacts = stagedArtifacts()
+    const projection = buildGraphGovernanceReviewProjection({
+      scopeId: "scope_incomplete", sourceUnitCount: 3, verificationProbeExecutions: [],
+      artifacts: { ...artifacts, graph_retrieval_design: { projections: [], sourceSettlements: [
+        { sourceUnitIndex: 1, graphRefs: [{ targetKind: "node", targetRef: "node_9" }], reason: "明确回指", status: "bound" },
+      ] } },
+    })
+    expect(projection.mechanicalChecks.sourceReturnComplete).toBe(false)
+    expect(projection.sourceSettlements.map(item => item.sourceUnitIndex)).toEqual([1])
+    expect(projection.sourceSettlementReferenceSets).toEqual([{ graphRefs: [{ targetKind: "node", targetRef: "node_9" }] }])
+  })
+
   it("builds minimal settlement and frontier responsibility projections", () => {
     const artifacts = stagedArtifacts()
     const settlement = buildSettlementReviewProjection({ scopeId: "scope_1", artifacts, sourceUnitCount: 0 })

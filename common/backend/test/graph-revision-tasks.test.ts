@@ -4,7 +4,7 @@ import { readFileSync, unlinkSync, writeFileSync } from "node:fs"
 import { rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
-import { PROTOCOL_VERSION, type BackendMethod, type GraphRevisionTask } from "@starseafolio/contracts"
+import { PROTOCOL_VERSION, type BackendMethod, type GraphRevisionTask, type ProjectSettings } from "@starseafolio/contracts"
 import { graphRevisionProgress } from "../src/application/chapters/graph-revision-progress.js"
 import { FakeAiModelAdapter } from "../src/infrastructure/models/fake-ai-model-adapter.js"
 import { NodeWorkspaceAdapter } from "../src/infrastructure/filesystem/node-workspace-adapter.js"
@@ -30,6 +30,16 @@ describe("graph revision progress", () => {
       { phase: "graph_governance", status: "completed", attempt: 1 },
       { phase: "interpret", status: "running", attempt: 1 },
     ], false)).toMatchObject({ completed: 0, total: 8, phase: "graph_governance" })
+  })
+
+  it("does not show a superseded commit or a read-only exchange as a completed audit", () => {
+    const runs = [
+      ...["settings_extraction", "work_style_revision", "graph_governance", "dependency_audit", "graph_structure_plan"]
+        .map(phase => ({ phase, status: "completed", attempt: 1 })),
+      { phase: "graph_governance_review", status: "completed", attempt: 32, awaitingReads: true },
+      ...["settlement_review", "frontier_settlement", "commit_review"].map(phase => ({ phase, status: "superseded", attempt: 1 })),
+    ]
+    expect(graphRevisionProgress(runs, false)).toMatchObject({ completed: 5, total: 8, phase: "graph_governance_review" })
   })
 
   it("folds technical graph phases into eight user-facing stages", () => {
@@ -273,6 +283,180 @@ describe("graph revision task operations", () => {
       publish.mockRestore()
       await harness.container.close()
       await rm(harness.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  }, 40000)
+
+  it.each(["valid", "invalid graph", "unexecuted probe", "invalid spacetime"] as const)("continues a Pi review past legacy attempt 32 and commits once (%s)", async checkpoint => {
+    const invalidGraph = checkpoint === "invalid graph"
+    const rewound = invalidGraph || checkpoint === "invalid spacetime"
+    const body = Array.from({ length: 220 }, (_, i) => `旧站台第${i + 1}盏灯亮了。`).join("\n\n")
+    const heading = "第一章 夜车"
+    const manuscript = `# ${heading}\n\n${body}`
+    const units = Array.from({ length: 221 }, (_, index) => index)
+    const proposal = { operation: "create_node", ref: "local:station", data: { content: { text: "旧站台" } } }
+    const scene = { sceneAnchorRef: "local:station", temporalReferenceRefs: ["local:station"], timeAnchorRefs: ["local:station"],
+      spatialReferenceRefs: ["local:station"], locationAnchorRefs: ["local:station"], predecessorSceneIndexes: [],
+      predecessorSceneAnchorRefs: [], transitionPathRefs: [], correspondenceRefs: [], explanation: "站台", selfReview: "已核对" }
+    const settlement = { effectDisposition: "world_effect", effectiveSceneBindingIndexes: [0, 1, 2], effectiveExistingSceneAnchorRefs: [],
+      currentEntryRefs: ["local:station"], predecessorRevisionRequired: false, predecessorRevisionReadRefs: [],
+      historicalReturnRefs: ["local:station"], reason: "站台", selfReview: "已核对" }
+    const governance = { executionMode: "local_governance", mutations: [proposal], sceneSpacetimeBindings: [],
+      mutationSpacetimeSettlements: [{ ...settlement, mutationIndexes: [0] }], retrievalProjections: [],
+      settlementRecords: [], affectedFrontierRefs: ["local:station"], archiveOutletRefs: [], decisionRecords: [] }
+    const binding = (sourceUnitIndexes: number[], sceneIndex: number) => ({ ...scene, sceneIndex, sourceUnitIndexes })
+    const correct = [units.slice(0, 52), units.slice(52, 156), units.slice(156)].map(binding)
+    const broken = [[0, 51], [52, 155], []].map(binding)
+    const probe = { reason: "核对站台", expectedEvidence: "站台锚点", query: { anchorIds: ["local:station"], sourceKinds: ["graph"] },
+      verificationProbe: { purpose: "核对车站", sceneBindingIndexes: [0, 1, 2], mutationSpacetimeSettlementIndexes: [0] } }
+    const submit = (artifact: object) => piCall("submit_phase_result", { outcome: "continue", artifact, reason: "完成", selfReview: "核对" })
+    const read = (item = probe) => piCall("submit_phase_result", { outcome: "request_read", requestedReads: [item], reason: "核查", selfReview: "等待结果" })
+    const phases: string[] = []
+    const errors: string[] = []
+    const reviewInputs: string[] = []
+    const coverage: number[][] = []
+    let resumed = false, sentInvalidGraph = false, sentBroken = false, sentDuplicate = false, sentOverflow = false, sentMissing = false
+    const model = piAuthorFixture(() => { throw new Error("Unexpected author request") }, {
+      contextWindow: 300000,
+      ingestReply(context) {
+        const text = context.messages.flatMap(m => m.role === "user" && typeof m.content === "string" ? [m.content] : [])
+        const prompt = text.findLast(t => t.startsWith("当前步骤："))!
+        const phase = prompt.split("\n")[0]!.slice("当前步骤：".length)
+        phases.push(phase)
+        if (phases.length > 22) throw new Error("Repeated request, no new verification result")
+        const last = context.messages.at(-1)
+        if (last?.role === "toolResult") errors.push(JSON.stringify(last.content))
+        if (phase === "graph_governance") {
+          if (!sentInvalidGraph) { sentInvalidGraph = true; return submit({ ...governance, archiveOutletRefs: ["evidence_748"] }) }
+          return submit(governance)
+        }
+        if (phase === "dependency_audit") return submit({ missingDependencies: [], unplannedContent: [], temporalClaims: [],
+          informationBoundary: "pass", sceneContinuity: [0, 1, 2].map(sceneIndex => ({ sceneIndex, sceneDescription: "站台",
+            predecessorSceneIndexes: [], predecessorSceneRefs: [], predecessorRequired: false, predecessorReason: "当场",
+            correspondenceRequired: false, correspondenceReason: "同地", timeContinuity: "pass", locationContinuity: "pass",
+            crossReferenceContinuity: "pass", reason: "核对" })) })
+        if (phase === "graph_spacetime_settlement") {
+          const sceneSpacetimeBindings = sentBroken ? correct : broken
+          sentBroken = true
+          return submit({ sceneSpacetimeBindings, proposalSettlements: [{ ...settlement, proposalRefs: ["proposal:mutation:1"] }], temporalClaimSettlements: [] })
+        }
+        if (phase === "frontier_settlement") {
+          const turn = phases.filter(p => p === phase).length
+          if (turn === 1) return submit({ frontiers: [] })
+          return submit({ frontiers: [{ frontierAnchorRef: "local:station", disposition: "active",
+            lastSceneAnchorRefs: ["local:station"], lastTimeAnchorRefs: ["local:station"], lastLocationAnchorRefs: ["local:station"],
+            correspondenceRefs: turn === 2 ? ["evidence_748"] : [], reason: "站台仍在使用", revisitCondition: "再次抵达" }] })
+        }
+        if (phase !== "graph_governance_review") return undefined
+        const deltas = text.filter(t => t.startsWith("Worldseed context delta JSON:"))
+        const latest = deltas.at(-1)!
+        const control = JSON.parse(latest.split("\n")[1]!).input
+        const projection = deltas.map(t => JSON.parse(t.split("\n")[1]!).input?.stageProjection)
+          .findLast(p => p?.kind === "graph_governance_review")
+        coverage.push(projection?.mechanicalChecks.sourceReturnComplete ? projection.sourceSettlements
+          .filter((record: { graphRefSetIndex: number }) => projection.sourceSettlementReferenceSets[record.graphRefSetIndex].graphRefs
+            .some((ref: { targetRef: string; proposalRef: string }) => ref.targetRef === "local:station" && ref.proposalRef === "proposal:mutation:1"))
+          .map((record: { sourceUnitIndex: number }) => record.sourceUnitIndex) : [])
+        reviewInputs.push(latest)
+        if (!control.verificationProbeExecutions?.length) return read()
+        if (!resumed) throw new Error("模拟审核在已执行查询后断流")
+        if (!sentDuplicate) { sentDuplicate = true; return read() }
+        if (!sentOverflow) { sentOverflow = true; return read({ ...probe, query: { ...probe.query, anchorIds: [] } }) }
+        const assessments = sentMissing ? [{ probeIndex: 0, verdict: "pass", reason: "查到站台" }] : []
+        sentMissing = true
+        return submit({ recommendation: "pass", issues: [], graphStillDiscoverable: true, graphStillConcise: true,
+          continuityPreserved: true, spacetimeContinuityPreserved: true, sourceReturnComplete: true,
+          verificationProbeAssessments: assessments, selfReview: "已据实审核" })
+      },
+    })
+    const h = await openChapterHarness("Ingest review checkpoints", { model })
+    const { projectId, workspaceRootRef } = h
+    const publish = vi.spyOn(h.workspace, "publishChapter")
+    const rpc = async <T>(method: BackendMethod, payload = {}): Promise<T> => {
+      const reply = await h.facade.handle({ protocolVersion: PROTOCOL_VERSION, requestId: randomUUID(), method,
+        payload: { projectId, workspaceRootRef, ...payload } })
+      if (!reply.ok) throw new Error(reply.error.message)
+      return reply.data as T
+    }
+    const task = async () => (await rpc<GraphRevisionTask[]>("chapter.graphRevision.list"))[0]!
+    try {
+      await prepareChapterPlanning(h)
+      const settings = await rpc<ProjectSettings>("project.settings.read")
+      await rpc("project.settings.save", { settings: { ...settings, execution: { ...settings.execution, maxRetrievalRounds: 1 } } })
+      const { revisionTaskId } = await h.container.getCurrentRuntime()!.createChapterRevisionService().startForChapterSequence({
+        projectId, workspaceRootRef, chapterSequence: 1, heading, body, source: "manual" })
+      await rpc("chapter.submitRevision", { revisionTaskId, mode: "direct", forced: true })
+      await expect.poll(async () => (await task()).canContinue, { timeout: 15000 }).toBe(true)
+      const stopped = await task()
+      expect(stopped).toMatchObject({ error: expect.stringContaining("模拟审核"), progress: { completed: 5, phase: "graph_governance_review" } })
+      expect(publish).not.toHaveBeenCalled()
+      const id = stopped.graphSyncTaskId!
+      const file = join(h.applicationDataRoot, "projects", projectId, "project.sqlite")
+      await h.container.getCurrentRuntime()!.close()
+      const db = new Database(file)
+      try {
+        // Reproduce the old checkpoint: a completed read without an artifact and an already high attempt number.
+        db.prepare("UPDATE phase_runs SET attempt=32 WHERE task_id=? AND phase='graph_governance_review' AND status='completed'").run(id)
+        db.prepare("UPDATE phase_runs SET status='superseded' WHERE task_id=? AND phase='graph_governance_review' AND status='failed'").run(id)
+        if (checkpoint === "unexecuted probe") {
+          // v202 could persist the accepted tool call, then stop before dispatch.
+          // Keep the previous execution for audit, but on a superseded run.
+          db.prepare(`UPDATE phase_runs SET status='superseded', attempt=31
+            WHERE task_id=? AND phase='graph_governance_review' AND attempt=32`).run(id)
+          db.prepare(`INSERT INTO phase_runs (id,project_id,task_id,context_id,phase,attempt,status,request_json,result_json,usage_json,started_at,finished_at)
+            SELECT ?,project_id,task_id,context_id,phase,32,'completed',request_json,
+              json_set(result_json,'$.requestedReads[0].requestId',?),usage_json,started_at+1,finished_at+1 FROM phase_runs
+            WHERE task_id=? AND phase='graph_governance_review' AND attempt=31`).run(randomUUID(), randomUUID(), id)
+        }
+        if (invalidGraph) {
+          db.prepare(`UPDATE phase_runs SET result_json=json_set(result_json,'$.artifact.archiveOutletRefs',json_array('node:旧站台'))
+            WHERE task_id=? AND phase='graph_governance'`).run(id)
+        }
+        if (rewound) {
+          db.prepare(`UPDATE phase_runs SET result_json=json_set(result_json,'$.artifact.sceneSpacetimeBindings',json(?))
+            WHERE task_id=? AND phase='graph_spacetime_settlement'`).run(JSON.stringify(broken), id)
+        }
+      } finally { db.close() }
+      expect(await task()).toMatchObject({ canContinue: true, progress: { completed: 5, phase: "graph_governance_review" } })
+      const metrics = await h.container.getCurrentRuntime()!.readRuntimeMetrics(id, Date.now())
+      expect(metrics.metrics.find(item => item.metricId === "retrieval_rounds")?.current)
+        .toBe(checkpoint === "unexecuted probe" ? 0 : 1)
+      resumed = true
+      const restart = phases.length
+      await rpc("chapter.graphRevision.retry", { revisionTaskId, mode: "continue" })
+      await expect.poll(async () => (await task()).canContinue || (await task()).status === "completed", { timeout: 15000 }).toBe(true)
+      expect(await task()).toMatchObject({ graphSyncTaskId: id, status: "completed", progress: { completed: 8, total: 8 } })
+      expect(phases[restart]).toBe(invalidGraph ? "graph_governance" : rewound ? "graph_spacetime_settlement" : "graph_governance_review")
+      expect(phases.filter(p => p === "settings_extraction")).toHaveLength(1)
+      expect(phases.filter(p => p === "work_style_revision")).toHaveLength(1)
+      expect(errors.filter(receipt => receipt.includes("evidence_748"))).toHaveLength(2)
+      expect(errors.join("\n")).toContain("frontier settlement must contain every approved reference exactly once")
+      expect(phases.filter(phase => phase === "frontier_settlement")).toHaveLength(3)
+      expect(errors.join("\n")).toContain("Narrative scene 2 must cover source units")
+      expect(errors.join("\n")).toContain("already_executed")
+      expect(errors.join("\n")).toContain("system:retrieval-gap")
+      expect(errors.join("\n")).toContain("assess every application-executed verification probe")
+      expect(reviewInputs.at(-1)).toContain("local:station")
+      expect(coverage.map(indexes => indexes.length)).toEqual(coverage.map(() => units.length))
+      for (const indexes of coverage) expect(indexes).toEqual(units)
+      expect(publish).toHaveBeenCalledOnce()
+      const chapters = await rpc<{ publishPath: string }[]>("chapter.list")
+      expect(chapters).toHaveLength(1)
+      expect(readFileSync(join(workspaceRootRef, chapters[0]!.publishPath), "utf8")).toBe(manuscript)
+      const stored = new Database(file, { readonly: true })
+      try {
+        const probes = stored.prepare(`SELECT r.status, p.payload_json FROM verification_probe_executions p
+          JOIN phase_runs r ON p.phase_run_id=r.id WHERE p.task_id=?`).all(id) as { status: string; payload_json: string }[]
+        expect(probes).toHaveLength(checkpoint === "valid" ? 1 : 2)
+        const live = probes.filter(p => p.status === "completed")
+        expect(live).toHaveLength(1)
+        expect(JSON.parse(live[0]!.payload_json).execution).toMatchObject({ probeIndex: 0, returnedProposalRefs: ["local:station"] })
+        expect(stored.prepare("SELECT count(*) n FROM settlement_records WHERE scope_id=(SELECT scope_id FROM tasks WHERE id=?)").get(id)).toEqual({ n: 221 })
+        expect(stored.prepare("SELECT count(*) n FROM graph_revisions WHERE scope_id=(SELECT scope_id FROM tasks WHERE id=?)").get(id)).toEqual({ n: 1 })
+      } finally { stored.close() }
+    } finally {
+      publish.mockRestore()
+      await h.container.close()
+      await rm(h.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   }, 40000)
 
@@ -542,13 +726,21 @@ describe("graph revision task operations", () => {
       const revision = await call<{ revisionTaskId: string }>("chapter.startRevision", {
         chapterId: chapter.chapterId, baseSourceId: chapter.sourceId, heading: "第一章 Conflicting", body: `${chapter.body}\n\nNew content.`,
       })
+      const waitForConflict = async () => {
+        // Submission acknowledges preparation before the background job has
+        // finished. Wait for that job, then inspect this revision, not row 0.
+        expect(await harness.container.getCurrentRuntime()!.waitForActiveRevisionJobs({ timeoutMs: 15000 })).toBe(true)
+        const task = (await call<GraphRevisionTask[]>("chapter.graphRevision.list"))
+          .find(item => item.revisionTaskId === revision.revisionTaskId)
+        expect(task).toMatchObject({ canRetry: true, error: expect.stringContaining("conflicts with an existing file") })
+        return task
+      }
       await call("chapter.submitRevision", { ...revision, mode: "direct", forced: true })
-      await expect.poll(async () => (await call<GraphRevisionTask[]>("chapter.graphRevision.list"))[0]?.canRetry).toBe(true)
+      await waitForConflict()
       const committed = await call<{ sourceId: string }>("chapter.read", { chapterId: chapter.chapterId })
       expect(committed.sourceId).toBe(original.sourceId)
       await expect(call("chapter.graphRevision.retry", revision)).rejects.toThrow("conflicts with an existing file")
-      await expect.poll(async () => (await call<GraphRevisionTask[]>("chapter.graphRevision.list"))[0]?.canRetry).toBe(true)
-      const stopped = (await call<GraphRevisionTask[]>("chapter.graphRevision.list"))[0]
+      const stopped = await waitForConflict()
       expect(stopped).toMatchObject({ status: "interrupted", canCancel: false, blocksTurn: true })
       expect(stopped?.error).toContain("conflicts with an existing file")
       await harness.container.getCurrentRuntime()?.close()

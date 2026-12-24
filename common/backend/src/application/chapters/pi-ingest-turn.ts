@@ -29,6 +29,8 @@ export type PiIngestPhaseInput = Readonly<{
   systemPrompt: string
   phasePrompt: string
   validateSubmission?: (result: PhaseResultEnvelope) => void
+  /** Handled read-only requests stay within the native turn; only new reads hand off to the host. */
+  readReceipt?: (reads: PhaseResultEnvelope["requestedReads"]) => Readonly<Record<string, unknown>> | undefined
   skill?: IngestionSkillSession
   compaction?: Pick<AIModelPort, "compressContext"> & Readonly<{
     triggerRatio: number
@@ -268,6 +270,41 @@ async function persistRows(input: PiIngestPhaseInput, drafts: ModelContextMessag
   }))
 }
 
+// Legacy Pi messages have no originPhaseRunId. Retire only the invalidated
+// steps of this task; independent input rows and loaded skills remain usable.
+export function staleIngestExchangeIds(rows: readonly ModelContextMessage[], taskId: string, phases: ReadonlySet<AIPhase>): string[] {
+  return rows.flatMap(row => {
+    if (row.taskId !== taskId || !row.phase || !phases.has(row.phase) || !row.content) return []
+    if (row.kind === "phase_request") {
+      const delta = record(parseModelContextDelta(row.content)[0])
+      const fields = record(delta.input)
+      // Only retire dynamic control messages. Manuscripts, evidence, catalog,
+      // inherited rules, summaries and mixed legacy inputs are retained.
+      return delta.ingestPart === "control" && delta.phase && !fields.userInput && !fields.projectSettings
+        && !fields.userRequirements && !fields.readEvidence && !fields.presentationEvidence ? [row.messageId] : []
+    }
+    if (row.kind === "phase_instruction" && !isFold(row)) return [row.messageId]
+    if (row.kind !== "pi_message") return []
+    const message = nativeMessage(row)
+    if (message?.role === "toolResult" && message.toolName === "load_skill") return []
+    if (message?.role === "assistant" && message.content.some(block => block.type === "toolCall" && block.name === "load_skill")) return []
+    return [row.messageId]
+  })
+}
+
+// The static stage projection has an empty placeholder. Only the current
+// checkpoint's top-level results are authoritative, even when index 0 recurs.
+function projectProbeDelta(delta: Record<string, unknown>, historical: boolean): Record<string, unknown> {
+  const fields = { ...record(delta.input) }
+  const projection = record(fields.stageProjection)
+  if (historical) delete fields.verificationProbeExecutions
+  if (projection.verificationProbeExecutions !== undefined) {
+    const { verificationProbeExecutions: _placeholder, ...stable } = projection
+    fields.stageProjection = stable
+  }
+  return { ...delta, input: fields }
+}
+
 async function prepareIngestRows(input: PiIngestPhaseInput) {
   const { request } = input
   const source = request.input as TurnPhaseInput
@@ -306,12 +343,21 @@ async function prepareIngestRows(input: PiIngestPhaseInput) {
     sequence += replacements.length
     replaced.length = 0
   }
+  const review = request.phase === "graph_governance_review" || request.phase === "semantic_review"
+  if (review) {
+    for (const [index, row] of history.entries()) {
+      if (row.kind !== "phase_request" || !row.content?.includes('"verificationProbeExecutions"')) continue
+      const prior = record(parseModelContextDelta(row.content)[0])
+      if (prior.input) history[index] = { ...row, content: appender.formatDelta(projectProbeDelta(prior, true)) }
+    }
+  }
   const previous = history.flatMap(row => row.content === undefined ? [] : [{ ...row, content: row.content }])
-  const delta = record(appender.createDelta(request, deltaRequest(request, history), previous))
+  const rawDelta = record(appender.createDelta(request, deltaRequest(request, history), previous))
+  const delta = review ? projectProbeDelta(rawDelta, false) : rawDelta
   // Identical content from another task is not the bound body of this task.
   const appended = splitIngestDelta(delta, scope, body, !hasBody, batchTokens)
     .filter(draft => !deltaAlreadyVisible(history, draft.content!) || draft.content!.includes('"ingestPart":"body"')
-      || draft.content!.includes('"resurfacedReadIds"'))
+      || draft.content!.includes('"resurfacedReadIds"') || (review && draft.content!.includes('"verificationProbeExecutions"')))
   appended.push({ role: "user", kind: "phase_instruction", content: input.phasePrompt, ...scope })
   const rows = await persistRows(input, appended, sequence, replaced)
   return { history, rows, body }
@@ -532,6 +578,16 @@ function ingestContext(input: PiIngestPhaseInput, history: ModelContextMessage[]
 
 function parseIngestSubmission(value: unknown, phase: AIPhase): ReturnType<typeof modelPhaseResultSchema.parse> {
   const result = record(value)
+  // Some providers nest their search text in the descriptor. Normalize before
+  // the descriptor schema strips extra fields; explicit sibling queries win.
+  if (result.outcome === "request_read" && Array.isArray(result.requestedReads)) {
+    value = { ...result, requestedReads: result.requestedReads.map((entry: unknown) => {
+      const read = record(entry)
+      const query = record(read.verificationProbe).query
+      if (read.query !== undefined || query === undefined) return entry
+      return { ...read, query: typeof query === "string" ? { semanticTexts: [query.trim()] } : query }
+    }) }
+  }
   const artifact = record(result.artifact)
   const field = phase === "settings_extraction" ? "finalSelfReview" : undefined
   if (field !== undefined && typeof result[field] === "string"
@@ -548,7 +604,10 @@ function assembleIngestResult(value: unknown, request: PhaseRequestEnvelope): Ph
   const semantic = parseIngestSubmission(value, request.phase)
   const input = request.input as TurnPhaseInput
   const citedReadIds = semantic.citedReadIds.map((readId) => canonicalizeEvidenceReadId(readId, input.readEvidence ?? []))
-  const artifact = semantic.artifact === undefined ? undefined : parsePhaseArtifact(request.phase, semantic.artifact)
+  // A provisional object attached to a read is not a final submission, even
+  // when the query has no matches. Only a subsequent final call can advance.
+  const artifact = semantic.outcome === "request_read" || semantic.artifact === undefined
+    ? undefined : parsePhaseArtifact(request.phase, semantic.artifact)
   // authorReadRequests() rebuilds each ReadRequest from the model-facing subset.
   // A verification probe descriptor is part of that subset, so carry it back by
   // index; otherwise the host never executes a probe and the review gate fails.
@@ -570,7 +629,7 @@ function assembleIngestResult(value: unknown, request: PhaseRequestEnvelope): Ph
     citedReadIds,
     producedArtifactIds: [],
     decisionRecordIds: [],
-    unresolvedDependencies: semantic.unresolvedDependencies,
+    unresolvedDependencies: semantic.unresolvedDependencies.map(dependency => ({ ...dependency, dependencyId: randomUUID() })),
     reason: semantic.reason,
     selfReview: semantic.selfReview,
   })
@@ -637,6 +696,10 @@ export async function runPiIngestPhase(input: PiIngestPhaseInput): Promise<Phase
         try {
           const result = assembleIngestResult(args, input.request)
           input.validateSubmission?.(result)
+          if (result.requestedReads.length > 0) {
+            const receipt = input.readReceipt?.(result.requestedReads)
+            if (receipt) return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: {} }
+          }
           submitted = result
           return {
             content: [{ type: "text", text: JSON.stringify({ status: "accepted", phase: input.request.phase, outcome: result.outcome }) }],

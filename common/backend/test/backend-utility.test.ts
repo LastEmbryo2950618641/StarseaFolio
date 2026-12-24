@@ -272,7 +272,7 @@ describe("backend utility runtime", () => {
     const inventory = (listed.ok ? listed.data as { inventory: { path: string }[] } : undefined)?.inventory ?? []
     const skills = listWorkspaceSkills()
     expect(skills.map(({ id }) => id)).toEqual([
-      "user-to-synopsis", "synopsis-to-outline", "outline-to-draft", "draft-style-review", "work-metadata",
+      "user-to-synopsis", "synopsis-to-outline", "outline-to-draft", "setting-logic-review", "draft-style-review", "work-metadata",
     ])
     expect(inventory.filter(({ path }) => path === "技能" || path.startsWith("技能/"))).toEqual([
       { path: "技能", kind: "directory" },

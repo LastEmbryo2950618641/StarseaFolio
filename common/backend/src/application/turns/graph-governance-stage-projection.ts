@@ -61,16 +61,27 @@ export function buildGraphGovernanceReviewProjection(
   const structure = graphStructurePlanArtifactSchema.parse(requiredArtifact(input.artifacts, "graph_structure_plan"))
   const spacetime = graphSpacetimeSettlementArtifactSchema.parse(requiredArtifact(input.artifacts, "graph_spacetime_settlement"))
   const retrieval = graphRetrievalDesignArtifactSchema.parse(requiredArtifact(input.artifacts, "graph_retrieval_design"))
-  const uncoveredSourceUnitIndexes = expectedIndexes(input.sourceUnitCount).filter((sourceUnitIndex) => (
-    !retrieval.sourceSettlements.some((settlement) => (
-      settlement.sourceUnitIndex === sourceUnitIndex && settlement.graphRefs.length > 0
-    ))
-  ))
+  // The compact retrieval plan can omit mappings derived later from the settled
+  // scenes. Review the same return paths the host is about to stage. Explicit
+  // mappings stay intact and a unit without a real path remains uncovered.
+  const byUnit = new Map(retrieval.sourceSettlements.map(item => [item.sourceUnitIndex, item]))
+  if (input.sourceUnitCount > 0 && input.artifacts.graph_governance !== undefined) {
+    const candidate = graphGovernanceArtifactSchema.parse(input.artifacts.graph_governance)
+    for (const record of candidate.settlementRecords) {
+      if (record.sourceUnitIndex >= input.sourceUnitCount || !record.graphRefs.length || byUnit.get(record.sourceUnitIndex)?.graphRefs.length) continue
+      const graphRefs = record.graphRefs.map(({ targetKind, targetRef, mutationIndex }) => {
+        const proposalRef = mutationIndex === undefined ? undefined : structure.proposals[mutationIndex]?.proposalRef
+        return { targetKind, targetRef, ...(proposalRef === undefined ? {} : { proposalRef }) }
+      })
+      byUnit.set(record.sourceUnitIndex, { ...record, graphRefs })
+    }
+  }
+  const uncoveredSourceUnitIndexes = expectedIndexes(input.sourceUnitCount).filter(index => !byUnit.get(index)?.graphRefs.length)
   const sourceSettlementReferenceSets: Array<{ graphRefs: typeof retrieval.sourceSettlements[number]["graphRefs"] }> = []
   const referenceSetIndexes = new Map<string, number>()
   const sourceSettlementReasonSets: Array<{ reason: string }> = []
   const reasonSetIndexes = new Map<string, number>()
-  const sourceSettlements = retrieval.sourceSettlements.map((settlement) => {
+  const sourceSettlements = Array.from(byUnit.values(), (settlement) => {
     const key = JSON.stringify(settlement.graphRefs)
     let graphRefSetIndex = referenceSetIndexes.get(key)
     if (graphRefSetIndex === undefined) {

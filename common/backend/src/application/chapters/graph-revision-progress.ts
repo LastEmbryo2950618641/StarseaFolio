@@ -1,12 +1,16 @@
 import { CHAPTER_INGESTION_STAGES, type GraphRevisionTask } from "@starseafolio/contracts"
 
 export function graphRevisionProgress(
-  runs: readonly { phase: string; status: string; attempt: number }[],
+  runs: readonly { phase: string; status: string; attempt: number; awaitingReads?: boolean | number }[],
   completed: boolean,
 ): GraphRevisionTask["progress"] {
   const latest = new Map<string, { phase: string; status: string; attempt: number }>()
   for (const run of runs) {
-    if ((latest.get(run.phase)?.attempt ?? 0) <= run.attempt) latest.set(run.phase, run)
+    if (run.status === "superseded") continue
+    if ((latest.get(run.phase)?.attempt ?? 0) <= run.attempt) {
+      // The exchange completed, not the stage. A later final submission replaces it.
+      latest.set(run.phase, run.awaitingReads && run.status === "completed" ? { ...run, status: "pending" } : run)
+    }
   }
   const phases = CHAPTER_INGESTION_STAGES.flatMap((stage) => {
     const stageRuns = stage.phases.flatMap((phase) => {

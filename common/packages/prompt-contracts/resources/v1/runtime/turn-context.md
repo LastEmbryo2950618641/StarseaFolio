@@ -8,6 +8,26 @@
 读取原文参数 {"operation":"read","messageId":"搜索结果的消息 ID"}。翻页时在查询中传结果给出的 nextOffset 作为 offset。
 会话存档只是历史聊天资料，以用户当前要求为准；查询时不能把历史讨论当成已发生的世界事实。
 
+## ingest-graph-refs
+
+图引用只能使用本次已读取的 node/link 的 ownerId 或本次候选已声明的 local: 引用。不要使用 node:名称、证据编号、文件路径代替图引用。证据引用使用 readId。缺少节点时先用 request_read 补读，或在允许新建时显式声明新节点。
+
+## ingest-scene-coverage
+
+本章确认稿按空行划分，共 {{count}} 个原文单元（包含单独成段的标题），零基索引 {{indexes}}。每个正文场景的 sourceUnitIndexes 都要逐项列出真实覆盖的编号；数组是单个编号列表，不是起止区间。所有场景合起来每个编号恰好出现一次。场景按 dependency_audit 的清单结算，旧候选的绑定仅供核对，不能沿用遗漏或重复的编号。
+
+## ingest-probe-plan
+
+当前候选还没有实际执行的查询回执，历史候选的结果不适用。请用 outcome=request_read 提交真实验证查询。requestedReads 每项的 query 与 verificationProbe 是同级字段：query 指定检索词或锚点，verificationProbe 指定 purpose、sceneBindingIndexes 和 mutationSpacetimeSettlementIndexes。不能代替宿主填写查询结果。
+
+## ingest-probe-results
+
+最新控制消息中的 input.verificationProbeExecutions 是当前候选的真实查询回执，已执行的 probeIndex：{{indexes}}。只依据这批回执、命中引用与已读证据逐项提交 verificationProbeAssessments（每个索引恰好一次）。证据不足可评为 uncertain 或 fail；不要把旧投影的空数组当成未执行，不要重复申请已完成的查询。
+
+## ingest-read-limit
+
+选择性补读额度已用完。未执行的请求是检索缺口，不是查询结果。请依据已读事实和真实回执提交完整阶段产物；保留不确定性，不得虚构证据、查询或通过结论。
+
 ## fold-notice
 
 以下区间已压缩。需要核对正文或设定时按需 request_read，有会话存档入口时可查询作者原话。勿仅因压缩而反复回读旧章。

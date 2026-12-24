@@ -19,10 +19,13 @@ import {
 } from "@starseafolio/contracts"
 import { defaultProjectSettings, defaultTurnExecutionProfile } from "@starseafolio/config"
 import {
+  assertCommitReviewCoversTemporalClaims,
+  assertFrontierSettlementCoversReview,
   assertGraphGovernanceReferenceContract,
   assertGraphSpacetimeSettlementCoverage,
   assertPhaseReferenceContract,
   assertSpacetimeGovernanceCoverage,
+  assertTemporalClaimCoverage,
   assertSemanticReviewCoversGovernance,
   chapterNamingArtifactSchema,
   dependencyAuditArtifactSchema,
@@ -115,7 +118,7 @@ import type {
   WorkspaceCatalogSnapshotRepository,
 } from "../retrieval/index.js"
 import { buildSourceUnitExactKeys } from "../retrieval/index.js"
-import { createRetrievalGaps, mergeRetrievalGaps } from "./retrieval-gap.js"
+import { createRetrievalGaps, isExecutedReadBatch, mergeRetrievalGaps } from "./retrieval-gap.js"
 import { VerificationProbeCoordinator, type ReadExecutionRecord } from "./verification-probe-coordinator.js"
 import {
   buildContextBudgetContent,
@@ -129,7 +132,7 @@ import {
   foldContextMessages,
   mergeEvidenceVersions,
 } from "../context/index.js"
-import { IngestContextPause, runPiIngestPhase } from "../chapters/pi-ingest-turn.js"
+import { IngestContextPause, runPiIngestPhase, staleIngestExchangeIds } from "../chapters/pi-ingest-turn.js"
 import {
   assessGraphStructureCapacity,
   findGraphCapacityViolations,
@@ -794,6 +797,7 @@ export class TurnOrchestrator {
       visibleEvidence: state.visibleEvidence,
       retrievalGaps: state.retrievalGaps,
       verificationProbeCheckpoints: state.verificationProbeCheckpoints,
+      resumedReads: state.resumedReads,
       catalogSnapshot: state.catalogSnapshot,
       modelContextChainId: state.modelContextChainId,
       budget: state.budget,
@@ -912,6 +916,7 @@ export class TurnOrchestrator {
       visibleEvidence: state.visibleEvidence,
       retrievalGaps: state.retrievalGaps,
       verificationProbeCheckpoints: state.verificationProbeCheckpoints,
+      resumedReads: state.resumedReads,
       catalogSnapshot: state.catalogSnapshot,
       modelContextChainId: state.modelContextChainId,
       budget: state.budget,
@@ -1017,9 +1022,10 @@ export class TurnOrchestrator {
   ): Promise<WorldEvolutionExecutionResult> {
     let phase: AIPhase = "settings_extraction"
     try {
-      await this.runSettingsExtraction(input, state)
+      // Once graph work has started these two side effects have already finished.
+      if (state.startPhaseIndex <= adaptiveRevisionExecutionPhases.indexOf(phase)) await this.runSettingsExtraction(input, state)
       phase = "work_style_revision"
-      await this.runWorkStyleRevision(input, state)
+      if (state.startPhaseIndex <= adaptiveRevisionExecutionPhases.indexOf(phase)) await this.runWorkStyleRevision(input, state)
     } catch (error) {
       if (!(error instanceof IngestContextPause)) {
         await this.dependencies.commit.resetPending(state.scopeId).catch(() => undefined)
@@ -1055,6 +1061,7 @@ export class TurnOrchestrator {
         visibleEvidence: state.visibleEvidence,
         retrievalGaps: state.retrievalGaps,
         verificationProbeCheckpoints: state.verificationProbeCheckpoints,
+        resumedReads: state.resumedReads,
         catalogSnapshot: state.catalogSnapshot,
         modelContextChainId: state.modelContextChainId,
         budget: state.budget,
@@ -1094,11 +1101,13 @@ export class TurnOrchestrator {
 
       if (decision.mode === "full_governance") {
         delete state.artifacts.graph_governance
-        return await (this.continueExecution({ ...input, adaptiveGraphGovernance: false }, {
+        // continueExecution owns downstream errors. Do not catch them again as
+        // routing failures, overwrite the failed phase or reset pending work.
+        return this.continueExecution({ ...input, adaptiveGraphGovernance: false }, {
           ...state,
-          startPhaseIndex: 0,
+          startPhaseIndex: revisionExecutionPhases.indexOf("interpret"),
           adaptiveGraphGovernance: false,
-        }) as Promise<WorldEvolutionExecutionResult>)
+        }) as Promise<WorldEvolutionExecutionResult>
       }
 
       if (decision.mode === "compact_governance" && decision.artifact !== undefined) {
@@ -1114,11 +1123,11 @@ export class TurnOrchestrator {
         // Skip the already-completed graph_governance candidate and continue from dependency_audit.
         const compactPhases = executionPhasesFor("revision", true)
         const dependencyAuditIndex = compactPhases.indexOf("dependency_audit")
-        return await (this.continueExecution({ ...input, adaptiveGraphGovernance: "compact" }, {
+        return this.continueExecution({ ...input, adaptiveGraphGovernance: "compact" }, {
           ...state,
           startPhaseIndex: dependencyAuditIndex >= 0 ? dependencyAuditIndex : 3,
           adaptiveGraphGovernance: "compact",
-        }) as Promise<WorldEvolutionExecutionResult>)
+        }) as Promise<WorldEvolutionExecutionResult>
       }
 
       if (decision.mode === "no_change") {
@@ -1438,9 +1447,15 @@ export class TurnOrchestrator {
       phaseAttempts.set(run.phase, Math.max(phaseAttempts.get(run.phase) ?? 0, run.attempt))
     }
 
+    // A Pi request_read is a completed tool exchange, never a phase artifact.
+    // Parsing its absent artifact on resume used to invalidate the very probes
+    // that should have been restored, and replay already completed reads.
+    const nativeIngest = workflow === "revision" && this.dependencies.model.authorModel !== undefined
+    const isPhaseResult = (run: (typeof effectiveRuns)[number]) => run.status === "completed" && run.result !== undefined
+      && !(nativeIngest && isRecord(run.result) && run.result.outcome === "request_read")
     const latestCompletedRunByPhase = new Map<AIPhase, (typeof effectiveRuns)[number]>()
     for (const run of effectiveRuns) {
-      if (run.status === "completed" && run.result !== undefined) latestCompletedRunByPhase.set(run.phase, run)
+      if (isPhaseResult(run)) latestCompletedRunByPhase.set(run.phase, run)
     }
     let invalidStoredArtifact: {
       run: (typeof effectiveRuns)[number]
@@ -1452,7 +1467,13 @@ export class TurnOrchestrator {
       if (run?.result === undefined) continue
       try {
         const result = phaseResultEnvelopeSchema.parse(run.result)
-        parsePhaseArtifact(run.phase, result.artifact)
+        const artifact = parsePhaseArtifact(run.phase, result.artifact)
+        // Existing Pi checkpoints may predate the reference gate. Validate the
+        // earliest invalid producer, not only the later settlement that copied it.
+        if (nativeIngest && (phase === "graph_governance" || phase === "dependency_audit" || phase === "graph_structure_plan")) {
+          const entry = storedRunInputs.find(item => item.run === run)!
+          assertIngestGraphContract(phase, artifact, entry.input)
+        }
       } catch (error) {
         invalidStoredArtifact = { run, phaseIndex: executionPhases.indexOf(run.phase), error }
         break
@@ -1498,7 +1519,7 @@ export class TurnOrchestrator {
     const restorableCompletedRunByPhase = new Map<AIPhase, (typeof effectiveRuns)[number]>()
     for (const run of effectiveRuns) {
       phaseRuns.set(run.phase, run.phaseRunId)
-      if (run.status === "completed" && run.result !== undefined) restorableCompletedRunByPhase.set(run.phase, run)
+      if (isPhaseResult(run)) restorableCompletedRunByPhase.set(run.phase, run)
     }
     for (const run of restorableCompletedRunByPhase.values()) {
       if (run.result === undefined) continue
@@ -1509,11 +1530,15 @@ export class TurnOrchestrator {
     // Compact revisions project downstream stages from the original model candidate.
     // Reassembly can replace this candidate with a settled graph that omits local refs.
     const compactCandidate = input.adaptiveGraphGovernance === "compact" ? artifacts.graph_governance : undefined
-    const structureRun = effectiveRuns.find((run) => run.phase === "graph_structure_plan" && run.status === "completed" && run.result !== undefined)
+    const structureRun = restorableCompletedRunByPhase.get("graph_structure_plan")
     if (structureRun?.result !== undefined) {
       const structureResult = phaseResultEnvelopeSchema.parse(structureRun.result)
+      // A mechanical capacity check never changed the live proposal. Replaying
+      // it as a rewrite appends a fictitious decision and changes the probe plan.
       const rewrites = effectiveRuns
-        .filter((run) => run.phase === "graph_capacity_rewrite" && run.status === "completed" && run.result !== undefined)
+        .filter((run) => run.phase === "graph_capacity_rewrite" && isPhaseResult(run))
+        .filter(run => !(isRecord(run.request) && isRecord(run.request.input)
+          && run.request.input.mechanicalRevisionPhase === "graph_capacity_rewrite"))
         .map((run) => graphCapacityRewriteArtifactSchema.parse(phaseResultEnvelopeSchema.parse(run.result).artifact))
       artifacts.graph_structure_plan = replayGraphCapacityRewrites(
         graphStructurePlanArtifactSchema.parse(structureResult.artifact),
@@ -1657,7 +1682,7 @@ export class TurnOrchestrator {
           artifacts.graph_spacetime_settlement,
           spacetimeEntry.input.sourceUnitIds.length,
         )
-        assertRestoredGraphReferences("graph_spacetime_settlement", artifacts.graph_spacetime_settlement, spacetimeEntry.input)
+        assertPhaseGraphReferences("graph_spacetime_settlement", artifacts.graph_spacetime_settlement, spacetimeEntry.input)
       } catch (error) {
         invalidSpacetimeError = error
       }
@@ -1711,7 +1736,7 @@ export class TurnOrchestrator {
       if (retrievalEntry === undefined) throw new Error("The stored graph retrieval design has no recoverable entry input")
       let invalidRetrievalError: unknown
       try {
-        assertRestoredGraphReferences("graph_retrieval_design", artifacts.graph_retrieval_design, retrievalEntry.input)
+        assertPhaseGraphReferences("graph_retrieval_design", artifacts.graph_retrieval_design, retrievalEntry.input)
       } catch (error) {
         invalidRetrievalError = error
       }
@@ -1876,6 +1901,18 @@ export class TurnOrchestrator {
     const verificationProbeCheckpoints = (await this.dependencies.persistence.listVerificationProbeCheckpoints(input.taskId))
       .filter((checkpoint) => !invalidatedPhaseRunIds.has(checkpoint.phaseRunId))
     const restoredContext = restoreVerificationProbeContext(restoredPhaseEntryContext, verificationProbeCheckpoints)
+    const resumePhase = executionPhases[startPhaseIndex]
+    if (nativeIngest && (invalidatedPhaseRunIds.size > 0 || mode === "retry_phase")) {
+      const obsolete = new Set(executionPhases.slice(startPhaseIndex))
+      const rows = await this.dependencies.persistence.listModelContextMessages(modelContextChain.chainId)
+      const ids = staleIngestExchangeIds(rows, input.taskId, obsolete)
+      if (ids.length) await this.dependencies.persistence.hideModelContextMessages(modelContextChain.chainId, ids, nowMs)
+    }
+    // Attempt numbers are append-only, including old failures and superseded
+    // runs. Only executed, active read batches consume the current phase quota.
+    const executedReadIds = new Set(restoredContext.readLedger.requestedReadIds)
+    const resumedReadRounds = !nativeIngest ? 0 : effectiveRuns.filter(run => run.phase === resumePhase
+      && run.status === "completed" && isExecutedReadBatch(run.result, executedReadIds)).length
     const restoredProbeEvidence = verificationProbeCheckpoints.flatMap((checkpoint) => checkpoint.evidence)
     const restoredReadEvidence = uniqueTurnReadEvidence([
       ...storedRunInputs
@@ -1929,6 +1966,7 @@ export class TurnOrchestrator {
         cacheMisses: 0,
       },
       startPhaseIndex,
+      ...(resumePhase && resumedReadRounds ? { resumedReads: { phase: resumePhase, rounds: resumedReadRounds } } : {}),
       queryDraftAuditRounds: restoredQueryDraftAuditRounds,
       ...(isAdaptiveRevisionMode(input.adaptiveGraphGovernance)
         ? { adaptiveGraphGovernance: input.adaptiveGraphGovernance }
@@ -1938,9 +1976,9 @@ export class TurnOrchestrator {
       ...(hooks?.signal === undefined ? {} : { signal: hooks.signal }),
     }
     // Retrying the routing phase must take the same decision path as a fresh revision.
-    if (workflow === "revision" && input.adaptiveGraphGovernance === true
+    if (workflow === "revision" && isAdaptiveRevisionMode(input.adaptiveGraphGovernance)
       && startPhaseIndex <= executionPhases.indexOf("graph_governance")) {
-      return this.executeAdaptiveRevisionGraphGovernance(resumedInput, resumedState)
+      return this.executeAdaptiveRevisionGraphGovernance({ ...resumedInput, adaptiveGraphGovernance: true }, resumedState)
     }
     return this.continueExecution(resumedInput, resumedState)
   }
@@ -2243,6 +2281,7 @@ export class TurnOrchestrator {
           visibleEvidence,
           retrievalGaps,
           verificationProbeCheckpoints: state.verificationProbeCheckpoints,
+          resumedReads: state.resumedReads,
           catalogSnapshot: state.catalogSnapshot,
           modelContextChainId: state.modelContextChainId,
           budget: state.budget,
@@ -3084,6 +3123,14 @@ export class TurnOrchestrator {
   private async executePhase(input: ExecutePhaseInput): Promise<ExecutePhaseResult> {
     throwIfExecutionCancelled(input.signal)
     const isIngestion = input.input.workflow === "revision"
+    const ingestBinding = isIngestion ? this.dependencies.model.authorModel : undefined
+    const probeReview = input.phase === "semantic_review" || input.phase === "graph_governance_review"
+    const maxReadRounds = input.input.maxRetrievalRounds ?? input.input.projectSettings?.execution.maxRetrievalRounds
+      ?? defaultProjectSettings.execution.maxRetrievalRounds
+    const priorRounds = input.resumedReads?.phase === input.phase ? input.resumedReads.rounds : 0
+    // Older versions allowed general reads to spend the final verification slot.
+    let readRounds = probeReview && !input.verificationProbeCheckpoints.length
+      ? Math.min(priorRounds, Math.max(0, maxReadRounds - 1)) : priorRounds
     const isQuery = input.input.workflow === "query"
     const ingestion = isIngestion ? await prepareIngestionPhase(this.dependencies.prompts, input.phase) : undefined
     const basePrompt = ingestion?.prompt ?? await this.dependencies.prompts.loadPhase(input.phase)
@@ -3128,6 +3175,16 @@ export class TurnOrchestrator {
     const currentVerificationProbeCheckpoints = [...input.verificationProbeCheckpoints]
     let currentVerificationProbeExecutions: VerificationProbeExecution[] = currentVerificationProbeCheckpoints
       .map((checkpoint) => checkpoint.execution)
+    const pendingReads = (reads: PhaseResultEnvelope["requestedReads"]) => {
+      const plans = new Set(currentVerificationProbeCheckpoints.map(checkpoint => checkpoint.planDigest))
+      return reads.filter(read => {
+        if (!probeReview || !read.verificationProbe) return true
+        const plan = this.verificationProbes.planDigest(read, input.artifacts.graph_governance)
+        if (plans.has(plan)) return false
+        plans.add(plan)
+        return true
+      })
+    }
     let resurfacedReadIds: string[] = []
     const alreadyResurfacedReadIds = new Set<string>()
     const inheritedRetrievalGapCount = currentRetrievalGaps.length
@@ -3374,7 +3431,6 @@ export class TurnOrchestrator {
         }
         const compaction = { triggerRatio, targetRatio,
           ...(lastRequestInputTokens === undefined ? {} : { lastRequestInputTokens }) }
-        const ingestBinding = isIngestion ? this.dependencies.model.authorModel : undefined
         if (ingestBinding !== undefined) {
           const [ingestRules, ingestShared] = await Promise.all([
             this.dependencies.prompts.loadTurnSystemRules({ workflow: "revision" }),
@@ -3383,6 +3439,34 @@ export class TurnOrchestrator {
           execution = await runPiIngestPhase({
             binding: ingestBinding,
             request,
+            readReceipt: reads => {
+              const pending = pendingReads(reads)
+              const executions = currentVerificationProbeExecutions
+              if (!pending.length) {
+                return { status: "already_executed", verificationProbeExecutions: executions,
+                  message: "本次查询已经执行，无需重读。请按回执中的 probeIndex 逐项评估并提交完整审核结果。" }
+              }
+              if (pending.some(read => read.query.conversationArchive)) {
+                throw new Error("入库补读不支持会话存档，请使用本书可用的查询来源。")
+              }
+              const maxRequests = input.input.projectSettings?.retrieval.maxRequestsPerRound
+              if (maxRequests !== undefined && pending.length > maxRequests) {
+                throw new Error(`本次最多可执行 ${maxRequests} 个新查询，请拆分请求。`)
+              }
+              // The mandatory verification must have a real execution. Do not let
+              // optional reads use up the last available round before that.
+              if (probeReview && !executions.length && readRounds + 1 >= maxReadRounds
+                && !pending.some(read => read.verificationProbe)) {
+                return { status: "probe_required", message: "请在本批 requestedReads 中包含至少一个 verificationProbe，供宿主真实执行。" }
+              }
+              if (readRounds < maxReadRounds) return undefined
+              const gaps = createRetrievalGaps(pending)
+              currentRetrievalGaps = mergeRetrievalGaps(currentRetrievalGaps, gaps)
+              this.log("debug", "retrieval.gaps.recorded", { taskId: currentContext.taskId, phase: input.phase,
+                phaseRunId: currentPhaseRunId, typeId: "system:retrieval-gap", reason: "read_limit", gapCount: gaps.length })
+              return { status: "retrieval_limit", retrievalGaps: gaps, verificationProbeExecutions: executions,
+                message: renderRuntimePrompt("turn-context", "ingest-read-limit", {}, undefined, true) }
+            },
             validateSubmission: result => {
               // Keep correctable host validation inside the tool exchange. The
               // normal postcondition checks still guard the actual transaction.
@@ -3391,12 +3475,10 @@ export class TurnOrchestrator {
               if (!result.requestedReads.length) {
                 const artifact = this.parseAndValidatePhaseArtifact(input.phase, result.artifact, currentContext.taskId,
                   currentPhaseRunId, input.sourceUnitIds.length)
-                // Keep the probe gate inside the tool exchange: a missing or
-                // mismatched assessment is correctable by the model, not a reason
-                // to terminate the ingestion after the exchange has already ended.
-                if (input.phase === "semantic_review" || input.phase === "graph_governance_review") {
-                  this.verificationProbes.assertAssessments(artifact, currentVerificationProbeExecutions)
-                }
+                // Apply the same coverage and reference contracts used on resume
+                // and at commit while the model can still correct the call.
+                assertIngestGraphContract(input.phase, artifact, phaseInput)
+                if (probeReview) this.verificationProbes.assertAssessments(artifact, currentVerificationProbeExecutions)
               }
             },
             compaction: { ...compaction, onCompacted: saveCompaction, ...(this.dependencies.model.compressContext === undefined ? {} : {
@@ -3408,7 +3490,11 @@ export class TurnOrchestrator {
               ingestShared.text,
               "系统提示和工具在整次入库中保持不变。每一步只根据新追加的材料和当前步骤说明工作。需要详细方法时调用 load_skill。本步完成后必须调用 submit_phase_result 提交结果；需要补读时 outcome 使用 request_read。",
             ].join("\n\n"),
-            phasePrompt: `当前步骤：${input.phase}\n\n${prompt.text}`,
+            phasePrompt: [
+              `当前步骤：${input.phase}\n\n${prompt.text}`,
+              ingestGraphInstructions(input.phase, phaseInput),
+              ...(readRounds >= maxReadRounds ? [renderRuntimePrompt("turn-context", "ingest-read-limit", {}, undefined, true)] : []),
+            ].filter(Boolean).join("\n\n"),
             ...(ingestion?.skill === undefined ? {} : { skill: ingestion.skill }),
             persist: (messages, replaceMessageIds) => this.dependencies.persistence.appendModelContextMessages({
               chainId: input.modelContextChainId,
@@ -3590,15 +3676,7 @@ export class TurnOrchestrator {
         }
       }
 
-      const completedProbePlans = new Set(currentVerificationProbeCheckpoints.map((checkpoint) => checkpoint.planDigest))
-      const plannedInThisResponse = new Set<string>()
-      const requestedReads = effectiveRequestedReads.filter((read) => {
-        if ((input.phase !== "semantic_review" && input.phase !== "graph_governance_review") || read.verificationProbe === undefined) return true
-        const planDigest = this.verificationProbes.planDigest(read, input.artifacts.graph_governance)
-        if (completedProbePlans.has(planDigest) || plannedInThisResponse.has(planDigest)) return false
-        plannedInThisResponse.add(planDigest)
-        return true
-      })
+      const requestedReads = pendingReads(effectiveRequestedReads)
       const skippedProbeCount = effectiveRequestedReads.length - requestedReads.length
       if (skippedProbeCount > 0) {
         this.log("debug", "verification_probe.completed_plan_skipped", {
@@ -3619,7 +3697,9 @@ export class TurnOrchestrator {
         requestCount: requestedReads.length,
       })
 
-      if (attempt >= (input.input.maxRetrievalRounds ?? input.input.projectSettings?.execution.maxRetrievalRounds ?? defaultProjectSettings.execution.maxRetrievalRounds)) {
+      // Native ingestion resolves duplicates and quota gaps as tool receipts
+      // before accepting a hand-off. Legacy adapters retain their own policy.
+      if (!ingestBinding && attempt >= maxReadRounds) {
         const exhaustedVerificationProbes = requestedReads.filter((request) => request.verificationProbe !== undefined)
         this.log("warn", "phase.reads.exhausted", {
           taskId: currentContext.taskId,
@@ -3740,6 +3820,7 @@ export class TurnOrchestrator {
           })
         },
       )
+      if (ingestBinding && readResult.readExecutions.length > 0) readRounds += 1
       currentContext = readResult.context
       currentEvidence = reconcileCurrentGraphEvidence(
         [...currentEvidence, ...readResult.evidence],
@@ -5297,15 +5378,7 @@ export class TurnOrchestrator {
     const approvedAffectedFrontierRefs = mode === "full" || mode === "compact"
       ? semanticReviewArtifactSchema.parse(artifacts.semantic_review).approvedAffectedFrontierRefs
       : []
-    for (const state of readPriorFrontierStates(readEvidence, approvedAffectedFrontierRefs)) {
-      for (const reference of [
-        state.frontierAnchorRef,
-        ...state.lastSceneAnchorRefs,
-        ...state.lastTimeAnchorRefs,
-        ...state.lastLocationAnchorRefs,
-        ...state.correspondenceRefs,
-      ]) readableGraphIds.add(reference)
-    }
+    includePriorFrontierAnchors(readableGraphIds, readEvidence, approvedAffectedFrontierRefs)
     assertGraphGovernanceReferenceContract(
       governance,
       readableGraphIds,
@@ -5760,6 +5833,7 @@ type ExecutePhaseInput = Readonly<{
   phase: AIPhase
   phaseRunId: string
   attempt: number
+  resumedReads?: { phase: AIPhase; rounds: number } | undefined
   phaseRunIds: string[]
   context: TurnContext
   artifacts: Partial<Record<AIPhase, unknown>>
@@ -5802,6 +5876,7 @@ type TurnExecutionState = {
   budgetWindowUsage: PhaseUsage
   budget: ModelCallBudget
   startPhaseIndex: number
+  resumedReads?: ExecutePhaseInput["resumedReads"]
   adaptiveGraphGovernance?: boolean | "compact"
   compactCapacityRewritten?: boolean
   graphCapacityFeedback?: GraphCapacityFeedback
@@ -6825,8 +6900,50 @@ function queryReviewDecision(
   }
 }
 
-function assertRestoredGraphReferences(
-  phase: "graph_spacetime_settlement" | "graph_retrieval_design",
+function ingestGraphInstructions(phase: AIPhase, input: TurnPhaseInput): string {
+  if (phase === "graph_governance_review" || phase === "semantic_review") {
+    const indexes = input.verificationProbeExecutions?.map(item => item.probeIndex) ?? []
+    return renderRuntimePrompt("turn-context", indexes.length ? "ingest-probe-results" : "ingest-probe-plan",
+      { indexes: indexes.join(", ") }, undefined, true)
+  }
+  if (phase !== "graph_governance" && phase !== "dependency_audit" && phase !== "graph_structure_plan"
+    && phase !== "graph_spacetime_settlement" && phase !== "graph_retrieval_design" && phase !== "frontier_settlement") return ""
+  const refs = renderRuntimePrompt("turn-context", "ingest-graph-refs", {}, undefined, true)
+  const count = input.sourceUnitIds.length
+  if (!count || (phase !== "graph_governance" && phase !== "graph_spacetime_settlement" && phase !== "dependency_audit")) return refs
+  return [refs, renderRuntimePrompt("turn-context", "ingest-scene-coverage", { count, indexes: `0..${count - 1}` }, undefined, true)].join("\n")
+}
+
+function assertIngestGraphContract(phase: AIPhase, artifact: unknown, requestInput: TurnPhaseInput): void {
+  const upstream = requestInput.validationArtifacts ?? requestInput.artifacts
+  if (phase === "dependency_audit" && requestInput.sourceUnitIds.length) {
+    // A later settlement cannot correct an empty or non-indexable inventory.
+    const scenes = dependencyAuditArtifactSchema.parse(artifact).sceneContinuity
+    if (!scenes.length || scenes.length > requestInput.sourceUnitIds.length || scenes.some((scene, i) => scene.sceneIndex !== i)) {
+      throw new Error(`sceneContinuity 须按原文顺序列出 1 至 ${requestInput.sourceUnitIds.length} 个场景，sceneIndex 从 0 起逐个递增。`)
+    }
+  }
+  if (phase === "graph_spacetime_settlement") {
+    assertGraphSpacetimeSettlementCoverage(upstream.dependency_audit, upstream.graph_structure_plan, artifact, requestInput.sourceUnitIds.length)
+  }
+  if (phase === "graph_governance_review") {
+    assertTemporalClaimCoverage(upstream.dependency_audit, upstream.graph_spacetime_settlement, artifact)
+  }
+  if (phase === "frontier_settlement") {
+    assertFrontierSettlementCoversReview(upstream.semantic_review, artifact, upstream.graph_governance, requestInput.stageProjection)
+  }
+  if (phase === "commit_review" && upstream.graph_governance_review !== undefined) {
+    assertCommitReviewCoversTemporalClaims(upstream.graph_governance_review, artifact)
+  }
+  if (phase === "graph_governance" || phase === "dependency_audit" || phase === "graph_structure_plan"
+    || phase === "graph_spacetime_settlement" || phase === "graph_retrieval_design" || phase === "graph_governance_review"
+    || phase === "frontier_settlement" || phase === "commit_review") {
+    assertPhaseGraphReferences(phase, artifact, requestInput)
+  }
+}
+
+function assertPhaseGraphReferences(
+  phase: AIPhase,
   artifact: unknown,
   requestInput: TurnPhaseInput,
 ): void {
@@ -6843,12 +6960,26 @@ function assertRestoredGraphReferences(
   ].flatMap((mutation) => (
     mutation.operation === "create_node" || mutation.operation === "create_link" ? [mutation.ref] : []
   )))
+  const readableGraphIds = graphOwnerIdsFromEvidence(requestInput.readEvidence)
+  // The final writer also permits historical anchors from the affected
+  // frontier's actual read record, never arbitrary IDs from model output.
+  if (phase === "frontier_settlement" && governance) {
+    const approved = semanticReviewArtifactSchema.parse(visible.semantic_review).approvedAffectedFrontierRefs
+    includePriorFrontierAnchors(readableGraphIds, requestInput.readEvidence, approved)
+  }
   assertPhaseReferenceContract(phase, artifact, {
-    readableGraphIds: graphOwnerIdsFromEvidence(requestInput.readEvidence),
+    readableGraphIds,
     readableEvidenceIds: new Set(requestInput.readEvidence.map((evidence) => evidence.readId)),
     readableWorkspacePaths: new Set(),
     declaredLocalGraphRefs: localRefs,
   })
+}
+
+function includePriorFrontierAnchors(ids: Set<string>, evidence: readonly TurnReadEvidence[], approved: readonly string[]): void {
+  for (const state of readPriorFrontierStates(evidence, approved)) {
+    for (const ref of [state.frontierAnchorRef, ...state.lastSceneAnchorRefs, ...state.lastTimeAnchorRefs,
+      ...state.lastLocationAnchorRefs, ...state.correspondenceRefs]) ids.add(ref)
+  }
 }
 
 function graphOwnerIdsFromEvidence(evidence: readonly TurnReadEvidence[]): Set<string> {

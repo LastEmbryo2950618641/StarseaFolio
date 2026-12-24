@@ -90,7 +90,7 @@ import { createDefaultWebResearchPort } from "../infrastructure/web-research/ind
 import { buildTurnMonitorPhases } from "../application/chapters/turn-handoff.js"
 import type { ChapterFileToolsPort } from "../application/chapters/chapter-file-tools-port.js"
 import { createOpenCodeChapterFileTools } from "../infrastructure/filesystem/opencode-chapter-file-tools.js"
-import type { Kysely } from "kysely"
+import { sql, type Kysely } from "kysely"
 import type { ProjectDatabase } from "../infrastructure/sqlite/database-types.js"
 import { SqliteCreativeSetupRepository } from "../infrastructure/sqlite/repositories/sqlite-creative-setup-repository.js"
 import { volumePlanningMarkdownHasContent } from "../application/chapters/volume-planning-gate.js"
@@ -274,7 +274,8 @@ export class ProjectRuntime {
       .where("tasks.id", "in", [...rows.map((row) => row.id), ...syncIds]).execute()
     const byId = new Map(taskRows.map((task) => [task.id, task]))
     const runs = syncIds.length === 0 ? [] : await this.database.selectFrom("phase_runs")
-      .select(["task_id", "phase", "status", "attempt"])
+      .select(["task_id", "phase", "status", "attempt",
+        sql<number>`CASE WHEN status = 'completed' AND json_extract(result_json, '$.outcome') = 'request_read' THEN 1 ELSE 0 END`.as("awaitingReads")])
       .where("project_id", "=", this.projectId).where("task_id", "in", syncIds)
       .orderBy("started_at", "asc").execute()
     return rows.map((revision): GraphRevisionTask => {

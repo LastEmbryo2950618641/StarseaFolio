@@ -17,6 +17,7 @@ import {
 
 import {
   digest,
+  isExecutedReadBatch,
   type CreateTurnContextRecord,
   type DecisionRecord,
   type EnsureModelContextChainInput,
@@ -478,7 +479,8 @@ export class SqliteTurnPersistence implements TurnPersistencePort {
         "最近一次已完成模型请求由提供方返回的真实输入 Token；分母为当前模型配置的上下文窗口。请求完成前显示不可用。本地估算仅用于请求前压缩判断。",
       ),
       readOnlyMetric("context_limit", "模型上下文上限", "context_window", "tokens", modelWindow, null, modelWindow, "fixed", "模型配置声明的固定上下文容量，不能通过任务重置改变。"),
-      readOnlyMetric("retrieval_rounds", "当前阶段检索轮次", "phase", "count", await countCurrentRetrievalRounds(this.database, taskId), config.maxRetrievalRounds, null, "normal", "当前阶段已经消耗的选择性读取轮次。"),
+      readOnlyMetric("retrieval_rounds", "当前阶段检索轮次", "phase", "count", await countCurrentRetrievalRounds(this.database, taskId,
+        task.kind === "revision" ? contextRecord?.readLedger.requestedReadIds : undefined), config.maxRetrievalRounds, null, "normal", "当前阶段已经消耗的选择性读取轮次。"),
       readOnlyMetric("kv_cache_hit_rate", "KV 缓存命中率", "task_total", "ratio", kv.hitRate, null, kv.hitRate, "fixed", "按提供方返回的缓存命中与未命中输入 Token 计算。"),
       readOnlyMetric("total_tokens", "累计 Token", "task_total", "tokens", cumulative.inputTokens + cumulative.outputTokens, null, cumulative.inputTokens + cumulative.outputTokens, "fixed", "本任务全部额度窗口累计的输入与输出 Token。"),
       readOnlyMetric("compression_generation", "上下文压缩代次", "context_window", "generation", compressionRows.length, null, compressionRows.length, "fixed", "活动模型链已经执行的机械压缩批次数。"),
@@ -1456,16 +1458,28 @@ function readBlockedRuntimeMetricIds(value: string | null): Set<string> {
   return new Set(Array.isArray(blocked) ? blocked.filter((item): item is string => typeof item === "string") : [])
 }
 
-async function countCurrentRetrievalRounds(database: Kysely<ProjectDatabase>, taskId: string): Promise<number> {
+async function countCurrentRetrievalRounds(
+  database: Kysely<ProjectDatabase>, taskId: string, executedReadIds?: readonly string[],
+): Promise<number> {
   const latest = await database.selectFrom("phase_runs").select("phase")
     .where("task_id", "=", taskId).where("status", "!=", "superseded")
     .orderBy("started_at", "desc").executeTakeFirst()
   if (latest === undefined) return 0
   const rows = await database.selectFrom("phase_runs").select("result_json")
-    .where("task_id", "=", taskId).where("phase", "=", latest.phase).where("status", "!=", "superseded").execute()
+    .where("task_id", "=", taskId).where("phase", "=", latest.phase).where("status", "=", "completed").execute()
+  const executed = executedReadIds === undefined ? undefined : new Set(executedReadIds)
+  if (executed && (latest.phase === "graph_governance_review" || latest.phase === "semantic_review")) {
+    // A probe checkpoint can precede saveContext if the process stopped mid-batch.
+    const probes = await database.selectFrom("verification_probe_executions")
+      .innerJoin("phase_runs", "phase_runs.id", "verification_probe_executions.phase_run_id").select("request_id")
+      .where("phase_runs.task_id", "=", taskId).where("phase_runs.phase", "=", latest.phase)
+      .where("phase_runs.status", "=", "completed").execute()
+    for (const probe of probes) executed.add(probe.request_id)
+  }
   return rows.filter((row) => {
     if (row.result_json === null) return false
     const result = decodeJson(row.result_json)
+    if (executed) return isExecutedReadBatch(result, executed)
     return typeof result === "object" && result !== null && (result as Record<string, unknown>).outcome === "request_read"
   }).length
 }
