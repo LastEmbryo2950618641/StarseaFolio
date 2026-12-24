@@ -549,8 +549,15 @@ function assembleIngestResult(value: unknown, request: PhaseRequestEnvelope): Ph
   const input = request.input as TurnPhaseInput
   const citedReadIds = semantic.citedReadIds.map((readId) => canonicalizeEvidenceReadId(readId, input.readEvidence ?? []))
   const artifact = semantic.artifact === undefined ? undefined : parsePhaseArtifact(request.phase, semantic.artifact)
+  // authorReadRequests() rebuilds each ReadRequest from the model-facing subset.
+  // A verification probe descriptor is part of that subset, so carry it back by
+  // index; otherwise the host never executes a probe and the review gate fails.
   const requestedReads = semantic.outcome === "request_read"
     ? authorReadRequests({ reads: semantic.requestedReads }, randomUUID, 24)
+      .map((read, index) => {
+        const probe = semantic.requestedReads[index]?.verificationProbe
+        return probe === undefined ? read : { ...read, verificationProbe: probe }
+      })
     : []
   return phaseResultEnvelopeSchema.parse({
     schemaVersion: 1,

@@ -3389,8 +3389,14 @@ export class TurnOrchestrator {
               assertCitationsWereRead(currentContext, result.citedReadIds)
               assertCitationsAreVisible(request, result.citedReadIds)
               if (!result.requestedReads.length) {
-                this.parseAndValidatePhaseArtifact(input.phase, result.artifact, currentContext.taskId,
+                const artifact = this.parseAndValidatePhaseArtifact(input.phase, result.artifact, currentContext.taskId,
                   currentPhaseRunId, input.sourceUnitIds.length)
+                // Keep the probe gate inside the tool exchange: a missing or
+                // mismatched assessment is correctable by the model, not a reason
+                // to terminate the ingestion after the exchange has already ended.
+                if (input.phase === "semantic_review" || input.phase === "graph_governance_review") {
+                  this.verificationProbes.assertAssessments(artifact, currentVerificationProbeExecutions)
+                }
               }
             },
             compaction: { ...compaction, onCompacted: saveCompaction, ...(this.dependencies.model.compressContext === undefined ? {} : {

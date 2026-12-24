@@ -6,6 +6,7 @@ import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-wo
 import { PROTOCOL_VERSION, type ModelContextMessage, type ModelContextMessageDraft, type PhaseRequestEnvelope } from "@starseafolio/contracts"
 import { describe, expect, it, vi } from "vitest"
 
+import { VerificationProbeCoordinator } from "../src/application/turns/verification-probe-coordinator.js"
 import { createModelFromSelection } from "../src/infrastructure/models/model-factory.js"
 import { MODEL_CONTEXT_DELTA_HEADER, restorePiIngestHistory, runPiIngestPhase, type PiIngestPhaseInput } from "../src/application/chapters/pi-ingest-turn.js"
 import { requestWeight } from "../src/application/chapters/pi-author-turn.js"
@@ -692,5 +693,71 @@ describe("Pi ingest turn", () => {
     })).rejects.toMatchObject({ name: "IngestContextPause", message: expect.stringContaining("入库等待继续"), usage: { modelCalls: 0 } })
     expect(compressContext).not.toHaveBeenCalled()
     expect(respond).not.toHaveBeenCalled()
+  })
+
+  const probeDescriptor = {
+    purpose: "验证候选图能否发现本章事实并返回原文切片",
+    sceneBindingIndexes: [0, 1],
+    mutationSpacetimeSettlementIndexes: [2],
+  }
+  const probeSubmission = {
+    outcome: "request_read",
+    requestedReads: [{
+      reason: "尚无验证探针执行结果，先执行真实查询",
+      expectedEvidence: "候选图节点与对应原文切片",
+      query: { semanticTexts: ["御庭宫"], sourceKinds: ["graph", "revision"] },
+      // Model-facing descriptors may carry extra narrative fields; the contract
+      // strips them but the three legal descriptor fields must survive.
+      verificationProbe: { ...probeDescriptor, coverage: "第三十五章全章", query: "御庭宫", expectedGraphRefs: ["local:op-1"] },
+    }],
+    citedReadIds: [],
+    unresolvedDependencies: [],
+    reason: "先执行验证探针再评估",
+    selfReview: "未对未执行的探针给出任何 assessment",
+  }
+  const reviewArtifact = {
+    recommendation: "pass", issues: [], graphStillDiscoverable: true, graphStillConcise: true,
+    continuityPreserved: true, spacetimeContinuityPreserved: true, sourceReturnComplete: true,
+    verificationProbeAssessments: [], selfReview: "本轮无探针执行结果，结论基于 stageProjection",
+  }
+  const finalSubmission = { outcome: "continue", artifact: reviewArtifact, reason: "复核完成", selfReview: "已加载 skill" }
+  const reviewPhase = (input: PiIngestPhaseInput) => ({ ...input,
+    request: { ...input.request, phase: "graph_governance_review" as const },
+  })
+
+  it("keeps an AI-defined verification probe in the host read request", async () => {
+    const { input } = phaseFixture(() => fauxAssistantMessage(
+      fauxToolCall("submit_phase_result", probeSubmission), { stopReason: "toolUse" }))
+    const executed = await runPiIngestPhase(reviewPhase(input))
+    const read = executed.result.requestedReads[0]
+
+    expect(executed.result.outcome).toBe("request_read")
+    expect(executed.result.requestedReads).toHaveLength(1)
+    expect(read?.verificationProbe).toEqual(probeDescriptor)
+    expect(read?.requestId).toMatch(/^[0-9a-f-]{36}$/u)
+    expect(read?.query.semanticTexts).toEqual(["御庭宫"])
+  })
+
+  it("returns the missing-probe gate as a correctable tool receipt instead of terminating ingestion", async () => {
+    const coordinator = new VerificationProbeCoordinator()
+    let calls = 0
+    const { input, history } = phaseFixture(context => {
+      calls += 1
+      const corrected = JSON.stringify(context.messages).includes("AI must define at least one verification probe")
+      return fauxAssistantMessage(
+        fauxToolCall("submit_phase_result", corrected ? probeSubmission : finalSubmission),
+        { stopReason: "toolUse" })
+    })
+    const executed = await runPiIngestPhase({
+      ...reviewPhase(input),
+      validateSubmission: result => {
+        if (result.requestedReads.length === 0) coordinator.assertAssessments(result.artifact, [])
+      },
+    })
+
+    expect(calls).toBe(2)
+    expect(executed.result.outcome).toBe("request_read")
+    expect(executed.result.requestedReads[0]?.verificationProbe).toEqual(probeDescriptor)
+    expect(history.filter(row => row.content?.includes("AI must define at least one verification probe"))).toHaveLength(1)
   })
 })
