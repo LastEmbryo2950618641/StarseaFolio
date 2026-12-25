@@ -13,7 +13,7 @@ import { SqliteGraphRepository } from "../src/infrastructure/sqlite/repositories
 import { SqliteRetrievalRepository } from "../src/infrastructure/sqlite/repositories/sqlite-retrieval-repository.js"
 import { SqliteScopeCommitRepository } from "../src/infrastructure/sqlite/repositories/sqlite-scope-commit-repository.js"
 import { SqliteTaskScopeRepository } from "../src/infrastructure/sqlite/repositories/sqlite-task-scope-repository.js"
-import type { GraphRevision } from "../src/core/index.js"
+import { digest, type GraphRevision } from "../src/core/index.js"
 import { bindPiAuthorModel } from "../src/infrastructure/models/pi-author-model.js"
 import { defaultDeepSeekRuntimeConfig } from "@starseafolio/config"
 import { SqliteSynopsisConversationRepository } from "../src/infrastructure/sqlite/repositories/sqlite-synopsis-conversation-repository.js"
@@ -108,6 +108,94 @@ it.runIf(process.env.STARSEAFOLIO_LIVE_WENKU === "1")("imports two free platform
     expect(receipt.result.content === chapter).toBe(true)
   }
 }, 150_000)
+
+it("requests a sidebar preview only for an explicit, authorized open_file and does not replay it", async () => {
+  const target = "设定集/女仆序列.md"
+  let calls = 0
+  const h = await book(context => {
+    const last = context.messages.at(-1)
+    switch (++calls) {
+      case 1:
+        expect(context.messages.some(m => m.role === "system" && m.toolsAdded?.some(tool => tool.name === "open_file"))).toBe(true)
+        return piCall("open_file", { path: target })
+      case 2:
+        expect(last).toMatchObject({ role: "toolResult", toolName: "open_file", isError: false })
+        expect(piReceipts(context).at(-1)).toEqual({ name: "open_file", path: target, status: "preview_requested" })
+        expect(JSON.stringify(context.messages)).not.toContain("本轮已有创作工具回执")
+        return piCall("ask_question", question)
+      case 3: return fauxAssistantMessage("已请求预览。")
+      case 4: return piCall("read_file", { path: target })
+      case 5:
+        expect(piReceipts(context).at(-1)).toMatchObject({ status: "file_read", result: { content: body } })
+        return fauxAssistantMessage(`这只是示例：open_file({path: "${target}"})`)
+      case 6: return batch(...["../越界.md", "设定集", "设定集/不存在.md", "工作草稿/第2章.md"].map((file, i) =>
+        fauxToolCall("open_file", { path: file }, { id: `invalid-${String(i)}` })))
+      case 7:
+        expect(context.messages.filter(m => m.role === "toolResult" && m.toolName === "open_file" && m.isError)).toHaveLength(4)
+        return fauxAssistantMessage("没有可展示的文件。")
+      default: throw new Error("Unexpected preview request")
+    }
+  })
+  await h.workspace.saveUserMarkdown(h.workspaceRootRef, target, body)
+  const { session } = await rpc(h.facade, h, "synopsis.conversation.list")
+  const running = chat(h, "把女仆序列打开给我看。", { interactiveQuestions: true })
+  void running.catch(() => undefined)
+  try {
+    const stream = await vi.waitFor(async () => {
+      const snapshot = await peekQuestion(h, session.sessionId)
+      expect(snapshot.pendingQuestion).toBeDefined()
+      return snapshot
+    }, { timeout: 8000 })
+    expect(stream.filePreview).toMatchObject({ projectId: h.projectId, path: target })
+    expect(stream.filePreview?.previewId).toBeTypeOf("string")
+    expect(stream.filePreview).not.toHaveProperty("revisionTaskId")
+    expect((await peekQuestion(h, randomUUID())).filePreview).toBeUndefined()
+    if (!stream.pendingQuestion) throw new Error("Missing question after preview")
+    await answerQuestion(h, { sessionId: session.sessionId, questionId: stream.pendingQuestion.questionId, answer: { kind: "skip" } })
+    const sent = await running
+    expect(sent.filePreview).toEqual(stream.filePreview)
+    expect(sent.session.chapterSequence).toBe(session.chapterSequence)
+    expect(sent.messages.at(-1)?.toolRuns?.[0]).toMatchObject({ name: "open_file", status: "completed" })
+    expect((await rpc(h.facade, h, "synopsis.conversation.list")).filePreview).toBeUndefined()
+    expect((await peekQuestion(h, session.sessionId)).filePreview).toBeUndefined()
+    expect((await chat(h, "只在后台读这份设定，不要打开。")).filePreview).toBeUndefined()
+    const rejected = await chat(h, "核对无效路径。")
+    expect(rejected.filePreview).toBeUndefined()
+    expect(rejected.messages.at(-1)?.toolRuns?.map(r => r.status)).toEqual(["failed", "failed", "failed", "failed"])
+    expect(await h.workspace.readMarkdown(h.workspaceRootRef, target)).toBe(body)
+  } finally { await h.facade.close(); facades.delete(h.facade) }
+})
+
+it("previews a newly created file or a working draft without treating preview as edit permission", async () => {
+  const draftPath = "工作草稿/第1章.md"
+  let round = 0
+  const h = await book(context => {
+    switch (++round) {
+      case 1: return batch(create(path, "create-preview"))
+      case 2: return piCall("open_file", { path })
+      case 3: return piCall("edit_file", { path, baseDigest: digest(body),
+        ops: [{ oldText: "电灯", newText: "台灯" }] })
+      case 4:
+        expect(context.messages.at(-1)).toMatchObject({ role: "toolResult", toolName: "edit_file", isError: true })
+        return fauxAssistantMessage("只展示，不改动。")
+      case 5: return piCall("open_file", { path: draftPath })
+      case 6: return fauxAssistantMessage("请看右侧的本章草稿。")
+      default: throw new Error("Unexpected preview request")
+    }
+  })
+  const created = await chat(h, "新建后展示灯声。")
+  expect(created.filePreview).toMatchObject({ projectId: h.projectId, path })
+  expect(await h.workspace.readMarkdown(h.workspaceRootRef, path)).toBe(body)
+  const revisions = h.container.getCurrentRuntime()?.createChapterRevisionService()
+  if (!revisions) throw new Error("Missing test book runtime")
+  const original = await revisions.startForChapterSequence({ projectId: h.projectId, workspaceRootRef: h.workspaceRootRef,
+    chapterSequence: 1, heading: "第一章 雨夜旧站台", body: "灯灭了。", source: "manual", workingDraftOnly: true })
+  const draft = await chat(h, "把当前工作草稿打开给我。", { agentMode: "plan" })
+  expect(draft.filePreview).toMatchObject({ projectId: h.projectId, path: draftPath, revisionTaskId: original.revisionTaskId })
+  expect(draft.filePreview?.previewId).not.toBe(created.filePreview?.previewId)
+  expect((await revisions.listDraftVersions(original.revisionTaskId)).versions.map(v => v.versionId)).toEqual([original.versionId])
+  expect(await rpc(h.facade, h, "chapter.list")).toEqual([])
+})
 
 it("gives Pi committed graph revisions and bounded relation walks without publishing or writing", async () => {
   const from = randomUUID(), to = randomUUID(), link = randomUUID()

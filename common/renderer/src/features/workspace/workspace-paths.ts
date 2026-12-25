@@ -1,4 +1,9 @@
+import { isCharacterProfilePath } from "@starseafolio/contracts"
 import { joinWorkspacePath } from "../projects/book-path.js"
+
+export function isWorkspaceFilePath(value: string | undefined): value is string {
+  return value !== undefined && value.trim().length > 0 && (value.toLowerCase().endsWith(".md") || isCharacterProfilePath(value))
+}
 
 /** 共享给所有作品的描写/笔风规则目录；这些文件不在项目工作区内。 */
 const SHARED_PRESENTATION_RULE_PREFIXES = [

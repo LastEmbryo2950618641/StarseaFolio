@@ -57,7 +57,7 @@ import { useAppUpdate } from "../hooks/useAppUpdate.js"
 import { WorkspaceTree } from "../features/workspace/WorkspaceTree.js"
 import { WorkspaceNameDialog } from "../features/workspace/WorkspaceNameDialog.js"
 import { userPromptCategory, userPromptTypes } from "../features/workspace/prompt-paths.js"
-import { isSharedPresentationRulePath, resolveWorkspaceAbsolutePath } from "../features/workspace/workspace-paths.js"
+import { isSharedPresentationRulePath, isWorkspaceFilePath, resolveWorkspaceAbsolutePath } from "../features/workspace/workspace-paths.js"
 import { AUTO_DESCRIPTION_RULE_PATH, canCreateFolderInDirectory, findDuplicateVolumeSequence, isValidVolumeFolderName, isChapterVolumeContainerPath, isVolumeDirectoryPath, resolveCreateDestination } from "../features/workspace/workspace-locks.js"
 import { EditorArea } from "../features/editor/EditorArea.js"
 import { PromptSaveConfirmDialog } from "../features/editor/PromptSaveConfirmDialog.js"
@@ -111,7 +111,7 @@ import { readPlanningFile } from "../features/editor/read-planning-file.js"
 import { BackendWaitTimeoutDialog } from "../features/status/BackendWaitTimeoutDialog.js"
 import { RightRail, summarizeSynopsisStreamTokenMetrics, summarizeSynopsisUsageTokenMetrics, type TaskTokenMetrics } from "../features/status/RightRail.js"
 import { RightPanelViewport } from "../features/status/RightPanelViewport.js"
-import { isMarkdownDocumentPath, MarkdownSidePanel } from "../features/editor/MarkdownSidePanel.js"
+import { MarkdownSidePanel } from "../features/editor/MarkdownSidePanel.js"
 import { type ModelProfile } from "../features/settings/ModelConfigurationDialog.js"
 import { loadNetworkPreferences, modelProxyOptions } from "../features/settings/network-preferences.js"
 import { AppUpdateDialog } from "../features/settings/AppUpdateDialog.js"
@@ -146,11 +146,9 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
   const [workspaceFilePaths, setWorkspaceFilePaths] = useState<readonly string[]>([])
   const [selectedPath, setSelectedPath] = useState<string>()
   const [rightPanelOpen, setRightPanelOpen] = useState(false)
-  const [mdPanelPath, setMdPanelPath] = useState<string>()
-  const [mdPanelContent, setMdPanelContent] = useState("")
+  const [sideDocument, setSideDocument] = useState<{ path: string; revisionTaskId?: string }>()
+  const [mdPanelContent, setMdPanelContent] = useState<string>()
   const [mdPanelError, setMdPanelError] = useState<string>()
-  const mdPanelPathRef = useRef<string | undefined>(undefined)
-  mdPanelPathRef.current = mdPanelPath
   const [lineageMode, setLineageMode] = useState(false)
   const [browseChapters, setBrowseChapters] = useState(false)
   const [browseChapterSequence, setBrowseChapterSequence] = useState<number>()
@@ -191,6 +189,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
   const [synopsisStream, setSynopsisStream] = useState<SynopsisConversationStreamSnapshot>()
   const [synopsisUsage, setSynopsisUsage] = useState<SynopsisConversationStreamUsage>()
   const synopsisStreamRef = useRef<SynopsisConversationStreamSnapshot | undefined>(undefined)
+  const lastFilePreviewId = useRef<string | undefined>(undefined)
   const synopsisActiveRequestRef = useRef<string | null>(null)
   const synopsisStopDraftRef = useRef<string | null>(null)
   const synopsisSendInFlightRef = useRef(false)
@@ -868,30 +867,36 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
 
   useEffect(() => { void refreshWorkspace() }, [refreshWorkspace])
   useEffect(() => {
-    if (project === undefined || mdPanelPath === undefined) return
+    if (!project || !sideDocument || (mobileLayout ? mobilePane !== "details" : !rightPanelOpen)) return
+    const { path, revisionTaskId } = sideDocument
+    const scope = { projectId: project.projectId, workspaceRootRef: project.workspaceRootRef }
     let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
     const refreshPanel = async (): Promise<void> => {
       try {
-        const result = await invokeBackend<{ content: string }>("workspace.read", {
-          projectId: project.projectId,
-          workspaceRootRef: project.workspaceRootRef,
-          relativePath: mdPanelPath,
-        })
-        if (cancelled || mdPanelPathRef.current !== mdPanelPath) return
-        setMdPanelContent((current) => current === result.content ? current : result.content)
+        // A working draft is not necessarily a file on disk. Never navigate or change focus to preview it.
+        const text = revisionTaskId === undefined
+          ? (await invokeBackend<{ content: string }>("workspace.read", { ...scope, relativePath: path })).content
+          : (await invokeBackend<ChapterRevisionReadResult>("chapter.readRevision", { ...scope, revisionTaskId })).proposedContent
+        if (cancelled) return
+        setMdPanelContent(text)
         setMdPanelError(undefined)
       } catch (cause) {
-        if (cancelled || mdPanelPathRef.current !== mdPanelPath) return
+        if (cancelled) return
         setMdPanelError(cause instanceof Error ? cause.message : String(cause))
       }
+      timer = setTimeout(() => { void refreshPanel() }, 1_000)
     }
     void refreshPanel()
-    const timer = setInterval(() => { void refreshPanel() }, 1_000)
     return () => {
       cancelled = true
-      clearInterval(timer)
+      clearTimeout(timer)
     }
-  }, [mdPanelPath, project])
+  }, [sideDocument, project, mobileLayout, mobilePane, rightPanelOpen])
+  useEffect(() => {
+    // On a phone the preview shares the tools/details pane. Do not leave a hidden preview over the next tool.
+    if (mobileLayout && mobilePane !== "details") setSideDocument(undefined)
+  }, [mobileLayout, mobilePane])
   useEffect(() => { void refreshHistory() }, [refreshHistory])
   useEffect(() => {
     synopsisStreamRef.current = synopsisStream
@@ -1047,31 +1052,19 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
   }
 
   const closeMarkdownSidePanel = (): void => {
-    mdPanelPathRef.current = undefined
-    setMdPanelPath(undefined)
-    setMdPanelContent("")
+    setSideDocument(undefined)
+    setMdPanelContent(undefined)
     setMdPanelError(undefined)
+    if (mobileLayout) setMobilePane("editor")
   }
 
-  const openMarkdownSidePanel = async (path: string): Promise<void> => {
-    if (project === undefined || !isMarkdownDocumentPath(path)) return
-    mdPanelPathRef.current = path
-    setMdPanelPath(path)
+  const openMarkdownSidePanel = (path: string, revisionTaskId?: string): void => {
+    if (!project || documentProjectRef.current !== project.projectId || !isWorkspaceFilePath(path)) return
+    setMdPanelContent(undefined)
     setMdPanelError(undefined)
+    setSideDocument(revisionTaskId === undefined ? { path } : { path, revisionTaskId })
     setRightPanelOpen(true)
     if (mobileLayout) setMobilePane("details")
-    try {
-      const result = await invokeBackend<{ content: string }>("workspace.read", {
-        projectId: project.projectId,
-        workspaceRootRef: project.workspaceRootRef,
-        relativePath: path,
-      })
-      if (mdPanelPathRef.current !== path) return
-      setMdPanelContent(result.content)
-    } catch (cause) {
-      if (mdPanelPathRef.current !== path) return
-      setMdPanelError(cause instanceof Error ? cause.message : String(cause))
-    }
   }
 
   const openFile = async (path: string | undefined): Promise<void> => {
@@ -1929,15 +1922,21 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
     let pollStopped = false
     let observedRunningStream = false
     let shownFocus: SynopsisConversationStreamSnapshot["focusedSession"]
+    let sessionId = synopsisConversation.session?.sessionId
+    // Only live, host-validated requests drive the panel. Never replay tool history or parse chat text.
+    const showFilePreview = (preview: SynopsisConversationStreamSnapshot["filePreview"], sourceSession: string | undefined) => {
+      if (!preview || !sessionId || sessionId !== sourceSession || preview.projectId !== project.projectId
+        || documentProjectRef.current !== project.projectId || lastFilePreviewId.current === preview.previewId) return
+      lastFilePreviewId.current = preview.previewId
+      openMarkdownSidePanel(preview.path, preview.revisionTaskId)
+    }
     const pollStream = async (): Promise<void> => {
       while (!pollStopped) {
         try {
           const peek = await invokeBackend<SynopsisConversationStreamSnapshot>("synopsis.conversation.streamPeek", {
-        projectId: project.projectId,
-        workspaceRootRef: project.workspaceRootRef,
-            ...(synopsisConversation.session?.sessionId === undefined
-              ? {}
-              : { sessionId: synopsisConversation.session.sessionId }),
+            projectId: project.projectId,
+            workspaceRootRef: project.workspaceRootRef,
+            ...(sessionId === undefined ? {} : { sessionId }),
           }, {
             // Peeks must not inherit the long soft-wait used by send; a hung peek
             // would keep the Stop button stuck after the reply is already visible.
@@ -1969,6 +1968,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
             // staging search updates still reach the stream bubble.
           } else {
             observedRunningStream = true
+            showFilePreview(peek.filePreview, peek.sessionId)
             const focused = peek.focusedSession
             const newFocus = focused !== undefined && focused.projectId === project.projectId && focused.sessionId === peek.sessionId
               && (shownFocus?.chapterSequence !== focused.chapterSequence || shownFocus.updatedAtMs !== focused.updatedAtMs)
@@ -2001,6 +2001,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
           projectId: project.projectId,
           workspaceRootRef: project.workspaceRootRef,
         })
+        sessionId = started.session.sessionId
         setSynopsisConversation((current) => ({
           ...current,
           session: started.session,
@@ -2082,6 +2083,9 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
         return undefined
       })
       pollStopped = true
+      if (documentProjectRef.current !== project.projectId) return true
+      // Short replies can finish before the first stream peek. The same event must not reopen a dismissed preview.
+      showFilePreview(sent.filePreview, sent.session.sessionId)
       setSynopsisConversation(sent)
       let creationDeskSettingsNotice: string | undefined
       if (sent.creationDeskSettings !== undefined) {
@@ -3502,9 +3506,8 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
     replaceOpenedDocuments([])
     setProject(next)
     setRightPanelOpen(false)
-    mdPanelPathRef.current = undefined
-    setMdPanelPath(undefined)
-    setMdPanelContent("")
+    setSideDocument(undefined)
+    setMdPanelContent(undefined)
     setMdPanelError(undefined)
     setReport({ inventory: [], issues: [] })
     setWorkspaceFilePaths([])
@@ -3664,12 +3667,9 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
       chapters: discussFocusChapters.filter((item) => item.volumeFolderName === browseVolumeFolderName),
     }
     : undefined
-  const rightPanelAvailable = !lineageMode && (
-    mdPanelPath !== undefined
-    || selectedPath === undefined
-    || showChapterConversation
-    || browseChapters
-  )
+  const rightPanelAvailable = sideDocument !== undefined || (!lineageMode && (
+    selectedPath === undefined || showChapterConversation || browseChapters
+  ))
   const showRightPanel = mobileLayout ? mobilePane === "tools" || mobilePane === "details" : rightPanelAvailable && rightPanelOpen
   const rightPanelChapterMode = mobileLayout ? mobilePane === "details" : showChapterConversation || browseChapters
   const relatedChapterArtifacts = relatedChapterPreview?.projectId === project.projectId && relatedChapterPreview.selectedPath === selectedPath
@@ -3877,15 +3877,12 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
       <Panel id="workbench-files" order={0} defaultSize={19} minSize={14} maxSize={28} collapsible>
         <WorkspaceTree
           entries={report.inventory}
-          selectedPath={selectedPath ?? openedDocumentPath ?? mdPanelPath}
+          selectedPath={selectedPath ?? openedDocumentPath}
           lineageActive={lineageMode}
-          onSelect={(path) => {
-            if (isMarkdownDocumentPath(path)) {
-              void openMarkdownSidePanel(path)
-              return
-            }
-            closeMarkdownSidePanel()
-            void openFile(path).then(() => { setMobilePane("editor") })
+          onSelect={(path) => { void openFile(path).then(() => { setMobilePane("editor") }) }}
+          onOpenInSidebar={(path) => {
+            const draft = unpublishedDrafts.find(item => item.publishPath === path)
+            openMarkdownSidePanel(path, draft?.revisionTaskId)
           }}
           onSelectLineage={() => { void openSettingsLineage().then(() => { setMobilePane("editor") }) }}
           onRefresh={() => void refreshWorkspace()}
@@ -3922,10 +3919,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
             }
           })}
           {...(documentTabNotice === undefined ? {} : { documentTabNotice })}
-          onSelectDocument={(path) => {
-            if (!isMarkdownDocumentPath(path)) closeMarkdownSidePanel()
-            void openFile(path)
-          }}
+          onSelectDocument={(path) => { void openFile(path) }}
           onCloseDocument={(path) => { void closeDocuments([path]) }}
           onCloseDocuments={(paths) => { void closeDocuments(paths) }}
           onBeforeDocumentLeaveReady={registerBeforeDocumentLeave}
@@ -4067,8 +4061,8 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
         ? <>
       <PanelResizeHandle className="resize-handle"><PanelRightClose size={12} /></PanelResizeHandle>
             <Panel id="workbench-details" order={2} defaultSize={25} minSize={20} maxSize={38} collapsible onCollapse={() => { setRightPanelOpen(false) }} className="workbench-right-panel">
-              {mobileLayout && mobilePane === "details" ? <button type="button" className="mobile-detail-back" onClick={() => { void openChapterPanel() }}><ArrowLeft size={16} />返回章节列表</button> : null}
-              {mdPanelPath === undefined ? <RightPanelViewport
+              {mobileLayout && mobilePane === "details" && sideDocument === undefined ? <button type="button" className="mobile-detail-back" onClick={() => { void openChapterPanel() }}><ArrowLeft size={16} />返回章节列表</button> : null}
+              {sideDocument === undefined ? <RightPanelViewport
                 chapterMode={rightPanelChapterMode}
                 chapterPanel={browseChapters
                   ? <ChapterBrowseDetailRail
@@ -4130,11 +4124,17 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
                   }}
                 />}
         /> : <MarkdownSidePanel
-                path={mdPanelPath}
+                key={sideDocument.path}
+                path={sideDocument.path}
                 content={mdPanelContent}
                 {...(mdPanelError === undefined ? {} : { error: mdPanelError })}
                 onClose={closeMarkdownSidePanel}
-                onOpenInEditor={(path) => { void openFile(path).then(() => { setMobilePane("editor") }) }}
+                onOpenInEditor={(path) => {
+                  const opening = sideDocument.revisionTaskId === undefined ? openFile(path) : openDraftWorkspace(sideDocument.revisionTaskId)
+                  void opening.then(() => { setMobilePane("editor") }).catch((cause: unknown) => {
+                    setMdPanelError(cause instanceof Error ? cause.message : String(cause))
+                  })
+                }}
               />}
       </Panel>
           </>
@@ -4307,10 +4307,6 @@ function isSynopsisSendCancelledError(error: unknown): boolean {
   return error.name === "SynopsisSendCancelledError"
     || error.message.includes("SynopsisSendCancelled")
     || error.message.includes("用户停止")
-}
-
-function isWorkspaceFilePath(value: string | undefined): value is string {
-  return value !== undefined && value.trim().length > 0 && (value.toLowerCase().endsWith(".md") || isCharacterProfilePath(value))
 }
 
 function isRecoverableDatabaseDisconnect(message: string): boolean {

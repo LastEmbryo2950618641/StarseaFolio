@@ -17,6 +17,7 @@ import { filterInventoryForSkillView } from "./skill-tree-filter.js"
 import { isChapterBodyMarkdownPath } from "../editor/synopsis-path.js"
 import { WorkspaceTreeContextMenu } from "./WorkspaceTreeContextMenu.js"
 import { workspaceTreeLabel } from "./workspace-tree-labels.js"
+import { isWorkspaceFilePath } from "./workspace-paths.js"
 import { filterVisiblePromptEntries, isPromptPath, isWorkDescriptionPromptPath, promptTag, workspaceDirectoryBadge } from "./prompt-paths.js"
 
 export const SETTINGS_LINEAGE_VIRTUAL_PATH = "__virtual__/设定沿革"
@@ -26,6 +27,7 @@ type Props = Readonly<{
   selectedPath: string | undefined
   lineageActive?: boolean
   onSelect: (path: string) => void
+  onOpenInSidebar?: (path: string) => void
   onSelectLineage: () => void
   onRefresh: () => void
   onCreateMarkdown?: ((destination?: string) => void) | undefined
@@ -57,6 +59,7 @@ export function WorkspaceTree({
   selectedPath,
   lineageActive = false,
   onSelect,
+  onOpenInSidebar,
   onSelectLineage,
   onRefresh,
   onCreateMarkdown,
@@ -65,7 +68,7 @@ export function WorkspaceTree({
   resolveAbsolutePath,
 }: Props): React.JSX.Element {
   const [showSceneCards, setShowSceneCards] = useState(false)
-  const [contextMenu, setContextMenu] = useState<Readonly<{ path: string; x: number; y: number }> | undefined>(undefined)
+  const [contextMenu, setContextMenu] = useState<Readonly<{ path: string; x: number; y: number; preview: boolean }> | undefined>(undefined)
   const visibleEntries = useMemo(
     () => filterVisiblePromptEntries(filterInventoryForSkillView(entries, { showSceneCards })),
     [entries, showSceneCards],
@@ -74,12 +77,13 @@ export function WorkspaceTree({
   const selectedLibraryPath = isPromptPath(selectedPath ?? "") || isWorkspaceSkillPath(selectedPath ?? "")
   const expandedBySelection = useMemo(() => ancestorDirectoryPaths(selectedPath), [selectedPath])
   const closeContextMenu = useCallback((): void => { setContextMenu(undefined) }, [])
-  const openContextMenu = useCallback((event: React.MouseEvent, path: string): void => {
-    if (resolveAbsolutePath === undefined || isWorkspaceSkillPath(path)) return
+  const openContextMenu = useCallback((event: React.MouseEvent, { path, kind }: TreeNode): void => {
+    const preview = kind === "file" && isWorkspaceFilePath(path) && onOpenInSidebar !== undefined
+    if (!preview && (resolveAbsolutePath === undefined || isWorkspaceSkillPath(path))) return
     event.preventDefault()
     event.stopPropagation()
-    setContextMenu({ path, x: event.clientX, y: event.clientY })
-  }, [resolveAbsolutePath])
+    setContextMenu({ path, preview, x: event.clientX, y: event.clientY })
+  }, [onOpenInSidebar, resolveAbsolutePath])
 
   return <aside className="workspace-tree">
     <div className="workspace-tree-header">
@@ -132,11 +136,13 @@ export function WorkspaceTree({
       onRowContextMenu={openContextMenu}
       depth={0}
     />)}</div>
-    {contextMenu !== undefined && resolveAbsolutePath !== undefined
+    {contextMenu !== undefined
       ? <WorkspaceTreeContextMenu
+          key={contextMenu.path}
           x={contextMenu.x}
           y={contextMenu.y}
-          absolutePath={resolveAbsolutePath(contextMenu.path)}
+          absolutePath={isWorkspaceSkillPath(contextMenu.path) ? undefined : resolveAbsolutePath?.(contextMenu.path)}
+          onOpenInSidebar={contextMenu.preview ? () => { onOpenInSidebar?.(contextMenu.path) } : undefined}
           onClose={closeContextMenu}
         />
       : null}
@@ -165,7 +171,7 @@ function TreeRow({
   onCreateMarkdown?: ((destination?: string) => void) | undefined
   onCreateDirectory?: ((parentPath?: string) => void) | undefined
   onDeletePath?: ((path: string) => void) | undefined
-  onRowContextMenu: (event: React.MouseEvent, path: string) => void
+  onRowContextMenu: (event: React.MouseEvent, node: TreeNode) => void
   depth: number
 }): React.JSX.Element {
   const [expanded, setExpanded] = useState(() => expandedBySelection.has(node.path))
@@ -221,7 +227,7 @@ function TreeRow({
       className={`tree-row tree-row-file ${selected ? "selected" : ""}`}
       style={{ paddingLeft: 8 + depth * 10 }}
       data-tree-path={node.path}
-      onContextMenu={(event) => { onRowContextMenu(event, node.path) }}
+      onContextMenu={(event) => { onRowContextMenu(event, node) }}
     >
       <button
         type="button"
@@ -229,7 +235,10 @@ function TreeRow({
         aria-label={fileBadge !== undefined
           ? `${displayName}（${fileBadge}）`
           : lockKind === undefined ? displayName : `${displayName}（${lockTooltip(lockKind)}）`}
-        onClick={() => { onSelect(node.path); }}
+        onClick={(event) => {
+          // A double-click already opened this file on the first click. Keyboard activation has detail 0.
+          if (event.detail <= 1) onSelect(node.path)
+        }}
       >
         <span className="tree-row-icon tree-row-file-dot" aria-hidden="true" />
         <span className="tree-row-label" title={displayNameTitle}>{displayName}</span>
@@ -265,7 +274,7 @@ function TreeRow({
       className="tree-row tree-row-directory"
       style={{ paddingLeft: 8 + depth * 10 }}
       data-tree-path={node.path}
-      onContextMenu={(event) => { onRowContextMenu(event, node.path) }}
+      onContextMenu={(event) => { onRowContextMenu(event, node) }}
     >
       <button
         type="button"

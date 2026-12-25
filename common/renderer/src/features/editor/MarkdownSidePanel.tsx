@@ -1,10 +1,12 @@
+import { isCharacterProfilePath } from "@starseafolio/contracts"
 import { FileText, X } from "lucide-react"
+import { CharacterInfoPanel } from "./CharacterInfoPanel.js"
 import { UiTooltip } from "../../components/UiTooltip.js"
 import { MarkdownDocumentView } from "./MarkdownDocumentView.js"
 
 type Props = Readonly<{
   path: string
-  content: string
+  content: string | undefined
   error?: string
   onClose(): void
   onOpenInEditor?(path: string): void
@@ -36,9 +38,11 @@ export function MarkdownSidePanel(props: Props): React.JSX.Element {
           </button>
         </UiTooltip>
       </header>
-      {props.error === undefined
-        ? <MarkdownDocumentView content={props.content} readOnly onContentChange={() => undefined} />
-        : <p className="md-side-panel-error" role="alert">{props.error}</p>}
+      {props.error !== undefined ? <p className="md-side-panel-error" role="alert">{props.error}</p>
+        : props.content === undefined ? <p role="status">正在读取文件…</p>
+        : isCharacterProfilePath(props.path)
+          ? <CharacterInfoPanel content={props.content} readOnly onContentChange={() => undefined} />
+          : <MarkdownDocumentView content={props.content} readOnly onContentChange={() => undefined} />}
     </aside>
   )
 }

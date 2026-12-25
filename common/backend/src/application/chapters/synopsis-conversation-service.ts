@@ -95,6 +95,7 @@ import {
   validateVolumeFolderName,
   assertWorkspaceMutationAllowed,
   authorBookMarkdownDirectory,
+  normalizeWorkspacePath,
   assertWorkDescriptionWriteBatch,
   resolveDescriptionRulePaths,
   listDescriptionRuleFiles,
@@ -972,7 +973,9 @@ export class SynopsisConversationService {
           signal.addEventListener("abort", cancel, { once: true })
           synopsisConversationStreamHub.complete(input.projectId, this.dependencies.now(), { content })
           activity?.pause()
-          response.respond({ session: currentSession, messages: this.withLiveConfirmation(input, messages) })
+          const { filePreview } = synopsisConversationStreamHub.peek(input.projectId, session.sessionId)
+          response.respond({ session: currentSession, messages: this.withLiveConfirmation(input, messages),
+            ...(filePreview === undefined ? {} : { filePreview }) })
         })
       }
       const finish = () => { activeDiscussSends.delete(input.projectId); activity?.finish(); resolveFinished() }
@@ -1642,6 +1645,7 @@ export class SynopsisConversationService {
         synopsisConversationStreamHub.clear(input.projectId)
         return { session: await this.withVolumeLifecycle(input.workspaceRootRef, fresh),
           messages: [...await this.projectMessages(input)], proceedProgress,
+          ...(stream.filePreview === undefined ? {} : { filePreview: stream.filePreview }),
           ...(draft === undefined ? {} : { appendedDraft: draft }), ...(usage === undefined ? {} : { usage }),
           ...(discussResult.compositionReview ? { compositionReview: discussResult.compositionReview } : {}),
           ...(discussResult.budgetAdvisory === undefined ? {} : { budgetAdvisory: discussResult.budgetAdvisory }) }
@@ -5244,6 +5248,24 @@ export class SynopsisConversationService {
         ...(input.signal ? { signal: input.signal } : {}),
         ...(wallLimitMs === undefined ? {} : { deadlineAtMs }),
         ...(canSwitchFocus ? { switchFocus } : {}),
+        ...(authorTurn ? { previewFile: async (requestedPath, signal) => {
+          const path = normalizeWorkspacePath(requestedPath)
+          if (path === draftPath) {
+            const draft = await this.dependencies.revisions?.getDraftWorkspace({ projectId: input.projectId, chapterSequence })
+            signal.throwIfAborted()
+            if (!draft?.publishPath || draft.status === "retired" || draft.status === "completed") {
+              throw new SynopsisInvalidStateError("本章没有可供预览的工作草稿。请核对当前章材料。")
+            }
+            return { path, revisionTaskId: draft.revisionTaskId }
+          }
+          // Validate against the current catalog (including files saved this turn). Preview is not a read receipt for editing.
+          if ((!catalog.entries.some(entry => entry.entryKind === "file" && entry.relativePath === path)
+            && !createdBookPaths.has(path) && path !== planningPaths?.synopsis && path !== planningPaths?.outline)
+            || await this.readMarkdownSnapshot(input.workspaceRootRef, path) === undefined) {
+            throw new SynopsisInvalidStateError("文件不在当前作品可展示的目录中或已不存在，请核对材料路径。")
+          }
+          return { path }
+        } } : {}),
         ...(interactive ? { askAuthor: async (question, signal) => {
           const current = await this.dependencies.conversation.findActiveSession(input.projectId)
           if (current?.sessionId !== input.sessionId || current.chapterSequence !== (nextFocusSequence ?? chapterSequence)) {

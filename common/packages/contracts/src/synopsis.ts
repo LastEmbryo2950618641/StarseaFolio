@@ -470,7 +470,17 @@ export const synopsisConversationNetworkRetrySchema = z.discriminatedUnion("phas
 ])
 export type SynopsisConversationNetworkRetry = z.infer<typeof synopsisConversationNetworkRetrySchema>
 
+/** Transient UI request, never inferred from text or replayed by conversation.list. */
+export const synopsisFilePreviewSchema = z.object({
+  previewId: idSchema,
+  projectId: idSchema,
+  path: z.string().min(1),
+  revisionTaskId: idSchema.optional(),
+})
+export type SynopsisFilePreview = z.infer<typeof synopsisFilePreviewSchema>
+
 export const synopsisConversationStreamSnapshotSchema = z.object({
+  filePreview: synopsisFilePreviewSchema.optional(),
   networkRetry: synopsisConversationNetworkRetrySchema.optional(),
   pendingQuestion: pendingSynopsisAuthorQuestionSchema.optional(),
   focusedSession: synopsisConversationSessionSchema.optional(),
@@ -549,6 +559,7 @@ export const creationDeskSettingsUpdateSchema = z.object({
 export type CreationDeskSettingsUpdate = z.infer<typeof creationDeskSettingsUpdateSchema>
 
 export const synopsisConversationSendResultSchema = z.object({
+  filePreview: synopsisFilePreviewSchema.optional(),
   session: synopsisConversationSessionSchema,
   messages: z.array(synopsisConversationMessageSchema),
   /** Human decisions cannot be auto-selected by ordinary or batch continuation. */

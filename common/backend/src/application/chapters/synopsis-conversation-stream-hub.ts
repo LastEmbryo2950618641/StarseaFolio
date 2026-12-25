@@ -7,6 +7,7 @@ import type {
   SynopsisConversationStreamRun,
   SynopsisConversationStreamSearch,
   SynopsisConversationStreamSnapshot,
+  SynopsisFilePreview,
   SynopsisConversationStreamUsage,
   SynopsisConversationThinkingRound,
   SynopsisConversationTodo,
@@ -74,6 +75,7 @@ type MutableSnapshot = {
   networkRetry?: SynopsisConversationStreamSnapshot["networkRetry"]
   proceedProgress?: DiscussProceedProgress
   focusedSession?: SynopsisConversationSession
+  filePreview?: SynopsisFilePreview
   error?: string
   updatedAtMs: number
 }
@@ -236,6 +238,13 @@ export class SynopsisConversationStreamHub {
       compacting: false,
       updatedAtMs: nowMs,
     })
+  }
+
+  public requestFilePreview(sessionId: string, preview: SynopsisFilePreview, nowMs: number): void {
+    const current = this.byProject.get(preview.projectId)
+    if (current?.status !== "running" || current.sessionId !== sessionId) throw new Error("当前讨论已结束，未请求打开文件。")
+    current.filePreview = preview
+    current.updatedAtMs = nowMs
   }
 
   public setFocusedSession(projectId: string, session: SynopsisConversationSession, nowMs: number): void {
@@ -558,6 +567,7 @@ export class SynopsisConversationStreamHub {
     return {
       ...(current.sessionId === undefined ? {} : { sessionId: current.sessionId }),
       ...(pendingQuestion === undefined ? {} : { pendingQuestion }),
+      ...(current.filePreview === undefined ? {} : { filePreview: current.filePreview }),
       ...(current.focusedSession === undefined ? {} : { focusedSession: current.focusedSession }),
       ...(current.networkRetry === undefined ? {} : { networkRetry: current.networkRetry }),
       status: current.status,

@@ -188,6 +188,7 @@ type ChapterTurnInput = Readonly<{
   summarize: (receipt: Record<string, unknown>) => string
   askAuthor?: (question: ReturnType<typeof synopsisAuthorQuestionSchema.parse>, signal: AbortSignal) => Promise<SynopsisAuthorAnswer>
   switchFocus?: (chapterSequence: number, signal: AbortSignal) => Promise<Record<string, unknown>>
+  previewFile?: (path: string, signal: AbortSignal) => Promise<{ path: string; revisionTaskId?: string }>
   compositionStep?: () => string | undefined
   nextNotice: (completedRounds: number) => string | undefined
   declined: () => string | undefined
@@ -196,7 +197,7 @@ type ChapterTurnInput = Readonly<{
 
 const authorQuestionRules = [
   "需要作者补充关键事实或决定创作方向才能继续时，调用 ask_question（purpose=clarification），依据回执继续。可以合理推进时先做当前任务。",
-  "本轮用过创作工具（ask_question 本身除外）时，等当前任务的工具工作结束，再用一条原生 ask_question（purpose=follow_up）收尾。在此次调用的 summary 参数中简要交代真实结果或未完成原因。单独调用这个工具，给出 1–3 个基于本轮实际结果、可以点选后交给你继续处理的具体建议。不要在正文重复选项或仅用普通问句代替提问卡。",
+  "本轮用过创作工具（提问和只读展示文件除外）时，等当前任务的工具工作结束，再用一条原生 ask_question（purpose=follow_up）收尾。在此次调用的 summary 参数中简要交代真实结果或未完成原因。单独调用这个工具，给出 1–3 个基于本轮实际结果、可以点选后交给你继续处理的具体建议。不要在正文重复选项或仅用普通问句代替提问卡。",
   "下一步建议只提供一次。作者点选或自填后，按其实际要求继续，权限和确认规则照常；完成后用正文结束，不再提供下一步建议卡。作者跳过即结束。纯文字回答且未用创作工具时无需收尾建议。",
 ].join("\n")
 
@@ -294,6 +295,30 @@ export async function runPiChapterTurn(input: ChapterTurnInput): Promise<PiChapt
       return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: { summary: input.summarize(receipt) }, isError: receipt.status === "error" }
     },
   }))
+  const previewFile = input.previewFile
+  if (ordinary && previewFile) {
+    tools.push({
+      name: "open_file",
+      label: "侧边栏打开",
+      description: "作者要在界面上打开、查看文件时，用本书目录中的相对路径或当前章工作草稿路径请求右侧只读预览。不切换焦点，不向你返回正文。后台查资料、核对或编辑文件时用 read_file 等工具，不要调用此工具。",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["path"],
+        properties: { path: { type: "string", minLength: 1, description: "当前作品中的完整相对路径" } },
+      },
+      async execute(_id, args, piSignal) {
+        check()
+        const operationSignal = piSignal ? AbortSignal.any([signal, piSignal]) : signal
+        operationSignal.throwIfAborted()
+        const { path } = record(args)
+        if (typeof path !== "string" || !path.trim()) throw new Error("请提供要展示的文件路径。")
+        const target = await previewFile(path, operationSignal)
+        operationSignal.throwIfAborted()
+        hub.requestFilePreview(input.sessionId, { previewId: randomUUID(), projectId, ...target }, now())
+        const receipt = { name: "open_file", status: "preview_requested", path: target.path }
+        return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: { summary: `已请求在侧边栏打开：${target.path}` } }
+      },
+    })
+  }
   const switchFocus = input.switchFocus
   if (switchFocus) {
     tools.push({

@@ -1,21 +1,22 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import { AlertTriangle, Check, Copy } from "lucide-react"
+import { AlertTriangle, Check, Copy, PanelRightOpen } from "lucide-react"
 
 type CopyStatus = "idle" | "copied" | "failed"
 
 type Props = Readonly<{
   x: number
   y: number
-  absolutePath: string
+  absolutePath?: string | undefined
+  onOpenInSidebar?: (() => void) | undefined
   onClose: () => void
 }>
 
 const EDGE_MARGIN = 8
 const COPIED_CLOSE_DELAY_MS = 800
 
-/** 工作目录树的行右键菜单；目前只有「复制绝对路径」，后续动作按 items 扩展。 */
-export function WorkspaceTreeContextMenu({ x, y, absolutePath, onClose }: Props): React.JSX.Element {
+/** Virtual documents can be previewed without exposing a fictitious disk path. */
+export function WorkspaceTreeContextMenu({ x, y, absolutePath, onOpenInSidebar, onClose }: Props): React.JSX.Element {
   const menuRef = useRef<HTMLDivElement>(null)
   const closeTimerRef = useRef<number | undefined>(undefined)
   const [status, setStatus] = useState<CopyStatus>("idle")
@@ -59,6 +60,7 @@ export function WorkspaceTreeContextMenu({ x, y, absolutePath, onClose }: Props)
   }, [])
 
   const copy = async (): Promise<void> => {
+    if (absolutePath === undefined) return
     try {
       const bridge = window.worldseed
       if (bridge?.copyFilePath !== undefined) {
@@ -87,7 +89,16 @@ export function WorkspaceTreeContextMenu({ x, y, absolutePath, onClose }: Props)
       }}
       onContextMenu={(event) => { event.preventDefault() }}
     >
-      <button
+      {onOpenInSidebar !== undefined && <button
+        type="button"
+        role="menuitem"
+        className="tree-context-menu-item"
+        onClick={() => { onClose(); onOpenInSidebar() }}
+      >
+        <PanelRightOpen size={14} aria-hidden="true" />
+        <span>侧边栏打开</span>
+      </button>}
+      {absolutePath !== undefined && <button
         type="button"
         role="menuitem"
         className={`tree-context-menu-item${status === "failed" ? " is-failed" : ""}`}
@@ -99,7 +110,7 @@ export function WorkspaceTreeContextMenu({ x, y, absolutePath, onClose }: Props)
             ? <AlertTriangle size={14} aria-hidden="true" />
             : <Copy size={14} aria-hidden="true" />}
         <span>{status === "copied" ? "已复制" : status === "failed" ? "复制失败" : "复制绝对路径"}</span>
-      </button>
+      </button>}
     </div>,
     document.body,
   )

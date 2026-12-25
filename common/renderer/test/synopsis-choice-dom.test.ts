@@ -81,6 +81,126 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
   const edit = (label: string) => latest().getByRole("button", { name: `编辑选项：${label}`, exact: true })
   const sent = () => page.evaluate(() => window.choiceFixture.sent)
 
+  // Use the real workbench with its in-memory demo book, never the author's desktop bridge.
+  const openWorkbench = async () => {
+    await page.goto(new URL("/", url).href, { waitUntil: "commit" })
+    await page.locator('[data-tree-path="设定集"] .tree-row-main').waitFor({ timeout: 45000 })
+    await page.getByTestId("model-config-trigger").getByText("DeepSeek").waitFor()
+  }
+
+  it("opens file-tree clicks and double clicks in the editor and only explicit previews in the sidebar", async () => {
+    await openWorkbench()
+    const row = (path: string) => page.locator(`[data-tree-path="${path}"] > .tree-row-main`)
+    const editor = page.locator(".editor-area")
+    const panel = page.getByTestId("md-side-panel")
+    const preview = page.getByRole("menuitem", { name: "侧边栏打开" })
+    const copy = page.getByRole("menuitem", { name: "复制绝对路径" })
+    const city = row("设定集/盐雾城.md"), harbor = row("参考文件/港口航运参考.md")
+    await row("设定集").click({ button: "right" })
+    await copy.waitFor()
+    expect(await preview.count()).toBe(0)
+    await page.keyboard.press("Escape")
+    await row("设定集").click()
+    await row("参考文件").click()
+    await city.click()
+    await editor.getByRole("heading", { name: "盐雾城" }).waitFor()
+    expect(await panel.count()).toBe(0)
+    await harbor.dblclick()
+    await editor.getByRole("heading", { name: "港口航运参考" }).waitFor()
+    expect(await editor.getByTestId("editor-file-tab").count()).toBe(2)
+    expect(await panel.count()).toBe(0)
+    await city.click({ button: "right" })
+    await copy.waitFor()
+    expect(await panel.count()).toBe(0)
+    await preview.click()
+    await panel.getByRole("heading", { name: "盐雾城" }).waitFor()
+    expect(await editor.locator(".editor-file-tab.active").innerText()).toContain("港口航运参考.md")
+    expect(await editor.getByRole("heading", { name: "港口航运参考" }).isVisible()).toBe(true)
+    expect(await page.getByRole("menu").count()).toBe(0)
+    await panel.getByRole("button", { name: "在编辑器中打开" }).click()
+    await editor.getByRole("heading", { name: "盐雾城" }).waitFor()
+    expect(await editor.getByTestId("editor-file-tab").count()).toBe(2)
+    await panel.getByTestId("md-side-panel-close").click()
+    await editor.getByRole("button", { name: "打开 参考文件/港口航运参考.md" }).click()
+    await editor.getByRole("heading", { name: "港口航运参考" }).waitFor()
+    expect(await panel.count()).toBe(0)
+    await editor.getByRole("button", { name: "创作台", exact: true }).click()
+    await draft().fill("这段还没发送")
+    await city.click({ button: "right" })
+    await preview.click()
+    await panel.getByRole("heading", { name: "盐雾城" }).waitFor()
+    expect(await draft().inputValue()).toBe("这段还没发送")
+  })
+
+  it("uses only a live sidebar request, suppresses repeated peeks after close and handles fast replies", async () => {
+    await openWorkbench()
+    const panel = page.getByTestId("md-side-panel")
+    // Inject a response-only bridge after the demo book is mounted. The first send is held open until dismissed.
+    await page.evaluate(() => {
+      const projectId = "11111111-1111-4111-8111-111111111111"
+      const session = { sessionId: crypto.randomUUID(), projectId, chapterSequence: 1, title: "雨夜来信",
+        synopsisPath: "章节正文/第一章 雨夜来信 [剧情梗概].md", focusKind: "plot_synopsis", status: "active" }
+      const path = "设定集/盐雾城.md"
+      const filePreview = { previewId: crypto.randomUUID(), projectId, path }
+      const history = { role: "assistant", sessionId: session.sessionId, projectId, messageId: crypto.randomUUID(),
+        content: `示例：open_file(${path})`, createdAtMs: 1,
+        toolRuns: [{ name: "open_file", status: "completed", action: "invoke", runId: "old", arguments: JSON.stringify({ path }) }] }
+      let turn = 0, reads = 0
+      let dismissed = false
+      window.addEventListener("dismiss-preview-test", () => { dismissed = true }, { once: true })
+      const pending = new Promise<void>(resolve => { window.addEventListener("finish-preview-test", () => { resolve() }, { once: true }) })
+      const invoke = async (request: { method: string; payload: { relativePath?: string } }) => {
+        let data: unknown = []
+        switch (request.method) {
+          case "synopsis.conversation.start": case "synopsis.conversation.list": data = { session, messages: [history] }; break
+          case "synopsis.conversation.streamPeek":
+            if (dismissed) document.body.dataset.repeatedPreview = "true"
+            data = turn === 1 ? { sessionId: session.sessionId, status: "running", filePreview, updatedAtMs: 1,
+              thinking: "", thinkingRounds: [], content: "", searching: [], editing: [], toolRuns: [], todos: [], compacting: false } : { status: "idle" }
+            break
+          case "synopsis.conversation.send": {
+            turn++
+            if (turn === 1) await pending
+            const preview = turn === 1 ? filePreview : turn === 2 ? undefined
+              : { ...filePreview, previewId: crypto.randomUUID(), projectId: turn === 3 ? crypto.randomUUID() : projectId }
+            data = { session, messages: [history, { ...history, messageId: crypto.randomUUID(), content: `结束第${String(turn)}轮`,
+              toolRuns: [{ name: "read_file", status: "completed", action: "invoke", runId: `read-${String(turn)}`, arguments: JSON.stringify({ path }) }] }], filePreview: preview }
+            break
+          }
+          case "workspace.read":
+            data = { content: `# 右侧资料\n\n${request.payload.relativePath ?? ""}\n\n第${String(++reads)}次读取` }
+            break
+          case "workspace.list": data = { inventory: [{ path, kind: "file" }], issues: [] }; break
+          case "turn.latest.get": data = null; break
+          case "deduction.goals.list": data = { projectId, goals: [], progress: [], pendingProposals: [], updatedAtMs: 0 }; break
+        }
+        return { ok: true, data }
+      }
+      Object.assign(window, { worldseed: { invoke, onCommand: () => () => {} } })
+    })
+    const send = async (message: string) => { await draft().fill(message); await draft().press("Enter") }
+    await send("展示资料")
+    await panel.getByText("右侧资料").waitFor()
+    expect(await page.getByTestId("creation-desk-stop").isVisible()).toBe(true)
+    await panel.getByText("第2次读取").waitFor()
+    await panel.getByTestId("md-side-panel-close").click()
+    await page.evaluate(() => { window.dispatchEvent(new Event("dismiss-preview-test")) })
+    await page.locator('body[data-repeated-preview="true"]').waitFor()
+    expect(await panel.count()).toBe(0)
+    await page.evaluate(() => { window.dispatchEvent(new Event("finish-preview-test")) })
+    await page.getByText("结束第1轮").waitFor()
+    expect(await panel.count()).toBe(0)
+    for (const n of [2, 3]) {
+      await send("后台查阅")
+      await page.getByText(`结束第${String(n)}轮`).waitFor()
+      expect(await panel.count()).toBe(0)
+    }
+    await send("再展示一次")
+    await panel.getByText("右侧资料").waitFor()
+    expect(await draft().isVisible()).toBe(true)
+    expect(await page.getByTestId("editor-file-tab").count()).toBe(0)
+  })
+
   it("shrinks the central desk between visible side panels without horizontal scrolling", async () => {
     await page.setViewportSize({ width: 1180, height: 900 })
     await page.goto(`${url}?desk`)
@@ -174,7 +294,10 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
     } }))
     const activity = page.locator(".creation-desk-message.pending .agent-stream-activity")
     await activity.locator(":scope > summary").click()
-    for (const summary of await activity.locator(".agent-stream-block.running > summary").all()) await summary.click()
+    // The outer details mounts the tool groups lazily on toggle. all() alone can return an empty list.
+    const groups = activity.locator(".agent-stream-block.running > summary")
+    await groups.first().waitFor()
+    for (const summary of await groups.all()) await summary.click()
     const items = activity.locator(".agent-stream-run-item > details")
     await items.first().waitFor({ timeout: 3000 })
     expect(await items.count()).toBe(3)
