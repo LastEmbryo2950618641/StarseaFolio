@@ -37,8 +37,7 @@ function allowed(name: string): boolean {
   }
   if (path.startsWith("store/objects/documents/")) return !directory && /^store\/objects\/documents\/[^/]+\.md$/u.test(path) && storedObjectReferenceIdSchema.safeParse(path.split("/").at(-1)!.slice(0,-3)).success
   if (/^store\/objects\/(?:prompts|external-content)(?:\/|$)/u.test(path)) return true
-  if (/^store\/history\.git\/objects\/[a-f0-9]{2}\/[a-f0-9]{38}$/u.test(path) || /^store\/history\.git\/objects\/pack\/pack-[a-f0-9]{40}\.(?:idx|pack)$/u.test(path) || path === "store/history.git/refs/heads/worldseed-history") return !directory
-  return directory && /^(?:store\/(?:objects(?:\/documents)?|history\.git(?:\/objects(?:\/(?:[a-f0-9]{2}|pack))?|\/refs(?:\/heads)?)?))$/u.test(path)
+  return directory && /^(?:store\/(?:objects(?:\/documents)?))$/u.test(path)
 }
 
 type DiskItem = { name: string; path: string; size: number; stamp: number }
@@ -94,7 +93,7 @@ async function snapshotBook(workspace: string, store: InternalProjectStore, cove
     }
     const names = Object.keys(entries)
     if (names.length >= MAX_ENTRIES || new Set(names.map(keyOf)).size !== names.length) throw new Error("书籍包含过多或在目标平台重名的文件")
-    entries[nameOfManifest] = json({ format: "starseafolio.book", version: 1, projectId: store.projectId,
+    entries[nameOfManifest] = json({ format: "starseafolio.book", version: 2, projectId: store.projectId,
       files: Object.fromEntries(names.map(k => [k, hash(entries[k]!)])) })
     if (Object.values(entries).reduce((s,b) => s+b.length,0) > MAX_TOTAL || entries[nameOfManifest].length > maxSize(nameOfManifest)) throw new Error("书籍包内容过大")
     const zip = Buffer.from(zipSync(entries, { level: 4 }))
@@ -130,7 +129,7 @@ export async function parseBookZip(buffer: Buffer) {
   } finally { zip.close() }
   const manifest = JSON.parse(files.get(nameOfManifest)?.toString("utf8") ?? "null") as { format: string; version: number; projectId: string; files: Record<string,string> } | null
   files.delete(nameOfManifest)
-  if (!manifest || manifest.format !== "starseafolio.book" || manifest.version !== 1 || !idSchema.safeParse(manifest.projectId).success || !manifest.files || Object.keys(manifest.files).length !== files.size || !files.has(nameOfData)) throw new Error("不是受支持的星海余页整书迁移包，或清单不完整")
+  if (!manifest || manifest.format !== "starseafolio.book" || (manifest.version !== 1 && manifest.version !== 2) || !idSchema.safeParse(manifest.projectId).success || !manifest.files || Object.keys(manifest.files).length !== files.size || !files.has(nameOfData)) throw new Error("不是受支持的星海余页整书迁移包，或清单不完整")
   for (const [name, data] of files) if (manifest.files[name] !== hash(data)) throw new Error(`书籍包清单校验失败：${name}`)
   const data = files.get(nameOfData)!; files.delete(nameOfData)
   const covers = [...files.keys()].filter(k => coverPattern.test(k))

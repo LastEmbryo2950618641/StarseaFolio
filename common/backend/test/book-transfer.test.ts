@@ -1,15 +1,14 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { afterEach, expect, it } from "vitest"
-import { unzipSync } from "fflate"
+import { unzipSync, zipSync } from "fflate"
 import { PROTOCOL_VERSION } from "@starseafolio/contracts"
 import { BackendContainer, BackendFacade } from "../src/index.js"
 import { openProjectDatabase } from "../src/infrastructure/sqlite/sqlite-database.js"
 import { SqliteSynopsisConversationRepository } from "../src/infrastructure/sqlite/repositories/sqlite-synopsis-conversation-repository.js"
-import { IsomorphicGitHistoryAdapter } from "../src/infrastructure/history-git/isomorphic-git-history-adapter.js"
 import { openChapterHarness, seedCommittedChapter } from "./helpers/chapter-coordination-harness.js"
 
 const roots: string[] = []
@@ -21,7 +20,7 @@ async function rpc<T>(facade: BackendFacade, method: string, payload: Record<str
   return result.data as T
 }
 
-it("moves a published chapter, editable draft, character, and discussion receipts between independent libraries", async () => {
+it("moves governance state, published chapters, and drafts without discussion, context, or history archive", async () => {
   const oldRuntime = process.env.WORLDSEED_RUNTIME, oldDriver = process.env.WORLDSEED_SQLITE_DRIVER
   process.env.WORLDSEED_RUNTIME = "android"; process.env.WORLDSEED_SQLITE_DRIVER = "node"
   const harness = await openChapterHarness("迁移的书")
@@ -58,6 +57,22 @@ it("moves a published chapter, editable draft, character, and discussion receipt
     const historySave = source.container.getCurrentRuntime()!.saveManualHistory({ operationId: randomUUID(), name: "手机存档", createdAtMs: Date.now() })
     const [{ ticket }] = await Promise.all([rpc<{ ticket: string }>(source.facade, "project.exportZip", { ...scope, coverDataUrl }), historySave])
     await copyFile(join(source.applicationDataRoot, "book-transfer", `out-${ticket}.zip`), transfer)
+    const exported = unzipSync(await readFile(transfer))
+    const manifest = JSON.parse(new TextDecoder().decode(exported["starsea-book.json"])) as { version: number }
+    const snapshot = JSON.parse(new TextDecoder().decode(exported["project/tables.json"])) as {
+      scope: string; excludedTables: string[]; tables: Record<string, unknown[]>
+    }
+    expect(manifest.version).toBe(2)
+    expect(snapshot.scope).toBe("governance")
+    expect(snapshot.excludedTables).toContain("synopsis_discuss_context_messages")
+    expect(snapshot.excludedTables).toContain("synopsis_conversation_messages")
+    expect(snapshot.excludedTables).toContain("phase_runs")
+    expect(snapshot.excludedTables).toContain("task_checkpoints")
+    expect(snapshot.excludedTables).toContain("history_entries")
+    for (const name of snapshot.excludedTables) expect(snapshot.tables[name]).toBeUndefined()
+    expect(Object.keys(exported).some(name => name.startsWith("store/history.git/"))).toBe(false)
+    expect(snapshot.tables["chapter_index"]?.length).toBeGreaterThan(0)
+    expect(snapshot.tables["settings_blobs"]?.length).toBeGreaterThan(0)
   } finally {
     await source.facade.close()
     if (oldRuntime === undefined) delete process.env.WORLDSEED_RUNTIME; else process.env.WORLDSEED_RUNTIME = oldRuntime
@@ -84,14 +99,16 @@ it("moves a published chapter, editable draft, character, and discussion receipt
     expect(await rpc(desktop, "chapter.read", { ...target, chapterId: chapter.chapterId })).toMatchObject({ body: chapter.body })
     expect(await rpc(desktop, "chapter.readRevision", { ...target, revisionTaskId: task })).toMatchObject({ proposedBody: draft, isInitialPublication: true })
     const conversation = await rpc<{ messages: unknown[] }>(desktop, "synopsis.conversation.list", target)
-    expect(conversation.messages).toContainEqual(expect.objectContaining({ sessionId, content: "下章让林烬回到站台。", reasoningContent: "审核留档", toolRuns: [toolRun] }))
+    expect(conversation.messages).toEqual([])
     const db = await openProjectDatabase(join(app, "projects", target.projectId, "project.sqlite"))
     try {
-      expect((await new SqliteSynopsisConversationRepository(db).listDiscussContextMessages(sessionId)).map(m => m.content)).toContain(receipt)
-      const history = await db.selectFrom("history_entries").select(["status", "git_commit_oid"]).where("name", "=", "手机存档").executeTakeFirstOrThrow()
-      expect(history.status).toBe("ready")
-      const snapshot = await new IsomorphicGitHistoryAdapter(join(app, "projects", target.projectId, "history.git")).readSnapshot(history.git_commit_oid!)
-      expect(snapshot.manifest.projectId).toBe(target.projectId)
+      expect(await new SqliteSynopsisConversationRepository(db).listDiscussContextMessages(sessionId)).toEqual([])
+      expect((await db.selectFrom("phase_runs").selectAll().execute()).length).toBe(0)
+      expect((await db.selectFrom("chapter_index").selectAll().execute()).length).toBeGreaterThan(0)
+      expect((await db.selectFrom("settings_blobs").selectAll().execute()).length).toBeGreaterThan(0)
+      expect(await db.selectFrom("retrieval_fts").selectAll().execute()).not.toHaveLength(0)
+      expect((await db.selectFrom("history_entries").selectAll().execute()).length).toBe(0)
+      expect((await db.selectFrom("world_branches").selectAll().execute()).length).toBe(0)
     } finally { await db.destroy() }
     await rpc(desktop, "chapter.revision.draftVersion.append", { ...target, revisionTaskId: task, source: "manual", heading: "第二章 归来", body: draft + "\n电脑续写。" })
     await desktop.close(); desktop = await open()
@@ -152,6 +169,49 @@ it("exports a lightweight workspace-only ZIP and imports it as a fresh book with
     await desktop.close(); desktop = await open()
     await rpc(desktop, "project.open", { projectId: first.projectId, workspaceRootRef: first.workspaceRootRef })
     expect(await readFile(join(first.workspaceRootRef, "设定集/人物/主角.json"), "utf8")).toBe(person)
+  } finally { await desktop.close() }
+}, 120_000)
+
+it("still imports legacy full-table archives without the governance scope marker", async () => {
+  const oldRuntime = process.env.WORLDSEED_RUNTIME, oldDriver = process.env.WORLDSEED_SQLITE_DRIVER
+  process.env.WORLDSEED_RUNTIME = "android"; process.env.WORLDSEED_SQLITE_DRIVER = "node"
+  const harness = await openChapterHarness("旧版整书包")
+  const source = { ...harness, facade: new BackendFacade(harness.container, { localManualDrafts: true, automaticEvolutionEnabled: false }) }
+  roots.push(source.root)
+  const computer = await mkdtemp(join(tmpdir(), "starsea-legacy-transfer-")); roots.push(computer)
+  const app = join(computer, "data"), transfer = join(computer, "legacy.zip")
+  const scope = { projectId: source.projectId, workspaceRootRef: source.workspaceRootRef }
+  const hash = (data: Uint8Array) => createHash("sha256").update(data).digest("hex")
+  try {
+    await seedCommittedChapter(source)
+    const { ticket } = await rpc<{ ticket: string }>(source.facade, "project.exportZip", scope)
+    const entries = unzipSync(await readFile(join(source.applicationDataRoot, "book-transfer", `out-${ticket}.zip`)))
+    const manifest = JSON.parse(new TextDecoder().decode(entries["starsea-book.json"])) as { version: number; projectId: string }
+    const snapshot = JSON.parse(new TextDecoder().decode(entries["project/tables.json"])) as {
+      version: number; schemaDigest: string; scope?: string; excludedTables?: string[]; tables: Record<string, unknown[]>
+    }
+    manifest.version = 1
+    delete snapshot.scope
+    for (const name of snapshot.excludedTables ?? []) snapshot.tables[name] = []
+    delete snapshot.excludedTables
+    entries["starsea-book.json"] = Buffer.from(JSON.stringify(manifest))
+    entries["project/tables.json"] = Buffer.from(JSON.stringify(snapshot))
+    const files = Object.fromEntries(Object.keys(entries).filter(k => k !== "starsea-book.json").map(k => [k, hash(entries[k]!)]))
+    entries["starsea-book.json"] = Buffer.from(JSON.stringify({ ...manifest, files }))
+    await writeFile(transfer, Buffer.from(zipSync(entries, { level: 4 })))
+  } finally {
+    await source.facade.close()
+    if (oldRuntime === undefined) delete process.env.WORLDSEED_RUNTIME; else process.env.WORLDSEED_RUNTIME = oldRuntime
+    if (oldDriver === undefined) delete process.env.WORLDSEED_SQLITE_DRIVER; else process.env.WORLDSEED_SQLITE_DRIVER = oldDriver
+  }
+  const desktop = new BackendFacade(await BackendContainer.open({ applicationDataRoot: app, promptPackageRoot }))
+  try {
+    const ticket = randomUUID()
+    await mkdir(join(app, "book-transfer"), { recursive: true })
+    await copyFile(transfer, join(app, "book-transfer", `in-${ticket}.zip`))
+    const imported = await rpc<{ projectId: string }>(desktop, "project.importZip", { ticket, workspaceRootRef: join(computer, "books", "legacy") })
+    expect(imported.projectId).toBe(source.projectId)
+    expect(await rpc(desktop, "chapter.list", { projectId: imported.projectId, workspaceRootRef: imported.workspaceRootRef })).toHaveLength(1)
   } finally { await desktop.close() }
 }, 120_000)
 

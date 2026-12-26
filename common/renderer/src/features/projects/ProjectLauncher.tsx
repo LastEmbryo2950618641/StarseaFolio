@@ -318,7 +318,7 @@ export function ProjectLauncher({ onOpen, onCoverChanged }: Props): React.JSX.El
                     更换封面
                   </button>
                   {canTransfer && <div className="launcher-book-export-row">
-                    <button type="button" className="launcher-book-action" title="完整整书迁移：含图治理、讨论与草稿" disabled={interactionLocked} onClick={() => { void exportBook(item) }}>导出 ZIP</button>
+                    <button type="button" className="launcher-book-action" title="治理整包：图治理、设定正文、草稿与软件元数据，不含讨论会话、上下文与历史存档" disabled={interactionLocked} onClick={() => { void exportBook(item) }}>导出 ZIP</button>
                     <button type="button" className="launcher-book-action" data-testid="launcher-export-light-zip" title="轻量迁移：仅设定与正文，不含图治理数据" disabled={interactionLocked} onClick={() => { void exportBook(item, true) }}>轻量 ZIP</button>
                   </div>}
                   <button
