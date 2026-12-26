@@ -107,7 +107,9 @@ export class BackendContainer {
     this.workspaceDefaults = options.workspaceDefaults
     this.projectRepositoryFactory = new SqliteProjectRepositoryFactory()
     const registry = new SqliteProjectRegistryRepository(this.registryDatabase)
-    this.bookTransfer = new BookTransferService(this.applicationDataRoot, registry, this.internalStore)
+    this.bookTransfer = new BookTransferService(this.applicationDataRoot, registry, this.internalStore,
+      (input) => this.createProject(input),
+      (input) => this.lifecycle.deleteRegistered(input))
     this.lifecycle = new ProjectLifecycleService(
       registry,
       this.workspace,

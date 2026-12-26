@@ -5,6 +5,7 @@ import { MobileBottomSheet, useMobileViewport } from "../../components/MobileBot
 
 import {
   exportBookZip,
+  exportLightBookZip,
   getBookCover,
   restoreBookZip,
   supportsBookTransfer,
@@ -147,11 +148,12 @@ export function ProjectLauncher({ onOpen, onCoverChanged }: Props): React.JSX.El
     }
   }
 
-  const exportBook = async (item: ProjectRailItem): Promise<void> => {
+  const exportBook = async (item: ProjectRailItem, light = false): Promise<void> => {
     setSelectedBook(undefined)
     setError(undefined); setNotice(undefined); setBusy(`zip:${item.projectId}`)
     try {
-      if (await exportBookZip(item) === "saved") setNotice(`《${item.displayName}》的 ZIP 已保存`)
+      const exporter = light ? exportLightBookZip : exportBookZip
+      if (await exporter(item) === "saved") setNotice(light ? `《${item.displayName}》的轻量 ZIP 已保存` : `《${item.displayName}》的 ZIP 已保存`)
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(undefined) }
   }
@@ -315,7 +317,10 @@ export function ProjectLauncher({ onOpen, onCoverChanged }: Props): React.JSX.El
                   >
                     更换封面
                   </button>
-                  {canTransfer && <button type="button" className="launcher-book-action" disabled={interactionLocked} onClick={() => { void exportBook(item) }}>导出 ZIP</button>}
+                  {canTransfer && <div className="launcher-book-export-row">
+                    <button type="button" className="launcher-book-action" title="完整整书迁移：含图治理、讨论与草稿" disabled={interactionLocked} onClick={() => { void exportBook(item) }}>导出 ZIP</button>
+                    <button type="button" className="launcher-book-action" data-testid="launcher-export-light-zip" title="轻量迁移：仅设定与正文，不含图治理数据" disabled={interactionLocked} onClick={() => { void exportBook(item, true) }}>轻量 ZIP</button>
+                  </div>}
                   <button
                     type="button"
                     className="launcher-book-action launcher-book-action--danger"
@@ -343,6 +348,7 @@ export function ProjectLauncher({ onOpen, onCoverChanged }: Props): React.JSX.El
           <button type="button" className="mobile-book-open" disabled={interactionLocked} onClick={() => { const item = selectedBook; setSelectedBook(undefined); void openBookCard(item) }}><BookOpen size={20} />打开</button>
           <button type="button" disabled={interactionLocked} onClick={() => { const item = selectedBook; setSelectedBook(undefined); void changeCover(item) }}><ImagePlus size={20} />更换封面</button>
           {canTransfer && <button type="button" disabled={interactionLocked} onClick={() => { void exportBook(selectedBook) }}><Download size={20} />导出 ZIP</button>}
+          {canTransfer && <button type="button" data-testid="launcher-export-light-zip" disabled={interactionLocked} onClick={() => { void exportBook(selectedBook, true) }}><Download size={20} />导出轻量 ZIP</button>}
           <button type="button" className="mobile-book-delete" disabled={interactionLocked} onClick={() => { setPendingDelete(selectedBook); setSelectedBook(undefined) }}><Trash2 size={20} />删除</button>
         </div>
       </MobileBottomSheet>}

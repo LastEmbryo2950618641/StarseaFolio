@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { afterEach, expect, it } from "vitest"
+import { unzipSync } from "fflate"
 import { PROTOCOL_VERSION } from "@starseafolio/contracts"
 import { BackendContainer, BackendFacade } from "../src/index.js"
 import { openProjectDatabase } from "../src/infrastructure/sqlite/sqlite-database.js"
@@ -97,6 +98,60 @@ it("moves a published chapter, editable draft, character, and discussion receipt
     const { versions } = await rpc<{ versions: { body: string }[] }>(desktop, "chapter.revision.draftVersion.list", { ...target, revisionTaskId: task })
     expect(versions.map(v => v.body)).toEqual([draft, draft + "\n电脑续写。"])
     expect(await rpc(desktop, "chapter.list", target)).toHaveLength(1)
+  } finally { await desktop.close() }
+}, 120_000)
+
+it("exports a lightweight workspace-only ZIP and imports it as a fresh book without graph data", async () => {
+  const oldRuntime = process.env.WORLDSEED_RUNTIME, oldDriver = process.env.WORLDSEED_SQLITE_DRIVER
+  process.env.WORLDSEED_RUNTIME = "android"; process.env.WORLDSEED_SQLITE_DRIVER = "node"
+  const harness = await openChapterHarness("轻量迁移的书")
+  const source = { ...harness, facade: new BackendFacade(harness.container, { localManualDrafts: true, automaticEvolutionEnabled: false }) }
+  roots.push(source.root)
+  const computer = await mkdtemp(join(tmpdir(), "starsea-light-transfer-")); roots.push(computer)
+  const app = join(computer, "data"), transfer = join(computer, "light.zip")
+  const scope = { projectId: source.projectId, workspaceRootRef: source.workspaceRootRef }
+  const coverDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR2kAAAAASUVORK5CYII="
+  let person: string, bytes: number
+  try {
+    await seedCommittedChapter(source)
+    person = await readFile(join(source.workspaceRootRef, "设定集/人物/主角.json"), "utf8")
+    const exported = await rpc<{ ticket: string; bytes: number }>(source.facade, "project.exportLightZip", { ...scope, displayName: "轻量迁移的书", coverDataUrl })
+    bytes = exported.bytes
+    const archive = await readFile(join(source.applicationDataRoot, "book-transfer", `out-${exported.ticket}.zip`))
+    expect(archive.length).toBe(bytes)
+    const names = Object.keys(unzipSync(archive))
+    expect(names).toContain("starsea-book-lite.json")
+    expect(names).not.toContain("starsea-book.json")
+    expect(names).not.toContain("project/tables.json")
+    expect(names.some(name => name.includes("/章节正文/"))).toBe(true)
+    expect(names.some(name => name.startsWith("workspace/.folio/"))).toBe(false)
+    await writeFile(transfer, archive)
+  } finally {
+    await source.facade.close()
+    if (oldRuntime === undefined) delete process.env.WORLDSEED_RUNTIME; else process.env.WORLDSEED_RUNTIME = oldRuntime
+    if (oldDriver === undefined) delete process.env.WORLDSEED_SQLITE_DRIVER; else process.env.WORLDSEED_SQLITE_DRIVER = oldDriver
+  }
+  const open = async () => new BackendFacade(await BackendContainer.open({ applicationDataRoot: app, promptPackageRoot }))
+  let desktop = await open()
+  const upload = async (path: string) => {
+    const ticket = randomUUID()
+    await mkdir(join(app, "book-transfer"), { recursive: true })
+    await copyFile(transfer, join(app, "book-transfer", `in-${ticket}.zip`))
+    return rpc<{ projectId: string; displayName: string; workspaceRootRef: string; coverDataUrl?: string }>(desktop, "project.importZip", { workspaceRootRef: path, ticket })
+  }
+  try {
+    const first = await upload(join(computer, "books", "light-1"))
+    expect(first).toMatchObject({ displayName: "轻量迁移的书", coverDataUrl, workspaceRootRef: join(computer, "books", "light-1") })
+    expect(first.projectId).not.toBe(source.projectId)
+    expect(await readFile(join(first.workspaceRootRef, "设定集/人物/主角.json"), "utf8")).toBe(person)
+    expect(await rpc(desktop, "chapter.list", { projectId: first.projectId, workspaceRootRef: first.workspaceRootRef })).toEqual([])
+    expect(await rpc<{ messages: unknown[] }>(desktop, "synopsis.conversation.list", { projectId: first.projectId, workspaceRootRef: first.workspaceRootRef })).toMatchObject({ messages: [] })
+    expect(bytes).toBeLessThan(1024 * 1024)
+    const second = await upload(join(computer, "books", "light-2"))
+    expect(second.projectId).not.toBe(first.projectId)
+    await desktop.close(); desktop = await open()
+    await rpc(desktop, "project.open", { projectId: first.projectId, workspaceRootRef: first.workspaceRootRef })
+    expect(await readFile(join(first.workspaceRootRef, "设定集/人物/主角.json"), "utf8")).toBe(person)
   } finally { await desktop.close() }
 }, 120_000)
 

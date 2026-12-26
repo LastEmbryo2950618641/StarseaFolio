@@ -241,6 +241,10 @@ export class BackendFacade {
           if (runtime?.projectId === payload.projectId) await runtime.waitForHistoryWrites()
         })
       }
+      case "project.exportLightZip": {
+        const payload = projectExportZipPayloadSchema.parse(request.payload)
+        return this.container.bookTransfer.exportLight(payload)
+      }
       case "project.importZip":
         return this.container.bookTransfer.import(projectImportZipPayloadSchema.parse(request.payload), this.container.now())
       case "project.create": {

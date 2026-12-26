@@ -50,8 +50,8 @@ export function WorkNamePromptDialog({ folderLabel, onConfirm, onCancel, onResto
         </label>
         <p>可跳过；跳过后默认使用「{DEFAULT_WORK_NAME}」。</p>
         {onRestoreZip && <div className="work-name-restore">
-          <button type="button" disabled={busy} onClick={onRestoreZip} data-testid="work-name-restore-zip">从 ZIP 恢复书籍</button>
-          <p>已有整书包？恢复原书名、设定、章节和讨论，不需要填写作品名。</p>
+          <button type="button" disabled={busy} onClick={onRestoreZip} data-testid="work-name-restore-zip">从 ZIP 恢复 / 导入书籍</button>
+          <p>整书包恢复书名、设定、章节、草稿与讨论；轻量包只导入设定和正文，不含图治理数据，均不需要填写作品名。</p>
         </div>}
         {error && <p className="form-error" role="alert">{error}</p>}
         {busy && <p role="status">正在处理书籍，请稍候…</p>}

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest"
 
 import { ProjectLauncher } from "../src/features/projects/ProjectLauncher.js"
 import { WorkNamePromptDialog } from "../src/features/projects/WorkNamePromptDialog.js"
-import { exportBookZip, restoreBookZip } from "../src/api/client.js"
+import { exportBookZip, exportLightBookZip, restoreBookZip } from "../src/api/client.js"
 import { isUnderWorkDirectories } from "../src/features/projects/book-path.js"
 import { defaultBookCoverSrc } from "../src/features/projects/default-book-cover.js"
 import { RemoveWorkDirectoryDialog } from "../src/features/settings/RemoveWorkDirectoryDialog.js"
@@ -68,18 +68,24 @@ describe("ProjectLauncher", () => {
   it("restores the selected archive without first creating a blank book; cancellation does nothing", async () => {
     const zip = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce("upload")
     const book = { projectId: "book", displayName: "离线记录", workspaceRootRef: "/books/restored" }
-    const invoke = vi.fn().mockResolvedValueOnce({ ok: true, data: book }).mockResolvedValueOnce({ ok: true, data: { ticket: "download" } })
+    const invoke = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: book })
+      .mockResolvedValueOnce({ ok: true, data: { ticket: "download" } })
+      .mockResolvedValueOnce({ ok: true, data: { ticket: "light-download" } })
     const save = vi.fn().mockResolvedValue("saved")
     vi.stubGlobal("window", { worldseed: { invoke, pickBookZip: zip, saveBookZip: save, getBookCover: async () => undefined } })
     try {
       const dialog = renderToStaticMarkup(React.createElement(WorkNamePromptDialog, { folderLabel: "restored", onCancel: vi.fn(), onConfirm: vi.fn(), onRestoreZip: vi.fn() }))
-      expect(dialog).toContain("从 ZIP 恢复书籍")
+      expect(dialog).toContain("从 ZIP 恢复 / 导入书籍")
       expect(await restoreBookZip(book.workspaceRootRef)).toBeUndefined()
       expect(invoke).not.toHaveBeenCalled()
       expect(await restoreBookZip(book.workspaceRootRef)).toEqual(book)
       expect(await exportBookZip(book)).toBe("saved")
-      expect(invoke.mock.calls.map(([request]) => request.method)).toEqual(["project.importZip", "project.exportZip"])
+      expect(await exportLightBookZip(book)).toBe("saved")
+      expect(invoke.mock.calls.map(([request]) => request.method)).toEqual(["project.importZip", "project.exportZip", "project.exportLightZip"])
       expect(save).toHaveBeenCalledWith("download", "离线记录.zip")
+      expect(save).toHaveBeenCalledWith("light-download", "离线记录-轻量.zip")
+      expect(invoke.mock.calls[2]![0].payload).toMatchObject({ displayName: "离线记录" })
     } finally { vi.unstubAllGlobals() }
   })
 

@@ -232,7 +232,7 @@ export function createAccountGate(options) {
       throw new AccountInputError("请求无效")
     }
     // Device-local ZIP tickets are not multi-tenant upload capabilities.
-    if (request.method === "project.importZip" || request.method === "project.exportZip") {
+    if (request.method === "project.importZip" || request.method === "project.exportZip" || request.method === "project.exportLightZip") {
       sendJson(res, 200, rpcFail(request.requestId, "整书 ZIP 迁移请使用安卓或电脑本机客户端"))
       return
     }

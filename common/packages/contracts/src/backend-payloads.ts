@@ -124,6 +124,7 @@ export type ProjectRenamePayload = z.infer<typeof projectRenamePayloadSchema>
 
 export const BOOK_ZIP_MAX_BYTES = 64 * 1024 * 1024
 export const projectExportZipPayloadSchema = projectSettingsReadPayloadSchema.extend({
+  displayName: z.string().min(1).max(200).optional(),
   coverDataUrl: z.string().max(8 * 1024 * 1024).regex(/^data:image\/(?:png|jpeg|webp|gif|bmp);base64,[A-Za-z0-9+/]+=*$/u).optional(),
 })
 export const projectImportZipPayloadSchema = projectWorkspacePayloadSchema.extend({ ticket: idSchema })
@@ -900,6 +901,7 @@ export type FolioActionDrainPayload = z.infer<typeof folioActionDrainPayloadSche
 export const backendPayloadSchemas = {
   "project.create": projectCreatePayloadSchema,
   "project.exportZip": projectExportZipPayloadSchema,
+  "project.exportLightZip": projectExportZipPayloadSchema,
   "project.importZip": projectImportZipPayloadSchema,
   "project.open": projectWorkspacePayloadSchema,
   "project.list": projectListPayloadSchema,

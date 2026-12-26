@@ -4,8 +4,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { BOOK_ZIP_MAX_BYTES, idSchema } from "@starseafolio/contracts"
 import type { ProjectRegistryRepository } from "../../application/projects/index.js"
 import { restoreBookTables } from "../sqlite/book-transfer-data.js"
+import { openNativeDatabase } from "../sqlite/sqlite-database.js"
 import { NodeInternalStoreAdapter } from "./node-internal-store-adapter.js"
-import { exportBookZip, parseBookZip } from "./book-transfer-zip.js"
+import { detectBookZipKind, exportBookZip, exportLightBookZip, parseBookZip, parseLightBookZip } from "./book-transfer-zip.js"
 
 export function bookTransferPath(appRoot: string, direction: "in" | "out", ticket: string) {
   return join(appRoot, "book-transfer", `${direction}-${idSchema.parse(ticket)}.zip`)
@@ -20,17 +21,77 @@ const inside = (root: string, child: string) => { const p = relative(root, child
 
 export class BookTransferService {
   constructor(private readonly appRoot: string, private readonly registry: ProjectRegistryRepository,
-    private readonly internal: NodeInternalStoreAdapter) {}
+    private readonly internal: NodeInternalStoreAdapter,
+    private readonly createProject: (input: { projectId: string; displayName: string; workspaceRootRef: string }) => Promise<unknown>,
+    private readonly deleteRegistered: (input: { projectId: string; workspaceRootRef: string; mode: "keep_data" | "include_data" }) => Promise<void>) {}
+
+  private async writeExportZip(zip: Buffer) {
+    const ticket = randomUUID(), file = bookTransferPath(this.appRoot, "out", ticket)
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 })
+    await writeFile(file, zip, { flag: "wx", mode: 0o600 })
+    return { ticket, bytes: zip.length }
+  }
 
   async export(input: { projectId: string; workspaceRootRef: string; coverDataUrl?: string | undefined }, beforeSnapshot?: () => Promise<void>) {
     const book = await this.registry.findById(input.projectId)
     if (!book || book.workspaceRootRef !== await realpath(input.workspaceRootRef)) throw new Error("导出的书籍和本机注册记录不一致")
     const store = await this.internal.inspectProject(book.projectId, book.workspaceRootRef, book.internalStoreRef)
     const zip = await exportBookZip(book.workspaceRootRef, store, input.coverDataUrl, beforeSnapshot)
-    const ticket = randomUUID(), file = bookTransferPath(this.appRoot, "out", ticket)
-    await mkdir(dirname(file), { recursive: true, mode: 0o700 })
-    await writeFile(file, zip, { flag: "wx", mode: 0o600 })
-    return { ticket, bytes: zip.length }
+    return this.writeExportZip(zip)
+  }
+
+  async exportLight(input: { projectId: string; workspaceRootRef: string; displayName?: string | undefined; coverDataUrl?: string | undefined }) {
+    const book = await this.registry.findById(input.projectId)
+    if (!book || book.workspaceRootRef !== await realpath(input.workspaceRootRef)) throw new Error("导出的书籍和本机注册记录不一致")
+    let displayName = input.displayName?.trim()
+    if (!displayName) {
+      const store = await this.internal.inspectProject(book.projectId, book.workspaceRootRef, book.internalStoreRef)
+      const db = openNativeDatabase(store.projectDatabaseRef)
+      try {
+        const row = db.prepare("SELECT name FROM projects LIMIT 1").all([])[0] as { name?: unknown } | undefined
+        displayName = typeof row?.name === "string" ? row.name : basename(book.workspaceRootRef)
+      } finally { db.close() }
+    }
+    const zip = await exportLightBookZip(book.workspaceRootRef, displayName, input.coverDataUrl)
+    return this.writeExportZip(zip)
+  }
+
+  private async lightWorkspacePath(requested: string) {
+    if (!isAbsolute(requested)) throw new Error("请选择本机书库中的新目录")
+    const parent = dirname(resolve(requested))
+    if (parent === resolve(requested)) throw new Error("不能恢复到磁盘根目录")
+    await mkdir(parent, { recursive: true })
+    const workspace = join(await realpath(parent), basename(resolve(requested)))
+    const app = await realpath(this.appRoot)
+    if (inside(workspace, app) || (inside(app, workspace) && !inside(join(app, "books"), workspace)) || workspace === join(app, "books")) throw new Error("工作区与内部书库不能重叠")
+    try { await mkdir(workspace) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      if ((await readdir(workspace)).length > 0) throw new Error("目标目录已有文件，请选择新的书籍目录，避免覆盖现有内容。")
+    }
+    return workspace
+  }
+
+  private async importLight(buffer: Buffer, workspaceRootRef: string) {
+    const archive = await parseLightBookZip(buffer)
+    const workspace = await this.lightWorkspacePath(workspaceRootRef)
+    const projectId = randomUUID()
+    let created = false
+    try {
+      await this.createProject({ projectId, displayName: archive.displayName, workspaceRootRef: workspace })
+      created = true
+      for (const [relative, data] of archive.files) {
+        const target = join(workspace, ...relative.split("/"))
+        if (!inside(workspace, target)) throw new Error(`ZIP 条目路径不可跨端使用：${relative}`)
+        await mkdir(dirname(target), { recursive: true })
+        await writeFile(target, data)
+      }
+      return { projectId, workspaceRootRef: workspace, displayName: archive.displayName,
+        ...(archive.coverDataUrl === undefined ? {} : { coverDataUrl: archive.coverDataUrl }) }
+    } catch (error) {
+      if (created) await this.deleteRegistered({ projectId, workspaceRootRef: workspace, mode: "include_data" }).catch(() => undefined)
+      await rm(workspace, { recursive: true, force: true })
+      throw error
+    }
   }
 
   async import(input: { ticket: string; workspaceRootRef: string }, now: number) {
@@ -40,7 +101,9 @@ export class BookTransferService {
     try {
       const meta = await lstat(claimed)
       if (!meta.isFile() || meta.size > BOOK_ZIP_MAX_BYTES) throw new Error("书籍 ZIP 不是普通文件或超过 64 MiB")
-      const archive = await parseBookZip(await readFile(claimed))
+      const buffer = await readFile(claimed)
+      if (await detectBookZipKind(buffer) === "lite") return this.importLight(buffer, input.workspaceRootRef)
+      const archive = await parseBookZip(buffer)
       if (await this.registry.findById(archive.projectId)) throw new Error("此书已存在于本机书架，未覆盖现有版本。请直接打开已有书籍，或在另一台设备恢复。")
       if (!isAbsolute(input.workspaceRootRef)) throw new Error("请选择本机书库中的新目录")
       const requested = resolve(input.workspaceRootRef), parent = dirname(requested)

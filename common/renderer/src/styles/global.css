@@ -4640,6 +4640,15 @@ a.project-rail-download {
   opacity: 1;
   pointer-events: auto;
 }
+.launcher-book-export-row {
+  display: flex;
+  gap: 4px;
+}
+.launcher-book-export-row .launcher-book-action {
+  flex: 1;
+  min-width: 0;
+  padding: 0 4px;
+}
 .launcher-book-action {
   height: 28px;
   border-radius: 6px;

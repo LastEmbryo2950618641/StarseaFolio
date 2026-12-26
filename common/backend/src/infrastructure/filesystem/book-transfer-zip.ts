@@ -12,12 +12,15 @@ import { dataVersion, readBookTables } from "../sqlite/book-transfer-data.js"
 import type { InternalProjectStore } from "../../application/workspace/index.js"
 
 const MAX_ENTRIES = 12_000, MAX_TOTAL = 192 * 1024 * 1024
+const LITE_MAX_TOTAL = BOOK_ZIP_MAX_BYTES
 const nameOfManifest = "starsea-book.json", nameOfData = "project/tables.json"
+const nameOfLiteManifest = "starsea-book-lite.json"
 const hash = (data: Uint8Array) => createHash("sha256").update(data).digest("hex")
 const json = (value: unknown) => Buffer.from(JSON.stringify(value))
 const topDirs: readonly string[] = fixedTopLevelDirectories
 const coverPattern = /^workspace\/\.worldseed\/cover\.(png|jpe?g|gif|webp|bmp)$/iu
-const maxSize = (path: string) => path === nameOfData ? 96 * 1024 * 1024 : path === nameOfManifest ? 4 * 1024 * 1024 : 32 * 1024 * 1024
+const maxSize = (path: string) => path === nameOfData ? 96 * 1024 * 1024 : path === nameOfManifest || path === nameOfLiteManifest ? 4 * 1024 * 1024 : 32 * 1024 * 1024
+const isFolioRuntimePath = (name: string) => name === "workspace/.folio/" || name.startsWith("workspace/.folio/")
 
 function safePath(path: string) {
   const bare = path.replace(/\/$/u, "")
@@ -136,4 +139,101 @@ export async function parseBookZip(buffer: Buffer) {
   const ui = files.get("workspace/.folio/ui-state.json")
   if (ui) folioUiStateSchema.parse(JSON.parse(ui.toString("utf8")))
   return { projectId: manifest.projectId, data, files, ...(cover ? { coverDataUrl: `data:image/${type === "jpg" ? "jpeg" : type};base64,${files.get(cover)!.toString("base64")}` } : {}) }
+}
+
+/**
+ * Lightweight book archive: workspace directories and prose/setting files only.
+ * No graph database, discussion history, checkpoints, or .folio UI runtime state.
+ */
+export async function exportLightBookZip(workspace: string, displayName: string, coverDataUrl?: string): Promise<Buffer> {
+  const name = displayName.trim()
+  if (!name || name.length > 200) throw new Error("书籍名称无效")
+  if (coverDataUrl) {
+    const [, type, bytes] = /^data:image\/(png|jpeg|gif|webp|bmp);base64,(.+)$/u.exec(coverDataUrl) ?? []
+    if (!type || !bytes) throw new Error("书籍封面格式无效")
+    if (Buffer.from(bytes, "base64").length > 6 * 1024 * 1024) throw new Error("书籍封面过大")
+  }
+  const items = (await inventory(workspace, "workspace")).filter(item => !isFolioRuntimePath(item.name))
+  const entries: Record<string, Uint8Array> = Object.create(null)
+  let total = 0
+  for (const item of items) {
+    if (item.name.endsWith("/")) entries[item.name] = Buffer.alloc(0)
+    else {
+      if (total + item.size > LITE_MAX_TOTAL) throw new Error("轻量书籍 ZIP 超过 64 MiB 限制")
+      entries[item.name] = await readFile(item.path)
+      total += item.size
+    }
+  }
+  const names = Object.keys(entries)
+  if (names.length >= MAX_ENTRIES || new Set(names.map(keyOf)).size !== names.length) throw new Error("书籍包含过多或在目标平台重名的文件")
+  entries[nameOfLiteManifest] = json({
+    format: "starseafolio.book.lite", version: 1, name,
+    files: Object.fromEntries(names.map(k => [k, hash(entries[k]!)])),
+    ...(coverDataUrl ? { coverDataUrl } : {}),
+  })
+  const zip = Buffer.from(zipSync(entries, { level: 4 }))
+  if (zip.length > BOOK_ZIP_MAX_BYTES) throw new Error("轻量书籍 ZIP 超过 64 MiB 限制")
+  return zip
+}
+
+export async function detectBookZipKind(buffer: Buffer): Promise<"full" | "lite"> {
+  if (buffer.length > BOOK_ZIP_MAX_BYTES) throw new Error("书籍 ZIP 不是普通文件或超过 64 MiB")
+  const zip = await fromBufferPromise(buffer, { strictFileNames: true, validateEntrySizes: true }).catch(() => { throw new Error("不是有效的整书 ZIP，或文件已损坏") })
+  try {
+    for await (const entry of zip.eachEntry()) {
+      if (entry.fileName === nameOfLiteManifest) return "lite"
+      if (entry.fileName === nameOfManifest || entry.fileName === nameOfData) return "full"
+    }
+    throw new Error("不是受支持的星海余页整书迁移包，或清单不完整")
+  } finally { zip.close() }
+}
+
+export async function parseLightBookZip(buffer: Buffer) {
+  const files = new Map<string, Buffer>(), keys = new Set<string>()
+  if (buffer.length > BOOK_ZIP_MAX_BYTES) throw new Error("轻量书籍 ZIP 超过 64 MiB 限制")
+  const zip = await fromBufferPromise(buffer, { strictFileNames: true, validateEntrySizes: true }).catch(() => { throw new Error("不是有效的整书 ZIP，或文件已损坏") })
+  try {
+    if (zip.entryCount > MAX_ENTRIES) throw new Error("ZIP 条目过多")
+    let total = 0
+    for await (const entry of zip.eachEntry()) {
+      const name = entry.fileName, key = keyOf(name), kind = (entry.externalFileAttributes >>> 16) & 0xf000
+      safePath(name)
+      if ((name !== nameOfLiteManifest && !allowed(name)) || isFolioRuntimePath(name) || keys.has(key) || entry.isEncrypted()
+        || (kind !== 0 && kind !== (name.endsWith("/") ? 0x4000 : 0x8000))) throw new Error(`ZIP 包含不支持或重复的条目：${name}`)
+      keys.add(key); total += entry.uncompressedSize
+      if (total > LITE_MAX_TOTAL || entry.uncompressedSize > maxSize(name) || (name.endsWith("/") && entry.uncompressedSize !== 0)) throw new Error("ZIP 解压大小超过限制")
+      const stream = await zip.openReadStreamPromise(entry), chunks: Buffer[] = []
+      let bytes = 0
+      for await (const chunk of stream) {
+        bytes += chunk.length
+        if (bytes > entry.uncompressedSize) throw new Error("ZIP 条目长度不符")
+        chunks.push(chunk as Buffer)
+      }
+      const data = Buffer.concat(chunks, bytes)
+      if (bytes !== entry.uncompressedSize || crc32(data) !== entry.crc32) throw new Error(`ZIP 完整性校验失败：${name}`)
+      files.set(name, data)
+    }
+  } finally { zip.close() }
+  const raw = files.get(nameOfLiteManifest)?.toString("utf8")
+  const manifest = raw === undefined ? null : JSON.parse(raw) as {
+    format: string; version: number; name: string; files: Record<string,string>; coverDataUrl?: string
+  } | null
+  files.delete(nameOfLiteManifest)
+  const workspaceFiles = new Map<string, Buffer>()
+  for (const [name, data] of files) {
+    if (!name.startsWith("workspace/") || name.endsWith("/")) continue
+    workspaceFiles.set(name.slice(10), data)
+  }
+  if (!manifest || manifest.format !== "starseafolio.book.lite" || manifest.version !== 1
+    || typeof manifest.name !== "string" || !manifest.name.trim() || manifest.name.length > 200
+    || !manifest.files || Object.keys(manifest.files).length !== files.size || workspaceFiles.size === 0) {
+    throw new Error("不是受支持的星海余页轻量书籍包，或清单不完整")
+  }
+  for (const [name, data] of files) if (manifest.files[name] !== hash(data)) throw new Error(`书籍包清单校验失败：${name}`)
+  const coverDataUrl = manifest.coverDataUrl
+  if (coverDataUrl !== undefined && !/^data:image\/(?:png|jpeg|gif|webp|bmp);base64,[A-Za-z0-9+/]+=*$/u.test(coverDataUrl)
+    || (coverDataUrl !== undefined && Buffer.from(coverDataUrl.split(",")[1] ?? "", "base64").length > 6 * 1024 * 1024)) {
+    throw new Error("书籍包封面异常")
+  }
+  return { displayName: manifest.name.trim(), files: workspaceFiles, ...(coverDataUrl ? { coverDataUrl } : {}) }
 }

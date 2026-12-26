@@ -3,6 +3,7 @@ import { z } from "zod"
 export const backendMethodValues = [
   "project.create",
   "project.exportZip",
+  "project.exportLightZip",
   "project.importZip",
   "project.open",
   "project.list",

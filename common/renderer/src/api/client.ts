@@ -307,6 +307,18 @@ export async function exportBookZip(item: OpenProject): Promise<"saved" | "reque
   return bridge.saveBookZip(ticket, `${name}.zip`)
 }
 
+export async function exportLightBookZip(item: OpenProject): Promise<"saved" | "requested" | "cancelled"> {
+  const bridge = getStarseaFolioBridge()
+  if (!bridge?.saveBookZip) throw new Error("请使用支持整书迁移的本机客户端")
+  const coverDataUrl = await getBookCover(item.workspaceRootRef)
+  const { ticket } = await invokeBackend<{ ticket: string }>("project.exportLightZip", {
+    projectId: item.projectId, workspaceRootRef: item.workspaceRootRef, displayName: item.displayName,
+    ...(coverDataUrl ? { coverDataUrl } : {}),
+  })
+  const name = item.displayName.replace(/[<>:"/\\|?*]/gu, "_").slice(0, 82).trim() || "书籍"
+  return bridge.saveBookZip(ticket, `${name}-轻量.zip`)
+}
+
 export async function restoreBookZip(workspaceRootRef: string): Promise<OpenProject | undefined> {
   const bridge = getStarseaFolioBridge()
   if (!bridge?.pickBookZip) throw new Error("请使用支持整书迁移的本机客户端")
