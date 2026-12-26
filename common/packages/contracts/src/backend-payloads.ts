@@ -127,6 +127,16 @@ export const projectExportZipPayloadSchema = projectSettingsReadPayloadSchema.ex
   displayName: z.string().min(1).max(200).optional(),
   coverDataUrl: z.string().max(8 * 1024 * 1024).regex(/^data:image\/(?:png|jpeg|webp|gif|bmp);base64,[A-Za-z0-9+/]+=*$/u).optional(),
 })
+export const projectExportProgressPayloadSchema = z.object({})
+export const bookExportProgressSchema = z.object({
+  active: z.boolean(),
+  percent: z.number().int().min(0).max(100),
+  phase: z.enum(["idle", "preparing", "reading", "compressing", "saving", "done", "failed"]),
+  label: z.string().max(200),
+  kind: z.enum(["full", "light"]).optional(),
+  displayName: z.string().max(200).optional(),
+})
+export type BookExportProgress = z.infer<typeof bookExportProgressSchema>
 export const projectImportZipPayloadSchema = projectWorkspacePayloadSchema.extend({ ticket: idSchema })
 
 export const projectDeletePayloadSchema = projectSettingsReadPayloadSchema.extend({
@@ -902,6 +912,7 @@ export const backendPayloadSchemas = {
   "project.create": projectCreatePayloadSchema,
   "project.exportZip": projectExportZipPayloadSchema,
   "project.exportLightZip": projectExportZipPayloadSchema,
+  "project.exportProgress": projectExportProgressPayloadSchema,
   "project.importZip": projectImportZipPayloadSchema,
   "project.open": projectWorkspacePayloadSchema,
   "project.list": projectListPayloadSchema,

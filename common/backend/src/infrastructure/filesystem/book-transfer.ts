@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto"
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
-import { BOOK_ZIP_MAX_BYTES, idSchema } from "@starseafolio/contracts"
+import { BOOK_ZIP_MAX_BYTES, idSchema, type BookExportProgress } from "@starseafolio/contracts"
 import type { ProjectRegistryRepository } from "../../application/projects/index.js"
 import { restoreBookTables } from "../sqlite/book-transfer-data.js"
 import { openNativeDatabase } from "../sqlite/sqlite-database.js"
 import { NodeInternalStoreAdapter } from "./node-internal-store-adapter.js"
-import { detectBookZipKind, exportBookZip, exportLightBookZip, parseBookZip, parseLightBookZip } from "./book-transfer-zip.js"
+import { detectBookZipKind, exportBookZip, exportLightBookZip, parseBookZip, parseLightBookZip, type BookZipProgress } from "./book-transfer-zip.js"
 
 export function bookTransferPath(appRoot: string, direction: "in" | "out", ticket: string) {
   return join(appRoot, "book-transfer", `${direction}-${idSchema.parse(ticket)}.zip`)
@@ -25,6 +25,34 @@ export class BookTransferService {
     private readonly createProject: (input: { projectId: string; displayName: string; workspaceRootRef: string }) => Promise<unknown>,
     private readonly deleteRegistered: (input: { projectId: string; workspaceRootRef: string; mode: "keep_data" | "include_data" }) => Promise<void>) {}
 
+  private progressState: BookExportProgress = { active: false, percent: 0, phase: "idle", label: "" }
+
+  public progress(): BookExportProgress {
+    return this.progressState
+  }
+
+  private beginProgress(kind: "full" | "light", displayName: string) {
+    this.progressState = { active: true, percent: 0, phase: "preparing", label: "正在准备打包…", kind, displayName }
+  }
+
+  private reportProgress(kind: "full" | "light", displayName: string): BookZipProgress {
+    return (percent, label) => {
+      this.progressState = {
+        active: true, percent,
+        phase: percent >= 100 ? "done" : percent >= 70 ? "compressing" : "reading",
+        label, kind, displayName,
+      }
+    }
+  }
+
+  private finishProgress(kind: "full" | "light", displayName: string) {
+    this.progressState = { active: false, percent: 100, phase: "done", label: "打包完成，正在保存文件…", kind, displayName }
+  }
+
+  private failProgress() {
+    this.progressState = { active: false, percent: 0, phase: "failed", label: "打包失败" }
+  }
+
   private async writeExportZip(zip: Buffer) {
     const ticket = randomUUID(), file = bookTransferPath(this.appRoot, "out", ticket)
     await mkdir(dirname(file), { recursive: true, mode: 0o700 })
@@ -35,9 +63,19 @@ export class BookTransferService {
   async export(input: { projectId: string; workspaceRootRef: string; coverDataUrl?: string | undefined }, beforeSnapshot?: () => Promise<void>) {
     const book = await this.registry.findById(input.projectId)
     if (!book || book.workspaceRootRef !== await realpath(input.workspaceRootRef)) throw new Error("导出的书籍和本机注册记录不一致")
-    const store = await this.internal.inspectProject(book.projectId, book.workspaceRootRef, book.internalStoreRef)
-    const zip = await exportBookZip(book.workspaceRootRef, store, input.coverDataUrl, beforeSnapshot)
-    return this.writeExportZip(zip)
+    const displayName = basename(book.workspaceRootRef)
+    this.beginProgress("full", displayName)
+    try {
+      const store = await this.internal.inspectProject(book.projectId, book.workspaceRootRef, book.internalStoreRef)
+      const report = this.reportProgress("full", displayName)
+      const zip = await exportBookZip(book.workspaceRootRef, store, input.coverDataUrl, beforeSnapshot, report)
+      const result = await this.writeExportZip(zip)
+      this.finishProgress("full", displayName)
+      return result
+    } catch (error) {
+      this.failProgress()
+      throw error
+    }
   }
 
   async exportLight(input: { projectId: string; workspaceRootRef: string; displayName?: string | undefined; coverDataUrl?: string | undefined }) {
@@ -52,8 +90,17 @@ export class BookTransferService {
         displayName = typeof row?.name === "string" ? row.name : basename(book.workspaceRootRef)
       } finally { db.close() }
     }
-    const zip = await exportLightBookZip(book.workspaceRootRef, displayName, input.coverDataUrl)
-    return this.writeExportZip(zip)
+    this.beginProgress("light", displayName)
+    try {
+      const report = this.reportProgress("light", displayName)
+      const zip = await exportLightBookZip(book.workspaceRootRef, displayName, input.coverDataUrl, report)
+      const result = await this.writeExportZip(zip)
+      this.finishProgress("light", displayName)
+      return result
+    } catch (error) {
+      this.failProgress()
+      throw error
+    }
   }
 
   private async lightWorkspacePath(requested: string) {

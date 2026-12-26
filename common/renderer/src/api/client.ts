@@ -1,6 +1,7 @@
 import { modelProxyOptions } from "../features/settings/network-preferences.js"
 import {
   PROTOCOL_VERSION,
+  type BookExportProgress,
   type ChapterRevisionReadResult,
   type ChapterSummary,
   type BackendMethod,
@@ -296,25 +297,60 @@ export function supportsBookTransfer(): boolean {
   return !!bridge?.pickBookZip && !!bridge.saveBookZip
 }
 
-export async function exportBookZip(item: OpenProject): Promise<"saved" | "requested" | "cancelled"> {
+export type BookExportProgressListener = (progress: BookExportProgress) => void
+
+async function invokeExportWithProgress(
+  method: "project.exportZip" | "project.exportLightZip",
+  payload: unknown,
+  onProgress?: BookExportProgressListener,
+): Promise<{ ticket: string }> {
+  const request = invokeBackend<{ ticket: string }>(method, payload)
+  let polling = true
+  const poll = (async () => {
+    while (polling) {
+      let progress: BookExportProgress | undefined
+      try {
+        progress = await invokeBackend<BookExportProgress>("project.exportProgress", {})
+      } catch {
+        // A backend without progress reporting still completes the export normally.
+      }
+      if (progress !== undefined) onProgress?.(progress)
+      if (progress?.phase === "done" || !polling) break
+      await new Promise(resolve => setTimeout(resolve, 120))
+    }
+  })()
+  try {
+    const result = await request
+    polling = false
+    await poll.catch(() => undefined)
+    onProgress?.({ active: false, percent: 100, phase: "done", label: "打包完成，正在保存文件…" })
+    return result
+  } catch (error) {
+    polling = false
+    await poll.catch(() => undefined)
+    throw error
+  }
+}
+
+export async function exportBookZip(item: OpenProject, onProgress?: BookExportProgressListener): Promise<"saved" | "requested" | "cancelled"> {
   const bridge = getStarseaFolioBridge()
   if (!bridge?.saveBookZip) throw new Error("请使用支持整书迁移的本机客户端")
   const coverDataUrl = await getBookCover(item.workspaceRootRef)
-  const { ticket } = await invokeBackend<{ ticket: string }>("project.exportZip", {
+  const { ticket } = await invokeExportWithProgress("project.exportZip", {
     projectId: item.projectId, workspaceRootRef: item.workspaceRootRef, ...(coverDataUrl ? { coverDataUrl } : {}),
-  })
+  }, onProgress)
   const name = item.displayName.replace(/[<>:"/\\|?*]/gu, "_").slice(0, 90).trim() || "书籍"
   return bridge.saveBookZip(ticket, `${name}.zip`)
 }
 
-export async function exportLightBookZip(item: OpenProject): Promise<"saved" | "requested" | "cancelled"> {
+export async function exportLightBookZip(item: OpenProject, onProgress?: BookExportProgressListener): Promise<"saved" | "requested" | "cancelled"> {
   const bridge = getStarseaFolioBridge()
   if (!bridge?.saveBookZip) throw new Error("请使用支持整书迁移的本机客户端")
   const coverDataUrl = await getBookCover(item.workspaceRootRef)
-  const { ticket } = await invokeBackend<{ ticket: string }>("project.exportLightZip", {
+  const { ticket } = await invokeExportWithProgress("project.exportLightZip", {
     projectId: item.projectId, workspaceRootRef: item.workspaceRootRef, displayName: item.displayName,
     ...(coverDataUrl ? { coverDataUrl } : {}),
-  })
+  }, onProgress)
   const name = item.displayName.replace(/[<>:"/\\|?*]/gu, "_").slice(0, 82).trim() || "书籍"
   return bridge.saveBookZip(ticket, `${name}-轻量.zip`)
 }

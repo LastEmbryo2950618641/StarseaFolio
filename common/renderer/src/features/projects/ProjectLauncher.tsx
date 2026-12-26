@@ -17,6 +17,7 @@ import {
 } from "../../api/client.js"
 import { folderLabelFromPath, isUnderWorkDirectories } from "./book-path.js"
 import { defaultBookCoverSrc } from "./default-book-cover.js"
+import { BookExportProgressDialog, type BookExportProgressState } from "./BookExportProgressDialog.js"
 import { DeleteBookDialog } from "./DeleteBookDialog.js"
 import { ImageCropDialog } from "./ImageCropDialog.js"
 import type { ProjectRailItem } from "./ProjectRail.js"
@@ -58,6 +59,7 @@ export function ProjectLauncher({ onOpen, onCoverChanged }: Props): React.JSX.El
   const [pendingCreatePath, setPendingCreatePath] = useState<string>()
   const [pendingDelete, setPendingDelete] = useState<ProjectRailItem>()
   const [pendingCover, setPendingCover] = useState<PendingCover>()
+  const [exportProgress, setExportProgress] = useState<BookExportProgressState>()
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   const refreshProjects = useCallback(async (): Promise<void> => {
@@ -150,12 +152,25 @@ export function ProjectLauncher({ onOpen, onCoverChanged }: Props): React.JSX.El
 
   const exportBook = async (item: ProjectRailItem, light = false): Promise<void> => {
     setSelectedBook(undefined)
-    setError(undefined); setNotice(undefined); setBusy(`zip:${item.projectId}`)
+    setError(undefined); setNotice(undefined)
+    setExportProgress({ displayName: item.displayName, light, percent: 0, label: "正在准备打包…" })
+    setBusy(`zip:${item.projectId}`)
     try {
       const exporter = light ? exportLightBookZip : exportBookZip
-      if (await exporter(item) === "saved") setNotice(light ? `《${item.displayName}》的轻量 ZIP 已保存` : `《${item.displayName}》的 ZIP 已保存`)
-    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
-    finally { setBusy(undefined) }
+      const saved = await exporter(item, (progress) => {
+        setExportProgress(prev => prev === undefined ? prev : {
+          ...prev,
+          percent: progress.percent,
+          label: progress.label,
+        })
+      })
+      if (saved === "saved") setNotice(light ? `《${item.displayName}》的轻量 ZIP 已保存` : `《${item.displayName}》的 ZIP 已保存`)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setExportProgress(undefined)
+      setBusy(undefined)
+    }
   }
 
   const restoreBook = async (workspace: string): Promise<void> => {
@@ -353,7 +368,7 @@ export function ProjectLauncher({ onOpen, onCoverChanged }: Props): React.JSX.El
         </div>
       </MobileBottomSheet>}
 
-      {busy?.startsWith("zip:") ? <p className="launcher-loading" role="status">正在打包已保存的书籍…</p> : notice && <p className="launcher-loading" role="status">{notice}</p>}
+      {notice && <p className="launcher-loading" role="status">{notice}</p>}
       {error === undefined || pendingCreatePath !== undefined ? null : <div className="form-error launcher-error" role="alert">
         <span>{error}</span>
         <button
@@ -393,6 +408,10 @@ export function ProjectLauncher({ onOpen, onCoverChanged }: Props): React.JSX.El
           onCancel={() => { if (busy === undefined) setPendingCover(undefined) }}
           onConfirm={(dataUrl) => { void confirmCover(dataUrl) }}
         />,
+        document.body,
+      )}
+      {exportProgress === undefined ? null : createPortal(
+        <BookExportProgressDialog state={exportProgress} />,
         document.body,
       )}
     </main>

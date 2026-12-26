@@ -2,6 +2,7 @@ import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it, vi } from "vitest"
 
+import { BookExportProgressDialog } from "../src/features/projects/BookExportProgressDialog.js"
 import { ProjectLauncher } from "../src/features/projects/ProjectLauncher.js"
 import { WorkNamePromptDialog } from "../src/features/projects/WorkNamePromptDialog.js"
 import { exportBookZip, exportLightBookZip, restoreBookZip } from "../src/api/client.js"
@@ -68,10 +69,13 @@ describe("ProjectLauncher", () => {
   it("restores the selected archive without first creating a blank book; cancellation does nothing", async () => {
     const zip = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce("upload")
     const book = { projectId: "book", displayName: "离线记录", workspaceRootRef: "/books/restored" }
-    const invoke = vi.fn()
-      .mockResolvedValueOnce({ ok: true, data: book })
-      .mockResolvedValueOnce({ ok: true, data: { ticket: "download" } })
-      .mockResolvedValueOnce({ ok: true, data: { ticket: "light-download" } })
+    const invoke = vi.fn().mockImplementation(async (request: { method: string }) => {
+      if (request.method === "project.importZip") return { ok: true, data: book }
+      if (request.method === "project.exportZip") return { ok: true, data: { ticket: "download" } }
+      if (request.method === "project.exportLightZip") return { ok: true, data: { ticket: "light-download" } }
+      if (request.method === "project.exportProgress") return { ok: true, data: { active: true, percent: 42, phase: "compressing", label: "正在压缩打包…" } }
+      throw new Error(`unexpected method: ${request.method}`)
+    })
     const save = vi.fn().mockResolvedValue("saved")
     vi.stubGlobal("window", { worldseed: { invoke, pickBookZip: zip, saveBookZip: save, getBookCover: async () => undefined } })
     try {
@@ -80,13 +84,36 @@ describe("ProjectLauncher", () => {
       expect(await restoreBookZip(book.workspaceRootRef)).toBeUndefined()
       expect(invoke).not.toHaveBeenCalled()
       expect(await restoreBookZip(book.workspaceRootRef)).toEqual(book)
-      expect(await exportBookZip(book)).toBe("saved")
-      expect(await exportLightBookZip(book)).toBe("saved")
-      expect(invoke.mock.calls.map(([request]) => request.method)).toEqual(["project.importZip", "project.exportZip", "project.exportLightZip"])
+      const progress: number[] = []
+      expect(await exportBookZip(book, event => { progress.push(event.percent) })).toBe("saved")
+      expect(await exportLightBookZip(book, event => { progress.push(event.percent) })).toBe("saved")
+      const methods = invoke.mock.calls.map(([request]) => request.method)
+      expect(methods).toContain("project.exportProgress")
+      expect(methods.filter(m => m === "project.exportZip")).toHaveLength(1)
+      expect(methods.filter(m => m === "project.exportLightZip")).toHaveLength(1)
+      expect(progress).toContain(42)
+      expect(progress.filter(p => p === 100)).toHaveLength(2)
       expect(save).toHaveBeenCalledWith("download", "离线记录.zip")
       expect(save).toHaveBeenCalledWith("light-download", "离线记录-轻量.zip")
-      expect(invoke.mock.calls[2]![0].payload).toMatchObject({ displayName: "离线记录" })
+      expect(invoke.mock.calls.find(([request]) => request.method === "project.exportLightZip")![0].payload).toMatchObject({ displayName: "离线记录" })
     } finally { vi.unstubAllGlobals() }
+  })
+
+  it("shows real export progress and a completed state at 100%", () => {
+    const running = renderToStaticMarkup(React.createElement(BookExportProgressDialog, {
+      state: { displayName: "离线记录", light: false, percent: 42, label: "正在压缩打包…" },
+    }))
+    expect(running).toContain("正在打包书籍")
+    expect(running).toContain("42%")
+    expect(running).toContain('aria-valuenow="42"')
+    expect(running).toContain("width:42%")
+    const done = renderToStaticMarkup(React.createElement(BookExportProgressDialog, {
+      state: { displayName: "离线记录", light: true, percent: 100, label: "打包完成，正在保存文件…" },
+    }))
+    expect(done).toContain("打包完成")
+    expect(done).toContain("100%")
+    expect(done).toContain("轻量包")
+    expect(done).toContain('aria-valuenow="100"')
   })
 
   it("generates a deterministic non-placeholder cover for a book without a custom image", () => {

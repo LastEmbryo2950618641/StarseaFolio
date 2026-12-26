@@ -215,6 +215,42 @@ it("still imports legacy full-table archives without the governance scope marker
   } finally { await desktop.close() }
 }, 120_000)
 
+it("reports monotonic export progress through 100% while packing", async () => {
+  const oldRuntime = process.env.WORLDSEED_RUNTIME, oldDriver = process.env.WORLDSEED_SQLITE_DRIVER
+  process.env.WORLDSEED_RUNTIME = "android"; process.env.WORLDSEED_SQLITE_DRIVER = "node"
+  const harness = await openChapterHarness("进度测试")
+  roots.push(harness.root)
+  const facade = new BackendFacade(harness.container, { localManualDrafts: true, automaticEvolutionEnabled: false })
+  try {
+    for (let i = 0; i < 40; i++) {
+      await writeFile(join(harness.workspaceRootRef, `设定集/人物/进度${i}.md`), `角色 ${i}\n`.repeat(200))
+    }
+    const observed: number[] = []
+    const poll = (async () => {
+      for (let i = 0; i < 500; i++) {
+        const progress = await rpc<{ percent: number; phase: string }>(facade, "project.exportProgress", {})
+        observed.push(progress.percent)
+        if (progress.phase === "done") break
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+    })()
+    const { ticket } = await rpc<{ ticket: string }>(facade, "project.exportZip", {
+      projectId: harness.projectId, workspaceRootRef: harness.workspaceRootRef,
+    })
+    await poll
+    expect(ticket).toBeTruthy()
+    const final = await rpc<{ active: boolean; percent: number; phase: string }>(facade, "project.exportProgress", {})
+    expect(final).toMatchObject({ active: false, percent: 100, phase: "done" })
+    expect(observed.length).toBeGreaterThan(1)
+    for (let i = 1; i < observed.length; i++) expect(observed[i]!).toBeGreaterThanOrEqual(observed[i - 1]!)
+    expect(observed).toContain(100)
+  } finally {
+    await facade.close()
+    if (oldRuntime === undefined) delete process.env.WORLDSEED_RUNTIME; else process.env.WORLDSEED_RUNTIME = oldRuntime
+    if (oldDriver === undefined) delete process.env.WORLDSEED_SQLITE_DRIVER; else process.env.WORLDSEED_SQLITE_DRIVER = oldDriver
+  }
+}, 120_000)
+
 it("rejects a damaged upload without registering an empty book or replacing existing files", async () => {
   const root = await mkdtemp(join(tmpdir(), "starsea-invalid-archive-")); roots.push(root)
   const app = join(root, "app"), target = join(root, "books", "existing")

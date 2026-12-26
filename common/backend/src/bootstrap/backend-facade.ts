@@ -245,6 +245,8 @@ export class BackendFacade {
         const payload = projectExportZipPayloadSchema.parse(request.payload)
         return this.container.bookTransfer.exportLight(payload)
       }
+      case "project.exportProgress":
+        return this.container.bookTransfer.progress()
       case "project.importZip":
         return this.container.bookTransfer.import(projectImportZipPayloadSchema.parse(request.payload), this.container.now())
       case "project.create": {

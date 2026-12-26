@@ -4,6 +4,7 @@ export const backendMethodValues = [
   "project.create",
   "project.exportZip",
   "project.exportLightZip",
+  "project.exportProgress",
   "project.importZip",
   "project.open",
   "project.list",

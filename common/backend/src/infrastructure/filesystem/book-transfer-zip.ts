@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { lstat, readdir, readFile, realpath } from "node:fs/promises"
 import { join, relative } from "node:path"
 import { crc32 } from "node:zlib"
-import { zipSync } from "fflate"
+import { Zip, ZipDeflate } from "fflate"
 import { fromBufferPromise } from "yauzl"
 import { BOOK_ZIP_MAX_BYTES, folioUiStateSchema, idSchema, storedObjectReferenceIdSchema } from "@starseafolio/contracts"
 import { fixedTopLevelDirectories } from "../../core/workspace/project-manifest.js"
@@ -63,25 +63,67 @@ async function inventory(root: string, prefix: string): Promise<DiskItem[]> {
 
 class SnapshotChanged extends Error {}
 
-export async function exportBookZip(workspace: string, store: InternalProjectStore, coverDataUrl?: string, beforeSnapshot?: () => Promise<void>) {
+export type BookZipProgress = (percent: number, label: string) => void | Promise<void>
+const yieldTick = () => new Promise<void>(resolve => setImmediate(resolve))
+
+async function compressEntries(entries: Record<string, Uint8Array>, onProgress?: BookZipProgress) {
+  const names = Object.keys(entries)
+  const chunks: Uint8Array[] = []
+  let failure: Error | undefined
+  const archive = new Zip((error, data) => {
+    if (error) failure = error
+    else if (data.length > 0) chunks.push(data)
+  })
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i]!
+    const entry = new ZipDeflate(name, { level: 4 })
+    archive.add(entry)
+    entry.push(entries[name]!, true)
+    if (failure) throw failure
+    if ((i + 1) % 12 === 0 || i + 1 === names.length) {
+      await onProgress?.(70 + Math.round(25 * (i + 1) / names.length), "正在压缩打包…")
+      await yieldTick()
+    }
+  }
+  archive.end()
+  if (failure) throw failure
+  return Buffer.concat(chunks)
+}
+
+export async function exportBookZip(workspace: string, store: InternalProjectStore, coverDataUrl?: string,
+  beforeSnapshot?: () => Promise<void>, onProgress?: BookZipProgress) {
   // The UI can show a published chapter before its automatic history save completes.
   // Wait for actual local writes, not model jobs or an arbitrary delay; still detect concurrent changes.
   for (let attempt = 1; ; attempt++) {
     await beforeSnapshot?.()
-    try { return await snapshotBook(workspace, store, coverDataUrl) }
+    try { return await snapshotBook(workspace, store, coverDataUrl, onProgress) }
     catch (error) { if (!(error instanceof SnapshotChanged) || attempt >= 3) throw error }
   }
 }
 
-async function snapshotBook(workspace: string, store: InternalProjectStore, coverDataUrl?: string) {
+async function snapshotBook(workspace: string, store: InternalProjectStore, coverDataUrl?: string, onProgress?: BookZipProgress) {
   const db = openNativeDatabase(store.projectDatabaseRef)
   const scan = async () => [...await inventory(workspace, "workspace"), ...await inventory(store.internalStoreRef, "store")]
   try {
+    await onProgress?.(8, "正在盘点书籍目录…")
     const initial = dataVersion(db), items = await scan()
     const entries: Record<string, Uint8Array> = Object.create(null)
+    await onProgress?.(15, "正在读取治理数据…")
     entries[nameOfData] = readBookTables(db)
+    await onProgress?.(25, "正在读取设定与正文文件…")
     if (entries[nameOfData].length > maxSize(nameOfData) || items.reduce((s,f) => s + f.size, entries[nameOfData].length) > MAX_TOTAL) throw new Error("书籍内容超过整书迁移大小限制")
-    for (const item of items) entries[item.name] = item.name.endsWith("/") ? Buffer.alloc(0) : await readFile(item.path)
+    let doneBytes = 0
+    const totalBytes = Math.max(1, items.reduce((sum, item) => sum + item.size, 0))
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!
+      entries[item.name] = item.name.endsWith("/") ? Buffer.alloc(0) : await readFile(item.path)
+      doneBytes += item.size
+      if ((i + 1) % 12 === 0 || i + 1 === items.length) {
+        await onProgress?.(25 + Math.round(38 * doneBytes / totalBytes), "正在读取设定与正文文件…")
+        await yieldTick()
+      }
+    }
+    await onProgress?.(65, "正在核对文件变化…")
     const after = await scan(), changed = items.find((item, i) => item.name !== after[i]?.name || item.size !== after[i]?.size || item.stamp !== after[i]?.stamp)
     if (changed || items.length !== after.length) throw new SnapshotChanged(`导出时书籍文件发生变化（${changed?.name ?? "目录"}），请在保存后重新导出`)
     if (initial !== dataVersion(db)) throw new SnapshotChanged("导出时书籍记录发生变化，请在保存或讨论结束后重新导出")
@@ -96,8 +138,10 @@ async function snapshotBook(workspace: string, store: InternalProjectStore, cove
     entries[nameOfManifest] = json({ format: "starseafolio.book", version: 2, projectId: store.projectId,
       files: Object.fromEntries(names.map(k => [k, hash(entries[k]!)])) })
     if (Object.values(entries).reduce((s,b) => s+b.length,0) > MAX_TOTAL || entries[nameOfManifest].length > maxSize(nameOfManifest)) throw new Error("书籍包内容过大")
-    const zip = Buffer.from(zipSync(entries, { level: 4 }))
+    await onProgress?.(70, "正在压缩打包…")
+    const zip = await compressEntries(entries, onProgress)
     if (zip.length > BOOK_ZIP_MAX_BYTES) throw new Error("整书 ZIP 超过 64 MiB 限制")
+    await onProgress?.(100, "打包完成")
     return zip
   } finally { db.close() }
 }
@@ -144,7 +188,8 @@ export async function parseBookZip(buffer: Buffer) {
  * Lightweight book archive: workspace directories and prose/setting files only.
  * No graph database, discussion history, checkpoints, or .folio UI runtime state.
  */
-export async function exportLightBookZip(workspace: string, displayName: string, coverDataUrl?: string): Promise<Buffer> {
+export async function exportLightBookZip(workspace: string, displayName: string, coverDataUrl?: string,
+  onProgress?: BookZipProgress): Promise<Buffer> {
   const name = displayName.trim()
   if (!name || name.length > 200) throw new Error("书籍名称无效")
   if (coverDataUrl) {
@@ -152,15 +197,23 @@ export async function exportLightBookZip(workspace: string, displayName: string,
     if (!type || !bytes) throw new Error("书籍封面格式无效")
     if (Buffer.from(bytes, "base64").length > 6 * 1024 * 1024) throw new Error("书籍封面过大")
   }
+  await onProgress?.(8, "正在盘点书籍目录…")
   const items = (await inventory(workspace, "workspace")).filter(item => !isFolioRuntimePath(item.name))
   const entries: Record<string, Uint8Array> = Object.create(null)
-  let total = 0
-  for (const item of items) {
+  let total = 0, doneBytes = 0
+  const totalBytes = Math.max(1, items.reduce((sum, item) => sum + item.size, 0))
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!
     if (item.name.endsWith("/")) entries[item.name] = Buffer.alloc(0)
     else {
       if (total + item.size > LITE_MAX_TOTAL) throw new Error("轻量书籍 ZIP 超过 64 MiB 限制")
       entries[item.name] = await readFile(item.path)
       total += item.size
+      doneBytes += item.size
+    }
+    if ((i + 1) % 12 === 0 || i + 1 === items.length) {
+      await onProgress?.(10 + Math.round(55 * doneBytes / totalBytes), "正在读取设定与正文文件…")
+      await yieldTick()
     }
   }
   const names = Object.keys(entries)
@@ -170,8 +223,10 @@ export async function exportLightBookZip(workspace: string, displayName: string,
     files: Object.fromEntries(names.map(k => [k, hash(entries[k]!)])),
     ...(coverDataUrl ? { coverDataUrl } : {}),
   })
-  const zip = Buffer.from(zipSync(entries, { level: 4 }))
+  await onProgress?.(70, "正在压缩打包…")
+  const zip = await compressEntries(entries, onProgress)
   if (zip.length > BOOK_ZIP_MAX_BYTES) throw new Error("轻量书籍 ZIP 超过 64 MiB 限制")
+  await onProgress?.(100, "打包完成")
   return zip
 }
 
