@@ -11,6 +11,7 @@ import {
   type ModelListResult,
   type ModelProfileDraft,
   type ProjectSettings,
+  type ResolvedChapter,
   type RevisionDraftVersion,
   type RuntimeMetricsSnapshot,
 } from "@starseafolio/contracts"
@@ -654,7 +655,10 @@ let demoChapter: ChapterSummary = {
   digest: "demo-chapter-digest",
   createdAtMs: Date.now() - 3_600_000,
 }
-let demoChapterContent = demoMarkdownByPath[demoChapter.publishPath] ?? "# 第一章 雨夜来信\n\n暂无正文。"
+function demoChapterMarkdown(heading: string): string {
+  return `# ${heading}\n\n雨落在北桥斑驳的石缝里，林序停住脚步，看见桥洞深处有一盏被风压低的灯。\n\n旧港封锁令仍然沿着水路发酵，内河码头的钟声比城区早半刻传来，像在提醒他：这里已经不是昨夜那个安静的入口。\n`
+}
+let demoChapterContent = demoChapterMarkdown(demoChapter.heading)
 let demoChapterRevision: ChapterRevisionReadResult | undefined
 let demoDraftVersions: RevisionDraftVersion[] = []
 
@@ -807,11 +811,10 @@ async function demoInvoke(method: BackendMethod, payload: unknown): Promise<unkn
       const relativePath = typeof payload === "object" && payload !== null && "relativePath" in payload
         ? String(payload.relativePath)
         : ""
+      if (relativePath === demoChapter.publishPath) return { content: demoChapterContent }
       if (relativePath.startsWith("章节正文/")) {
         const heading = relativePath.split("/").at(-1)?.replace(/\.md$/u, "") ?? "未命名章节"
-        return {
-          content: `# ${heading}\n\n雨落在北桥斑驳的石缝里，林序停住脚步，看见桥洞深处有一盏被风压低的灯。\n\n旧港封锁令仍然沿着水路发酵，内河码头的钟声比城区早半刻传来，像在提醒他：这里已经不是昨夜那个安静的入口。\n`,
-        }
+        return { content: demoChapterMarkdown(heading) }
       }
       const content = demoMarkdownByPath[relativePath]
       if (content === undefined) throw new Error(`Browser demo missing Markdown fixture for ${relativePath}`)
@@ -831,7 +834,21 @@ async function demoInvoke(method: BackendMethod, payload: unknown): Promise<unkn
     case "chapter.draft.list":
       return []
     case "chapter.read":
-      return { ...structuredClone(demoChapter), content: demoChapterContent, body: demoChapterContent.replace(/^#\s+[^\n]+\n*/u, "").trim() }
+    case "chapter.resolveByPath": {
+      const committed = { ...structuredClone(demoChapter), content: demoChapterContent, body: demoChapterContent.replace(/^#\s+[^\n]+\n*/u, "").trim() }
+      if (method === "chapter.read") return committed
+      if (typeof payload !== "object" || !payload || !("publishPath" in payload) || payload.publishPath !== committed.publishPath) {
+        throw new Error("Browser demo has no matching chapter")
+      }
+      const { chapterId, sourceId, publishPath, createdAtMs } = committed
+      return {
+        index: { chapterId, sequence: committed.sequence ?? 1, currentSourceId: sourceId, currentPublishPath: publishPath, assignedAtMs: createdAtMs },
+        committed,
+        lineage: { chapterId, sourceId, priorChapterSourceIds: [], staleMarkers: [] },
+        ...(demoChapterRevision && demoChapterRevision.status !== "retired" ? { activeRevision: structuredClone(demoChapterRevision) } : {}),
+        revisionStale: false, graphSyncBlocking: false, suggestedUiMode: "chapter_read",
+      } satisfies ResolvedChapter
+    }
     case "deduction.goals.list": {
       const projectId = typeof payload === "object" && payload !== null && "projectId" in payload
         ? String((payload as { projectId: string }).projectId)

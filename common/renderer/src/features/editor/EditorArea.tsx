@@ -6,7 +6,7 @@ import type { ChapterNarrativeIntent, ChapterRevision, ChapterRevisionReadResult
 import { WORLDSEED_EDITOR_THEME, ensureWorldseedEditorTheme } from "../../monaco.js"
 import { SynopsisConversationComposer } from "./SynopsisConversationComposer.js"
 import type { BatchDeductionPhase } from "./batch-chapter-deduction.js"
-import { ChapterPanel } from "./ChapterPanel.js"
+import { ChapterPanel, type ChapterPanelProps } from "./ChapterPanel.js"
 import { isCharacterProfilePath } from "@starseafolio/contracts"
 import { CharacterInfoPanel } from "./CharacterInfoPanel.js"
 import { isChapterPlanningMarkdownPath, type DiscussFocusChapterOption } from "./synopsis-path.js"
@@ -78,7 +78,8 @@ type Props = Readonly<{
   onBrowseChapters?(): void
   browseChapterSequence?: number
   browseVolumeFolderName?: string
-  onSelectBrowseChapter?(chapter: DiscussFocusChapterOption): void
+  onSelectBrowseChapter?: ChapterPanelProps["onSelectChapter"]
+  initialChapterPane?: ChapterDocumentPane
   onSelectBrowseVolume?(volumeFolderName: string): void
   batchRunning?: boolean
   batchPaused?: boolean
@@ -146,7 +147,7 @@ type Props = Readonly<{
   revision: ChapterRevision | undefined
   revisionContent: string | undefined
   persistedDraftVersions?: readonly RevisionDraftVersion[]
-  onEnsureRevision(heading: string, body: string): Promise<ChapterRevision | undefined>
+  onEnsureRevision: (heading: string, body: string) => Promise<ChapterRevision | undefined>
   onUpdateRevision(revisionTaskId: string, heading: string, body: string, draftVersionId?: string): Promise<ChapterRevision>
   onPublishRevision(revision: ChapterRevision, draftVersionId: string): Promise<boolean>
   onSubmitRevision(input: Readonly<{ revisionTaskId: string; mode: "direct" | "reviewed"; forced: boolean; reviewId?: string }>): Promise<ChapterRevision>
@@ -256,7 +257,7 @@ export function EditorArea(props: Props): React.JSX.Element {
         {...(props.browseVolumeFolderName === undefined
           ? {}
           : { selectedVolumeFolderName: props.browseVolumeFolderName })}
-        onSelectChapter={(chapter) => { props.onSelectBrowseChapter?.(chapter) }}
+        onSelectChapter={(chapter, draft) => { props.onSelectBrowseChapter?.(chapter, draft) }}
         onSelectVolume={(volumeFolderName) => { props.onSelectBrowseVolume?.(volumeFolderName) }}
         batchRunning={props.batchRunning === true}
         batchPaused={props.batchPaused === true}
@@ -353,6 +354,7 @@ export function EditorArea(props: Props): React.JSX.Element {
     body={props.chapterBody}
     chapter={props.chapter}
     chapterIsUnpublished={props.chapterIsUnpublished ?? false}
+    initialPane={props.initialChapterPane ?? "draft"}
     revision={props.revision}
     revisionContent={props.revisionContent}
     {...(props.persistedDraftVersions === undefined ? {} : { persistedDraftVersions: props.persistedDraftVersions })}
@@ -609,11 +611,12 @@ function ChapterRevisionEditor(props: {
   body: string
   chapter: Readonly<{ chapterId: string; sourceId: string; heading?: string }> | undefined
   chapterIsUnpublished: boolean
+  initialPane: ChapterDocumentPane
   revision: ChapterRevision | undefined
   revisionContent: string | undefined
   persistedDraftVersions?: readonly RevisionDraftVersion[]
   dockToolbar: boolean
-  onEnsureRevision(heading: string, body: string): Promise<ChapterRevision | undefined>
+  onEnsureRevision: (heading: string, body: string) => Promise<ChapterRevision | undefined>
   onUpdateRevision(revisionTaskId: string, heading: string, body: string, draftVersionId?: string): Promise<ChapterRevision>
   onPublishRevision(revision: ChapterRevision, draftVersionId: string): Promise<boolean>
   onSubmitRevision(input: Readonly<{ revisionTaskId: string; mode: "direct" | "reviewed"; forced: boolean; reviewId?: string }>): Promise<ChapterRevision>
@@ -638,7 +641,8 @@ function ChapterRevisionEditor(props: {
   const revisionRef = useRef<ChapterRevision | undefined>(props.revision)
   revisionRef.current = revision
   const [pane, setPane] = useState<ChapterDocumentPane>(() => (
-    !props.chapterIsUnpublished && isChapterGraphSyncBlocking(props.revision) ? "committed" : "draft"
+    !props.chapterIsUnpublished && (props.initialPane === "committed" || isChapterGraphSyncBlocking(props.revision))
+      ? "committed" : "draft"
   ))
   const [busy, setBusy] = useState(false)
   const [publishing, setPublishing] = useState(false)
@@ -829,7 +833,7 @@ function ChapterRevisionEditor(props: {
   }, [draftVersions])
 
   useEffect(() => {
-    if (props.chapterIsUnpublished || props.chapter === undefined || ensuringRevisionRef.current) return
+    if (pane !== "draft" || props.chapterIsUnpublished || props.chapter === undefined || ensuringRevisionRef.current) return
     if (!shouldAutoEnsureChapterRevision(props.revision)) return
     ensuringRevisionRef.current = true
     const operation = props.onEnsureRevision(committedHeading, props.body)
@@ -842,7 +846,7 @@ function ChapterRevisionEditor(props: {
         if (ensuringRevisionPromiseRef.current === operation) ensuringRevisionPromiseRef.current = undefined
       })
     ensuringRevisionPromiseRef.current = operation
-  }, [committedHeading, props.body, props.chapter, props.chapterIsUnpublished, props.onEnsureRevision, props.revision])
+  }, [committedHeading, pane, props.body, props.chapter, props.chapterIsUnpublished, props.onEnsureRevision, props.revision])
 
   const draftDirty = draft !== autosaveSnapshotRef.current.body || heading !== autosaveSnapshotRef.current.heading
   const activeWordCount = countChapterCharacters(pane === "draft" ? draft : props.body)

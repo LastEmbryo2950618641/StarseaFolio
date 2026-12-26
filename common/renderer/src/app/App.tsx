@@ -68,6 +68,7 @@ import { ChapterBrowseDetailRail } from "../features/editor/ChapterBrowseDetailR
 import { mapAiCreationDeskSettings, useCreationDeskPresentationPreferences, reconcileSelectedRulePath } from "../features/editor/creation-desk-presentation-preferences.js"
 import { SettingsLineagePanel } from "../features/settings/SettingsLineagePanel.js"
 import { ChapterWorkspaceRail } from "../features/editor/ChapterWorkspaceRail.js"
+import type { ChapterDocumentPane } from "../features/editor/chapter-workspace-types.js"
 import type { RelatedChapterArtifact } from "../features/editor/ChapterArtifactRelatedRail.js"
 import { CreationDeskProgressReviewDialog } from "../features/editor/CreationDeskProgressReviewDialog.js"
 import { countPendingReviews } from "../features/editor/creation-desk-goals.js"
@@ -91,6 +92,7 @@ import {
   resolveChapterArtifactRelationsWithInventory,
   resolveChapterMarkdownKind,
   resolveChapterSurfacePath,
+  resolveDiscussFocusOpenPath,
   type DiscussFocusChapterOption,
 } from "../features/editor/synopsis-path.js"
 import { CreationDeskBatchControls } from "../features/editor/CreationDeskBatchControls.js"
@@ -166,6 +168,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
   documentProjectRef.current = project?.projectId
   const [content, setContent] = useState("")
   const [chapterBody, setChapterBody] = useState("")
+  const [initialChapterPane, setInitialChapterPane] = useState<ChapterDocumentPane>("draft")
   const [savedContent, setSavedContent] = useState("")
   const [selectedChapter, setSelectedChapter] = useState<ChapterSummary>()
   const [chapterSummaries, setChapterSummaries] = useState<readonly ChapterSummary[]>([])
@@ -313,8 +316,9 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
     replaceOpenedDocuments(updateEditorDocument(openedDocumentsRef.current, selectedPath, { content: value }))
   }
 
-  const showDocument = (path: string): void => {
+  const showDocument = (path: string, initialPane: ChapterDocumentPane = "draft"): void => {
     chapterDraftVersionRequestRef.current += 1
+    setInitialChapterPane(initialPane)
     selectedPathRef.current = path
     setSelectedPath(path)
     setOpenedDocumentPath(path)
@@ -1001,8 +1005,11 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
       revisionTaskId,
     })
     if (!isCurrentNavigation()) return
-    if (!preserveView && (revision.publishPath === undefined || !reserveDocument(revision.publishPath))) return
-    if (!preserveView) requestedPath = revision.publishPath
+    if (!preserveView) {
+      if (!isWorkspaceFilePath(revision.publishPath)) throw new Error(`「${revision.heading}」缺少有效的草稿路径，请刷新工作目录后重试。`)
+      if (!reserveDocument(revision.publishPath)) return
+      requestedPath = revision.publishPath
+    }
     const drafts = await invokeBackend<RevisionDraftVersionListResult>("chapter.revision.draftVersion.list", {
       projectId: project.projectId, workspaceRootRef: project.workspaceRootRef, revisionTaskId, includeChapterHistory: true,
     })
@@ -1035,10 +1042,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
       setChapterDraftVersions(drafts.versions)
       return
     }
-    if (!preserveView) {
-      if (revision.publishPath === undefined) return
-      showDocument(revision.publishPath)
-    }
+    if (requestedPath !== undefined) showDocument(requestedPath)
     setSelectedChapter(undefined)
     setContent("")
     setChapterBody("")
@@ -1067,12 +1071,13 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
     if (mobileLayout) setMobilePane("details")
   }
 
-  const openFile = async (path: string | undefined): Promise<void> => {
+  const openFile = async (path: string | undefined, initialPane: ChapterDocumentPane = "draft"): Promise<void> => {
     if (project === undefined || !isWorkspaceFilePath(path)) {
       setError("无法打开文件：工作区文件路径为空或无效")
       return
     }
-    const unpublished = unpublishedDrafts.find((draft) => draft.publishPath === path)
+    // A published card refers to the official body even if an editing draft shares its path.
+    const unpublished = initialPane === "committed" ? undefined : unpublishedDrafts.find((draft) => draft.publishPath === path)
     if (unpublished !== undefined) {
       try {
         await openDraftWorkspace(unpublished.revisionTaskId)
@@ -1144,8 +1149,9 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
           publishPath: path,
         })
         if (!isCurrentNavigation()) return
-        showDocument(path)
+        showDocument(path, initialPane)
         setSelectedChapter(resolved.committed)
+        setChapterDraftVersions([])
         setChapterRevision(resolved.activeRevision)
         setChapterRevisionContent(resolved.activeRevision?.proposedBody)
         void refreshChapterDraftVersions(resolved.activeRevision?.revisionTaskId)
@@ -1169,6 +1175,29 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
       if (!wasOpen) replaceOpenedDocuments(openedDocumentsRef.current.filter((document) => document.path !== path))
       if (requestId === documentNavigationRef.current) setError(cause instanceof Error ? cause.message : String(cause))
     }
+  }
+
+  const openChapterCard = (chapter: DiscussFocusChapterOption, draft?: ChapterRevisionReadResult): void => {
+    // Mobile uses a dedicated details screen with its own chapter navigation.
+    if (mobileLayout) {
+      setBrowseChapterSequence(chapter.sequence)
+      setBrowseVolumeFolderName(undefined)
+      setMobilePane("details")
+      return
+    }
+    if (draft !== undefined) {
+      setError(undefined)
+      void openDraftWorkspace(draft.revisionTaskId).catch((cause: unknown) => {
+        setError(cause instanceof Error ? cause.message : String(cause))
+      })
+      return
+    }
+    const path = resolveDiscussFocusOpenPath(chapter, "chapter_body")
+    if (path === undefined) {
+      setError(`「${chapter.label}」暂无可打开的文稿。`)
+      return
+    }
+    void openFile(path, chapter.bodyPath === undefined ? "draft" : "committed")
   }
 
   const openVolumeOutline = (volumeFolderName: string): void => {
@@ -3932,11 +3961,8 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
           onBrowseChapters={() => { void openChapterPanel() }}
           {...(browseChapterSequence === undefined ? {} : { browseChapterSequence })}
           {...(browseVolumeFolderName === undefined ? {} : { browseVolumeFolderName })}
-          onSelectBrowseChapter={(chapter) => {
-            setBrowseChapterSequence(chapter.sequence)
-            setBrowseVolumeFolderName(undefined)
-            if (mobileLayout) setMobilePane("details")
-          }}
+          onSelectBrowseChapter={openChapterCard}
+          initialChapterPane={initialChapterPane}
           onSelectBrowseVolume={(volumeFolderName) => {
             setBrowseVolumeFolderName(volumeFolderName)
             setBrowseChapterSequence(undefined)

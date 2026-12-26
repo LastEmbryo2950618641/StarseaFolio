@@ -287,7 +287,7 @@ export function ChapterBrowseDetailRail(props: ChapterBrowseDetailRailProps): Re
     return <aside className="chapter-browse-rail" data-testid="chapter-browse-detail-rail">
       <div className="chapter-browse-rail-empty">
         <BookOpenText size={18} aria-hidden="true" />
-        <p>点击左侧卷标题查看本卷剧情梗概，或点击章节卡片查看本章剧情梗概与预留钩子。</p>
+        <p>点击卷标题查看本卷信息，点击章节卡片打开文稿。</p>
       </div>
     </aside>
   }

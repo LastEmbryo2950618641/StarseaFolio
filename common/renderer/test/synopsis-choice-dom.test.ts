@@ -132,6 +132,108 @@ describe.skipIf(executable === undefined)("synopsis choice DOM fixture", () => {
     expect(await draft().inputValue()).toBe("这段还没发送")
   })
 
+  it("opens the demo chapter card directly on its published text", async () => {
+    await openWorkbench()
+    await page.getByTestId("editor-tab-chapters").click()
+    await page.getByTestId("chapter-panel-card-1").click()
+    await page.getByTestId("chapter-document-pane-committed").getByText("雨落在北桥斑驳的石缝里", { exact: false }).waitFor({ timeout: 5000 })
+    expect(await page.getByTestId("chapter-document-committed").getAttribute("aria-selected")).toBe("true")
+    expect(await page.getByTestId("md-side-panel").count()).toBe(0)
+    await page.getByRole("button", { name: "创作台", exact: true }).click()
+    await page.getByRole("button", { name: "打开 章节正文/第一章 雨夜来信.md" }).click()
+    await page.getByTestId("chapter-document-pane-draft").waitFor({ timeout: 5000 })
+    expect(await page.getByTestId("editor-file-tab").count()).toBe(1)
+  }, 90000)
+
+  it("opens chapter cards in the central editor at the displayed stage even with the right rail closed", async () => {
+    await openWorkbench()
+    await page.evaluate(() => {
+      const root = "章节正文/第一卷 归位/"
+      const heading = "第三十六章 回程"
+      const body = "末班车开过了旧站台。"
+      const draft = { projectId: "11111111-1111-4111-8111-111111111111", revisionTaskId: "revision-36", chapterId: "chapter-36",
+        chapterSequence: 36, publishPath: `${root}${heading}.md`, isInitialPublication: true, status: "editing", heading,
+        proposedBody: body, proposedContent: `# ${heading}\n\n${body}`, updatedAtMs: 1, graphSyncStatus: "not_started" }
+      const official = { sequence: 35, chapterId: "chapter-35", heading: "第三十五章 出站", publishPath: `${root}第三十五章 出站.md`,
+        sourceId: "source-35", body: "站台上只剩一盏灯。", content: "# 第三十五章 出站\n\n站台上只剩一盏灯。" }
+      const pending = { ...draft, chapterId: official.chapterId, revisionTaskId: "revision-35", chapterSequence: 35,
+        isInitialPublication: false, publishPath: official.publishPath, heading: official.heading, proposedBody: "未发布的改稿。" }
+      const files = ["第三十一章 来信 [剧情梗概].md", "第三十二章 赴约 [剧情梗概].md", "第三十二章 赴约 [剧情细纲].md",
+        "第三十五章 出站.md", "第三十六章 旧题 [剧情细纲].md"].map(name => ({ path: root + name, kind: "file" }))
+      const calls: string[] = []
+      const invoke = ({ method, payload }: { method: string; payload: { relativePath?: string; publishPath?: string; revisionTaskId?: string } }) => {
+        if (method.startsWith("chapter.")) calls.push(method)
+        let data: unknown = []
+        switch (method) {
+          case "workspace.list": data = { inventory: [...files, { path: "设定集/参考.md", kind: "file" }], issues: [] }; break
+          case "workspace.read": data = { content: `# ${payload.relativePath?.split("/").at(-1) ?? ""}` }; break
+          case "chapter.list": data = [official]; break
+          case "chapter.draft.list": data = [pending, draft, { ...draft, revisionTaskId: "older", updatedAtMs: 0 }]; break
+          case "chapter.readRevision":
+            if (payload.revisionTaskId !== draft.revisionTaskId) throw new Error("Wrong revision")
+            data = draft
+            break
+          case "chapter.revision.draftVersion.list": {
+            const target = payload.revisionTaskId === pending.revisionTaskId ? pending : draft
+            data = { versions: [{ versionId: `v-${target.revisionTaskId}`, revisionTaskId: target.revisionTaskId,
+              heading: target.heading, body: target.proposedBody, source: "agent", isLatest: true, label: "v1", createdAtMs: 1 }] }
+            break
+          }
+          case "chapter.resolveByPath":
+            if (payload.publishPath !== official.publishPath) throw new Error("Not a published chapter")
+            data = { committed: official, activeRevision: pending }
+            break
+          case "synopsis.conversation.setFocus": case "synopsis.conversation.list": data = { messages: [] }; break
+          case "turn.latest.get": data = null; break
+          case "deduction.goals.list": data = { projectId: draft.projectId, goals: [], progress: [], pendingProposals: [], updatedAtMs: 0 }; break
+        }
+        return Promise.resolve({ ok: true, data })
+      }
+      Object.assign(window, { worldseed: { invoke, onCommand: () => () => {} }, chapterCalls: calls })
+    })
+    await page.locator(".workspace-tree").getByRole("button", { name: "刷新", exact: true }).click()
+    const editor = page.locator(".editor-area")
+    const chapters = editor.getByTestId("editor-tab-chapters")
+    const card = (sequence: number) => editor.getByTestId(`chapter-panel-card-${String(sequence)}`)
+    await chapters.click()
+    await card(36).waitFor()
+    expect(await card(36).getAttribute("data-stage")).toBe("draft")
+    expect(await page.locator(".workbench-right-panel").count()).toBe(0)
+    await card(36).locator(".chapter-panel-card-title").click()
+    await editor.getByTestId("chapter-document-pane-draft").waitFor({ timeout: 5000 })
+    await editor.locator(".view-lines").getByText("末班车开过了旧站台。").first().waitFor()
+    expect(await editor.locator(".editor-file-tab.active").innerText()).toContain("第三十六章 回程.md")
+    expect(await page.locator(".workbench-right-panel").count()).toBe(0)
+    await chapters.click()
+    await editor.getByTestId("chapter-panel-size-toggle").click()
+    await card(35).click()
+    await editor.getByTestId("chapter-document-pane-committed").getByText("站台上只剩一盏灯。").waitFor({ timeout: 5000 })
+    expect(await editor.getByTestId("editor-file-tab").count()).toBe(2)
+    await editor.getByTestId("chapter-document-draft").click()
+    await editor.locator(".view-lines").getByText("未发布的改稿。").first().waitFor({ timeout: 5000 })
+    await chapters.click()
+    await card(35).press("Enter")
+    await editor.getByTestId("chapter-document-pane-committed").waitFor()
+    expect(await editor.getByTestId("editor-file-tab").count()).toBe(2)
+    await page.locator('[data-tree-path="设定集"] > .tree-row-main').click()
+    await page.locator('[data-tree-path="设定集/参考.md"] > .tree-row-main').click({ button: "right" })
+    await page.getByRole("menuitem", { name: "侧边栏打开" }).click()
+    const reference = page.getByTestId("md-side-panel").getByRole("heading", { name: "参考.md" })
+    await reference.waitFor()
+    for (const [seq, title] of [[32, "第三十二章 赴约 [剧情细纲].md"], [31, "第三十一章 来信 [剧情梗概].md"]] as const) {
+      await chapters.click()
+      await card(seq).click()
+      await editor.getByRole("heading", { name: title, exact: true }).waitFor({ timeout: 5000 })
+      expect(await reference.isVisible()).toBe(true)
+    }
+    const calls = await page.evaluate(() => (window as typeof window & { chapterCalls: string[] }).chapterCalls)
+    expect(calls.filter(method => method === "chapter.readRevision")).toHaveLength(1)
+    expect(calls.filter(method => method === "chapter.resolveByPath")).toHaveLength(2)
+    expect(calls).not.toContain("chapter.startRevision")
+    expect(calls).not.toContain("chapter.submitRevision")
+    expect(calls).not.toContain("chapter.updateRevision")
+  }, 90000)
+
   it("uses only a live sidebar request, suppresses repeated peeks after close and handles fast replies", async () => {
     await openWorkbench()
     const panel = page.getByTestId("md-side-panel")

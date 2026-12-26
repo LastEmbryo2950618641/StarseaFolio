@@ -11,6 +11,7 @@ import {
 import { countChapterCharacters } from "./chapter-draft-versions-prototype.js"
 import {
   groupChaptersByVolume,
+  parseChapterSequenceFromPath,
   type DiscussFocusChapterOption,
 } from "./synopsis-path.js"
 
@@ -27,7 +28,7 @@ export type ChapterPanelProps = Readonly<{
   workspaceRootRef: string
   selectedSequence: number | undefined
   selectedVolumeFolderName?: string
-  onSelectChapter: (chapter: DiscussFocusChapterOption) => void
+  onSelectChapter: (chapter: DiscussFocusChapterOption, draft?: ChapterRevisionReadResult) => void
   onSelectVolume?: (volumeFolderName: string) => void
   batchRunning?: boolean
   batchPaused?: boolean
@@ -119,7 +120,11 @@ export const ChapterPanel = memo(function ChapterPanel(props: ChapterPanelProps)
   const draftBySequence = useMemo(() => {
     const map = new Map<number, ChapterRevisionReadResult>()
     for (const draft of props.unpublishedDrafts) {
-      if (draft.chapterSequence !== undefined) map.set(draft.chapterSequence, draft)
+      if (draft.status === "completed" || draft.status === "retired") continue
+      const sequence = draft.chapterSequence ?? (draft.publishPath ? parseChapterSequenceFromPath(draft.publishPath) : undefined)
+      if (sequence === undefined) continue
+      const current = map.get(sequence)
+      if (!current || draft.updatedAtMs > current.updatedAtMs) map.set(sequence, draft)
     }
     return map
   }, [props.unpublishedDrafts])
@@ -333,7 +338,9 @@ export const ChapterPanel = memo(function ChapterPanel(props: ChapterPanelProps)
               {group.chapters.map((chapter) => {
                 const details = detailsBySequence.get(chapter.sequence)
                 const isActive = activeSequence === chapter.sequence
-                const stage = resolveChapterPanelStage(chapter, draftBySequence.get(chapter.sequence))
+                const draft = draftBySequence.get(chapter.sequence)
+                const stage = resolveChapterPanelStage(chapter, draft)
+                const selectChapter = (): void => { props.onSelectChapter(chapter, stage === "draft" ? draft : undefined) }
                 const cup = resolveChapterCupState({
                   stage,
                   batchRunning: props.batchRunning === true,
@@ -363,7 +370,7 @@ export const ChapterPanel = memo(function ChapterPanel(props: ChapterPanelProps)
                     data-stage={stage}
                     title={stageTitle}
                     aria-label={stageTitle}
-                    onClick={() => { props.onSelectChapter(chapter) }}
+                    onClick={selectChapter}
                   >
                     {cupLayer}
                     <span className="chapter-panel-tile-number">{String(chapter.sequence)}</span>
@@ -376,7 +383,7 @@ export const ChapterPanel = memo(function ChapterPanel(props: ChapterPanelProps)
                   data-testid={`chapter-panel-card-${String(chapter.sequence)}`}
                   data-stage={stage}
                   title={stageTitle}
-                  onClick={() => { props.onSelectChapter(chapter) }}
+                  onClick={selectChapter}
                 >
                   {cupLayer}
                   <div className="chapter-panel-card-body">
