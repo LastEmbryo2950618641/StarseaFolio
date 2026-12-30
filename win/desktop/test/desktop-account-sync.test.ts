@@ -91,6 +91,8 @@ describe("desktop account sync", () => {
     expect(pulled.files["books/w0/chapter.md"]).toBe("第一章正文")
     expect(pulled.files["books/w0/sessions/sess-1.json"]).toBeUndefined()
     expect(pulled.files["history/pointers.json"]).toContain(`/sync/session/sess-1`)
+    expect(pulled.files["history/pointers.json"]).not.toContain("updatedAtMs")
+    expect(pulled.files["sync/workdirs.json"]).toBeUndefined()
     expect(await readFile(join(deviceA.workdir, "sessions", "sess-1.json"), "utf8")).toBe('{"messages":["hello"]}')
 
     const deviceB = await device(directory, "device-b", account)

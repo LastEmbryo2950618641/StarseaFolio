@@ -389,7 +389,7 @@ export class DesktopSyncService {
     workDirectories: readonly string[],
   ): Promise<Record<string, string>> {
     const files: Record<string, string> = {}
-    files["sync/workdirs.json"] = JSON.stringify({ workDirectories }, null, 2)
+    // Device-local workspace paths are intentionally excluded from the shared Git tree.
     for (let index = 0; index < workDirectories.length; index += 1) {
       const root = workDirectories[index]
       if (root === undefined || !existsSync(root)) continue
@@ -475,11 +475,13 @@ export class DesktopSyncService {
 
   private async collectSessionPayloads(files: Record<string, string>): Promise<Record<string, string>> {
     const payloads: Record<string, string> = {}
-    const pointers: Record<string, Readonly<{ url: string, updatedAtMs: number }>> = {}
+    const pointers: Record<string, Readonly<{ url: string }>> = {}
     if (files["history/pointers.json"] !== undefined) {
       try {
-        const parsed = JSON.parse(files["history/pointers.json"]) as { pointers?: Record<string, { url: string, updatedAtMs: number }> }
-        Object.assign(pointers, parsed.pointers ?? {})
+        const parsed = JSON.parse(files["history/pointers.json"]) as { pointers?: Record<string, { url?: string }> }
+        for (const [id, pointer] of Object.entries(parsed.pointers ?? {})) {
+          if (typeof pointer.url === "string") pointers[id] = { url: pointer.url }
+        }
       } catch {
         // Ignore malformed pointer file.
       }
@@ -490,10 +492,7 @@ export class DesktopSyncService {
       payloads[id] = decodeContent(value)
       const account = this.getAccount()
       if (account !== undefined) {
-        pointers[id] = {
-          url: `${account.apiBaseUrl.replace(/\/+$/u, "")}/sync/session/${id}`,
-          updatedAtMs: Date.now(),
-        }
+        pointers[id] = { url: `${account.apiBaseUrl.replace(/\/+$/u, "")}/sync/session/${id}` }
       }
       delete files[path]
     }
