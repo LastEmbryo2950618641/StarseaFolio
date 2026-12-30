@@ -9,6 +9,7 @@ import {
   readCommit,
   readFlatTree,
   readRef,
+  writeCommit,
   writeObject,
   writeRef,
 } from "../../../../common/web/server/git-object-store.mjs"
@@ -97,31 +98,41 @@ export class DesktopSyncService {
         await buildTreeFromFlatFiles(this.gitdir, remoteFiles)
       }
 
+      const localTree = await buildTreeFromFlatFiles(this.gitdir, localFiles)
+      // Commit local changes first so a divergent remote commit produces a real
+      // Git fork instead of silently fast-forwarding over the user's offline edits.
+      let effectiveLocalHead = localHead
+      if (localHead !== undefined) {
+        const headCommit = await readCommit(this.gitdir, localHead).catch(() => undefined)
+        if (headCommit !== undefined && headCommit.tree !== localTree) {
+          effectiveLocalHead = await writeCommit(this.gitdir, {
+            tree: localTree,
+            parents: [localHead],
+            message: "local-snapshot\n",
+          })
+          await writeRef(this.gitdir, SYNC_REF, effectiveLocalHead)
+        }
+      }
+
       if (localHead === undefined && remoteHead === undefined) {
         return this.pushSnapshot(account, localFiles, undefined, "initial")
       }
       if (localHead === undefined) {
         return this.applyRemote(account, remoteHead!, remoteFiles, workDirectories)
       }
-      if (remoteHead === undefined) {
-        return this.pushSnapshot(account, localFiles, localHead, "push")
+      if (remoteHead === undefined || effectiveLocalHead === undefined) {
+        return this.pushSnapshot(account, localFiles, undefined, "push", effectiveLocalHead)
       }
-      if (localHead === remoteHead) {
-        const localTree = await buildTreeFromFlatFiles(this.gitdir, localFiles)
-        const headCommit = await readCommit(this.gitdir, localHead)
-        if (localTree === headCommit.tree) {
-          return { status: "synced", lastSyncAtMs: Date.now() }
-        }
-        return this.pushSnapshot(account, localFiles, localHead, "update")
+      if (effectiveLocalHead === remoteHead) {
+        return { status: "synced", lastSyncAtMs: Date.now() }
       }
-      const remoteInLocal = await isAncestor(this.gitdir, remoteHead, localHead)
-      const localInRemote = remote.sinceIsAncestor === true
-        || await isAncestor(this.gitdir, localHead, remoteHead)
-      if (localInRemote) {
+      const remoteInLocal = await isAncestor(this.gitdir, remoteHead, effectiveLocalHead)
+      const localInRemote = await isAncestor(this.gitdir, effectiveLocalHead, remoteHead)
+      if (localInRemote && effectiveLocalHead === localHead) {
         return this.applyRemote(account, remoteHead, remoteFiles, workDirectories)
       }
       if (remoteInLocal) {
-        return this.pushSnapshot(account, localFiles, remoteHead, "advance")
+        return this.pushSnapshot(account, localFiles, remoteHead, "advance", effectiveLocalHead)
       }
       return this.buildConflict(account, localHead, remoteHead, localFiles, remoteFiles)
     } catch (error) {
@@ -171,6 +182,24 @@ export class DesktopSyncService {
       body: JSON.stringify({ parent: parent ?? null, files, message, sessionPayloads }),
     })
     if (response.status === 409) {
+      const pull = await fetch(`${base}/sync/pull`, {
+        headers: { Authorization: `Bearer ${account.apiToken}` },
+      })
+      if (pull.ok) {
+        const remote = await pull.json() as RemotePull
+        if (remote.head !== undefined && remote.commitRaw !== undefined) {
+          await writeObject(this.gitdir, "commit", Buffer.from(remote.commitRaw, "base64"))
+          if (remote.files !== undefined) await buildTreeFromFlatFiles(this.gitdir, remote.files)
+          const outcome = await this.buildConflict(
+            account,
+            parent ?? fallbackParent ?? "",
+            remote.head,
+            files,
+            remote.files ?? {},
+          )
+          if (outcome.status === "conflict") return outcome
+        }
+      }
       return { status: "conflict", message: "远端与本地出现分叉，需要你决定保留哪一份" }
     }
     if (!response.ok) {

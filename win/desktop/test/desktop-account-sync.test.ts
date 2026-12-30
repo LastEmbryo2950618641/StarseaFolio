@@ -123,6 +123,64 @@ describe("desktop account sync", () => {
     expect(offline.status).toBe("offline")
     expect(await readFile(join(deviceA.workdir, "chapter.md"), "utf8")).toBe("离线修改")
   }, 30_000)
+
+  it("detects divergent local and remote edits and lets the user decide", async () => {
+    directory = await mkdtemp(join(tmpdir(), "starsea-desktop-conflict-"))
+    upstreamServer = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ ok: true, data: {} }))
+    })
+    await listen(upstreamServer)
+    const gate = createAccountGate({
+      accountsFile: join(directory, "web-accounts.json"),
+      booksRoot: join(directory, "books"),
+      syncRoot: join(directory, "sync"),
+      upstream: `http://127.0.0.1:${(upstreamServer.address() as { port: number }).port}`,
+      serviceToken: "svc",
+    })
+    gateServer = gate.server
+    await listen(gateServer)
+    const base = `http://127.0.0.1:${(gateServer.address() as { port: number }).port}`
+    const captcha = await (await fetch(`${base}/auth/captcha`)).json() as { id: string }
+    const session = await (await fetch(`${base}/auth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        account: "conflict-author",
+        password: "conflict-password",
+        captchaId: captcha.id,
+        captchaCode: gate.captchas.codeFor(captcha.id),
+        avatarDataUrl: "data:image/png;base64,aaaa",
+      }),
+    })).json() as AuthSession
+    const account: DesktopAccountRuntime = {
+      apiBaseUrl: base,
+      apiToken: session.apiToken,
+      accountId: session.accountId,
+      accountName: session.accountName,
+      keySalt: session.keySalt,
+      publicKey: session.publicKey,
+      keyVersion: session.keyVersion,
+      encryptedApiKeys: session.encryptedApiKeys,
+    }
+
+    const deviceA = await device(directory, "device-a", account)
+    const deviceB = await device(directory, "device-b", account)
+    await writeFile(join(deviceA.workdir, "chapter.md"), "初始正文", "utf8")
+    expect((await deviceA.service.run()).status).toBe("synced")
+    expect((await deviceB.service.run()).status).toBe("synced")
+
+    await writeFile(join(deviceA.workdir, "chapter.md"), "远端新版本", "utf8")
+    expect((await deviceA.service.run()).status).toBe("synced")
+    await writeFile(join(deviceB.workdir, "chapter.md"), "本地离线版本", "utf8")
+    const conflict = await deviceB.service.run()
+    expect(conflict.status).toBe("conflict")
+    expect(conflict.conflicts?.some((item) => item.path === "books/w0/chapter.md")).toBe(true)
+
+    const resolved = await deviceB.service.resolveConflict("remote")
+    expect(resolved.status).toBe("synced")
+    expect(await readFile(join(deviceB.workdir, "chapter.md"), "utf8")).toBe("远端新版本")
+  }, 30_000)
 })
 
 async function device(
