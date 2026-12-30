@@ -7,10 +7,11 @@ import { configureRuntimeDiagnostics, runtimeLog } from "@starseafolio/backend"
 import { runtimeDiagnosticsConfigFromEnvironment } from "@starseafolio/config"
 
 import { BackendProcess } from "./backend-process.js"
-import { registerIpcRouter, unregisterIpcRouter } from "./ipc-router.js"
+import { readModelProfiles, registerIpcRouter, unregisterIpcRouter } from "./ipc-router.js"
 import { installApplicationMenu } from "./menu.js"
 import { secureWindow } from "./security.js"
 import { FileCredentialVault } from "./credential-vault.js"
+import { DesktopAccountService } from "./account-service.js"
 import { registerWindowControls, unregisterWindowControls } from "./window-controls.js"
 import { registerNativeMenuActions, unregisterNativeMenuActions } from "./native-menu-actions.js"
 
@@ -37,7 +38,11 @@ if (!app.isPackaged && process.env.WORLDSEED_CDP_PORT !== undefined) {
   app.commandLine.appendSwitch("remote-debugging-port", process.env.WORLDSEED_CDP_PORT)
 }
 
-async function createWindow(credentials: FileCredentialVault, applicationDataRoot: string): Promise<BrowserWindow> {
+async function createWindow(
+  credentials: FileCredentialVault,
+  applicationDataRoot: string,
+  accounts: DesktopAccountService,
+): Promise<BrowserWindow> {
   const display = screen.getPrimaryDisplay()
   const workArea = display.workArea
   const scaleFactor = display.scaleFactor
@@ -65,7 +70,7 @@ async function createWindow(credentials: FileCredentialVault, applicationDataRoo
   installApplicationMenu(window)
   registerWindowControls(window)
   registerNativeMenuActions(window)
-  registerIpcRouter(backend, window, credentials, applicationDataRoot)
+  registerIpcRouter(backend, window, credentials, applicationDataRoot, accounts)
   window.once("ready-to-show", () => { window.show(); })
   if (process.env.ELECTRON_RENDERER_URL !== undefined) {
     await window.loadURL(process.env.ELECTRON_RENDERER_URL)
@@ -110,9 +115,15 @@ void app.whenReady().then(async () => {
     ? join(process.resourcesPath, "tools", "nikowenku-archive")
     : join(app.getAppPath(), "..", "..", "common", "tools", "nikowenku-archive")
   backend.start({ applicationDataRoot, promptPackageRoot, nikowenkuRuntimeDirectory, diagnostics })
-  await createWindow(credentials, applicationDataRoot)
+  const accounts = new DesktopAccountService(
+    applicationDataRoot,
+    credentials,
+    () => readModelProfiles(backend, credentials),
+  )
+  await accounts.init()
+  await createWindow(credentials, applicationDataRoot, accounts)
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) void createWindow(credentials, applicationDataRoot)
+    if (BrowserWindow.getAllWindows().length === 0) void createWindow(credentials, applicationDataRoot, accounts)
   })
 })
 

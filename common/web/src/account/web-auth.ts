@@ -47,9 +47,38 @@ async function authenticateWebAccount(mode: "login" | "register", input: LoginIn
     accountName: body.accountName,
     avatarDataUrl: body.avatarDataUrl,
     booksRoot: body.booksRoot,
+    password: input.password,
+    keySalt: body.keySalt,
+    publicKey: body.publicKey,
+    keyVersion: body.keyVersion,
+    encryptedApiKeys: body.encryptedApiKeys,
   }
   saveWebSession(session)
   return session
+}
+
+export async function changeWebPassword(session: WebSession, oldPassword: string, newPassword: string): Promise<WebSession> {
+  const response = await request(`${trimBase(session.apiBaseUrl)}/auth/password`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${session.apiToken}`,
+    },
+    body: JSON.stringify({ oldPassword, newPassword }),
+  })
+  const body = await readBody(response)
+  if (!response.ok || !isLoginResult(body)) throw new Error(messageFrom(body, "修改密码失败"))
+  const next: WebSession = {
+    ...session,
+    apiToken: body.apiToken,
+    password: newPassword,
+    keySalt: body.keySalt,
+    publicKey: body.publicKey,
+    keyVersion: body.keyVersion,
+    encryptedApiKeys: body.encryptedApiKeys,
+  }
+  saveWebSession(next)
+  return next
 }
 
 export async function logoutWebAccount(session: WebSession): Promise<void> {
@@ -107,6 +136,10 @@ function isLoginResult(body: unknown): body is Readonly<{
   accountName: string
   avatarDataUrl: string
   booksRoot: string
+  keySalt?: string
+  publicKey?: string
+  keyVersion?: number
+  encryptedApiKeys?: Record<string, string>
 }> {
   if (body === null || typeof body !== "object") return false
   const record = body as Record<string, unknown>

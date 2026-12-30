@@ -5,6 +5,13 @@ export type WebSession = Readonly<{
   accountName?: string
   avatarDataUrl?: string
   booksRoot?: string
+  /** Anonymous Web account password cached locally for key derivation and auto re-auth. */
+  password?: string
+  keySalt?: string
+  publicKey?: string
+  keyVersion?: number
+  encryptedApiKeys?: Readonly<Record<string, string>>
+  anonymous?: boolean
   /** Android local preview talks to the machine backend and does not use web accounts. */
   offlinePreview?: boolean
   localAndroid?: boolean
@@ -79,7 +86,42 @@ export function saveWebSession(session: WebSession): void {
     accountName: session.accountName ?? "",
     avatarDataUrl: session.avatarDataUrl ?? "",
     booksRoot: session.booksRoot ?? "",
+    password: session.password ?? "",
+    keySalt: session.keySalt ?? "",
+    publicKey: session.publicKey ?? "",
+    keyVersion: session.keyVersion ?? 1,
+    encryptedApiKeys: session.encryptedApiKeys ?? {},
+    anonymous: session.anonymous === true,
   }))
+}
+
+/** Allocate a random isolated server account for anonymous Web visitors. */
+export async function ensureAnonymousSession(): Promise<WebSession> {
+  const existing = loadWebSession()
+  if (existing.apiToken.length > 0 || existing.offlinePreview === true || existing.localAndroid === true) return existing
+  const response = await fetch(`${DEFAULT_WEB_SESSION.apiBaseUrl}/auth/anonymous`, { method: "POST" })
+  if (!response.ok) throw new Error("无法分配临时账户，请稍后重试")
+  const body = await response.json() as Partial<WebSession> & { error?: string }
+  if (typeof body.apiToken !== "string" || typeof body.accountId !== "string"
+    || typeof body.booksRoot !== "string" || typeof body.password !== "string") {
+    throw new Error(body.error ?? "临时账户响应无效")
+  }
+  const session: WebSession = {
+    apiBaseUrl: DEFAULT_WEB_SESSION.apiBaseUrl,
+    apiToken: body.apiToken,
+    accountId: body.accountId,
+    accountName: body.accountName,
+    avatarDataUrl: body.avatarDataUrl,
+    booksRoot: body.booksRoot,
+    password: body.password,
+    keySalt: body.keySalt,
+    publicKey: body.publicKey,
+    keyVersion: body.keyVersion,
+    encryptedApiKeys: body.encryptedApiKeys ?? {},
+    anonymous: true,
+  }
+  saveWebSession(session)
+  return session
 }
 
 export function clearWebSession(): void {
@@ -102,6 +144,13 @@ function accountSession(parsed: Partial<WebSession>, apiBaseUrl: string): WebSes
     booksRoot,
     ...(accountName.length > 0 ? { accountName } : {}),
     ...(avatarDataUrl.startsWith("data:image/") ? { avatarDataUrl } : {}),
+    ...(typeof parsed.password === "string" && parsed.password.length > 0 ? { password: parsed.password } : {}),
+    ...(typeof parsed.keySalt === "string" ? { keySalt: parsed.keySalt } : {}),
+    ...(typeof parsed.publicKey === "string" ? { publicKey: parsed.publicKey } : {}),
+    ...(typeof parsed.keyVersion === "number" ? { keyVersion: parsed.keyVersion } : {}),
+    ...(parsed.encryptedApiKeys !== undefined && typeof parsed.encryptedApiKeys === "object"
+      ? { encryptedApiKeys: parsed.encryptedApiKeys as Record<string, string> } : {}),
+    ...(parsed.anonymous === true ? { anonymous: true } : {}),
   }
 }
 

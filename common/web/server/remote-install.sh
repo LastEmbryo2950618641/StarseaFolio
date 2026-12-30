@@ -22,11 +22,14 @@ if [ ! -f /etc/worldseed/worldseed.env ]; then
   echo "missing /etc/worldseed/worldseed.env" >&2
   exit 1
 fi
+# ACCOUNT_GATE_MASTER_KEY must be set in /etc/worldseed/worldseed.env (random >= 32 chars)
+# to protect server-held private keys at rest.
 
 GROUP_NAME="$(id -gn liuqi)"
 install -d -o liuqi -g "$GROUP_NAME" -m 755 "$DEST"
 install -o liuqi -g "$GROUP_NAME" -m 644 \
-  "$SRC/account-gate.mjs" "$SRC/account-store.mjs" "$SRC/captcha.mjs" "$DEST/"
+  "$SRC/account-gate.mjs" "$SRC/account-store.mjs" "$SRC/captcha.mjs" \
+  "$SRC/crypto.mjs" "$SRC/x25519.mjs" "$SRC/git-object-store.mjs" "$DEST/"
 mkdir -p /var/lib/worldseed/data
 chown liuqi:"$GROUP_NAME" /var/lib/worldseed/data
 chmod 700 /var/lib/worldseed/data
@@ -44,6 +47,7 @@ EnvironmentFile=/etc/worldseed/worldseed.env
 Environment=ACCOUNT_GATE_PORT=8791
 Environment=ACCOUNT_GATE_UPSTREAM=http://127.0.0.1:8787
 Environment=ACCOUNT_GATE_FILE=/var/lib/worldseed/data/web-accounts.json
+Environment=ACCOUNT_GATE_SYNC_ROOT=/var/lib/worldseed/data/sync
 Environment=ACCOUNT_GATE_BOOKS_ROOT=/var/lib/worldseed/books
 ExecStart=$NODE_BIN $DEST/account-gate.mjs
 Restart=on-failure

@@ -77,6 +77,29 @@ export type BackendWaitTimeoutInfo = Readonly<{
   elapsedMs: number
 }>
 
+export type DesktopAccountMode = "local" | "account"
+export type DesktopSyncStatus = "idle" | "syncing" | "synced" | "offline" | "conflict" | "error"
+export type DesktopSyncConflict = Readonly<{
+  path: string
+  kind: "added" | "changed" | "removed"
+  localValue?: string
+  remoteValue?: string
+}>
+
+export type DesktopAccountState = Readonly<{
+  mode: DesktopAccountMode
+  hasChosenMode: boolean
+  accountId?: string
+  accountName?: string
+  avatarDataUrl?: string
+  keyVersion?: number
+  autoLoginOk: boolean
+  syncStatus: DesktopSyncStatus
+  syncMessage?: string
+  lastSyncAtMs?: number
+  conflicts?: readonly DesktopSyncConflict[]
+}>
+
 export type WorldseedBridge = Readonly<{
   defaultWorkDirectoryPath: string
   invoke(request: ClientRequest, options?: { waitTimeoutMs?: number }): Promise<ClientResponse>
@@ -119,4 +142,30 @@ export type WorldseedBridge = Readonly<{
   windowControl(action: WindowControlAction): Promise<boolean | undefined>
   onWindowMaximized(listener: (maximized: boolean) => void): () => void
   nativeMenu(action: NativeMenuAction): Promise<void>
+  desktopAccountState?(): Promise<DesktopAccountState>
+  desktopAccountCaptcha?(): Promise<Readonly<{ id: string, image: string }>>
+  desktopAccountLogin?(input: Readonly<{
+    account: string
+    password: string
+    captchaId: string
+    captchaCode: string
+  }>): Promise<DesktopAccountState>
+  desktopAccountRegister?(input: Readonly<{
+    account: string
+    password: string
+    captchaId: string
+    captchaCode: string
+    avatarDataUrl?: string
+  }>): Promise<DesktopAccountState>
+  desktopAccountSelectLocal?(): Promise<DesktopAccountState>
+  desktopAccountLogout?(): Promise<DesktopAccountState>
+  desktopAccountChangePassword?(input: Readonly<{
+    oldPassword: string
+    newPassword: string
+  }>): Promise<DesktopAccountState>
+  desktopSyncTrigger?(): Promise<DesktopAccountState>
+  desktopResolveSyncConflict?(choice: "local" | "remote"): Promise<DesktopAccountState>
+  /** Fetch a pointerized history session body from the remote server on demand. */
+  desktopAccountSession?(sessionId: string): Promise<string | undefined>
+  onDesktopAccountUpdate?(listener: (state: DesktopAccountState) => void): () => void
 }>

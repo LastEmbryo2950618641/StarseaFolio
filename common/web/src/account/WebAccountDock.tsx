@@ -4,7 +4,7 @@ import { User, X } from "lucide-react"
 
 import { loadWebSession } from "../bridge/session.js"
 import { defaultAvatars } from "./default-avatars.js"
-import { fetchCaptcha, loginWebAccount, logoutWebAccount, registerWebAccount, type CaptchaChallenge } from "./web-auth.js"
+import { changeWebPassword, fetchCaptcha, loginWebAccount, logoutWebAccount, registerWebAccount, type CaptchaChallenge } from "./web-auth.js"
 
 const firstAvatar = defaultAvatars[0]?.dataUrl ?? ""
 
@@ -25,6 +25,9 @@ export function WebAccountDock(): React.JSX.Element {
   const [showAvatarChoices, setShowAvatarChoices] = useState(false)
   const [error, setError] = useState("")
   const [pending, setPending] = useState(false)
+  const [showPasswordChange, setShowPasswordChange] = useState(false)
+  const [oldPassword, setOldPassword] = useState("")
+  const [newPassword, setNewPassword] = useState("")
   const fileRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -49,6 +52,7 @@ export function WebAccountDock(): React.JSX.Element {
   }, [open, showForm, captchaNonce, saved.apiBaseUrl])
 
   function openDock(): void {
+    setShowPasswordChange(false)
     setShowForm(!signedIn)
     setMode("login")
     setPassword("")
@@ -103,6 +107,20 @@ export function WebAccountDock(): React.JSX.Element {
     }
   }
 
+  async function onSubmitPassword(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault()
+    if (pending) return
+    setPending(true)
+    setError("")
+    try {
+      await changeWebPassword(saved, oldPassword, newPassword)
+      window.location.reload()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "修改密码失败")
+      setPending(false)
+    }
+  }
+
   const button = (
     <button
       type="button"
@@ -118,7 +136,30 @@ export function WebAccountDock(): React.JSX.Element {
     </button>
   )
 
-  const dialog = !open ? null : showForm
+  const dialog = !open ? null : showPasswordChange
+    ? (
+      <div className="web-account-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) setOpen(false) }}>
+        <div className="web-account-panel" role="dialog" aria-modal="true" aria-label="修改密码" onMouseDown={(event) => { event.stopPropagation() }}>
+          <div className="web-account-heading">
+            <h2>修改密码</h2>
+            <button type="button" className="web-account-icon-button" aria-label="关闭" onClick={() => { setOpen(false) }}><X size={16} /></button>
+          </div>
+          <form className="web-account-form" onSubmit={(event) => { void onSubmitPassword(event) }}>
+            <p className="web-account-hint">修改密码会同时更换公私钥并重新加密同步的 API Key。</p>
+            <label className="web-account-field"><span>原密码</span>
+              <input type="password" autoComplete="current-password" value={oldPassword} onChange={(event) => { setOldPassword(event.target.value) }} />
+            </label>
+            <label className="web-account-field"><span>新密码</span>
+              <input type="password" autoComplete="new-password" value={newPassword} onChange={(event) => { setNewPassword(event.target.value) }} />
+            </label>
+            {error.length > 0 ? <p className="web-account-error" role="alert">{error}</p> : null}
+            <button type="submit" className="web-account-submit" disabled={pending || oldPassword.length === 0 || newPassword.length < 6}>{pending ? "处理中…" : "确认修改"}</button>
+            <button type="button" className="web-account-secondary" onClick={() => { setShowPasswordChange(false); setError("") }}>返回</button>
+          </form>
+        </div>
+      </div>
+    )
+    : showForm
     ? (
       <div className="web-account-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) setOpen(false) }}>
         <div className="web-account-panel" role="dialog" aria-modal="true" aria-labelledby="web-account-title" onMouseDown={(event) => { event.stopPropagation() }}>
@@ -212,9 +253,12 @@ export function WebAccountDock(): React.JSX.Element {
             {saved.avatarDataUrl !== undefined ? <img alt="" src={saved.avatarDataUrl} /> : null}
             <strong>{saved.accountName ?? "已登录"}</strong>
           </div>
-          <p className="web-account-hint">这个账户的书籍和模型配置不会和其他账户混在一起。</p>
+          <p className="web-account-hint">{saved.anonymous === true
+            ? "当前为随机分配的临时账户，用于隔离浏览器数据；可以登录或注册正式账户。"
+            : "这个账户的书籍和模型配置不会和其他账户混在一起。"}</p>
           <div className="web-account-actions">
-            <button type="button" className="web-account-secondary" onClick={openForm}>切换账户</button>
+            <button type="button" className="web-account-secondary" onClick={openForm}>{saved.anonymous === true ? "登录 / 注册正式账户" : "切换账户"}</button>
+            {saved.anonymous !== true ? <button type="button" className="web-account-secondary" onClick={() => { setShowPasswordChange(true); setError(""); setOldPassword(""); setNewPassword("") }}>修改密码</button> : null}
             <button type="button" className="web-account-secondary" data-testid="web-account-logout" disabled={pending} onClick={() => { setPending(true); void logoutWebAccount(saved) }}>退出登录</button>
           </div>
         </div>

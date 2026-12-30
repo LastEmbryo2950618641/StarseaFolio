@@ -1,17 +1,19 @@
 import { randomUUID } from "node:crypto"
 import { mkdir } from "node:fs/promises"
 import { createServer, request as httpRequest } from "node:http"
-import { resolve } from "node:path"
+import { dirname, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
-import { AccountInputError, booksRootFor, createAccountStore, filterAccountProjects, pathOutsideAccount } from "./account-store.mjs"
+import { AccountInputError, booksRootFor, createAccountStore, filterAccountProjects, pathOutsideAccount, SyncConflictError } from "./account-store.mjs"
 import { createCaptchaStore } from "./captcha.mjs"
+import { deriveMasterKey } from "./crypto.mjs"
 
 const PROTOCOL_VERSION = "worldseed.v1"
 const FAILURE_WINDOW_MS = 10 * 60 * 1000
 const FAILURE_LIMIT = 20
 const LOGIN_BODY_LIMIT = 256 * 1024
 const RPC_BODY_LIMIT = 8 * 1024 * 1024
+const SYNC_BODY_LIMIT = 32 * 1024 * 1024
 const ACCOUNT_SCOPED_METHODS = new Set(["project.create", "project.list", "project.open", "project.validate", "workspace.list", "model.list"])
 
 function sendJson(res, status, body) {
@@ -110,7 +112,10 @@ function writeUpstream(res, result) {
 
 export function createAccountGate(options) {
   const captchas = options.captchas ?? createCaptchaStore()
-  const store = options.store ?? createAccountStore(options.accountsFile)
+  const store = options.store ?? createAccountStore(options.accountsFile, {
+    masterKey: options.masterKey ?? (() => deriveMasterKey(process.env.ACCOUNT_GATE_MASTER_KEY || "starseafolio-local-dev-master-key")),
+    syncRoot: options.syncRoot,
+  })
   const failures = new Map()
   const projectsByAccount = new Map()
   const tasksByAccount = new Map()
@@ -134,6 +139,10 @@ export function createAccountGate(options) {
       if (res.headersSent) return
       if (error instanceof AccountInputError) {
         sendJson(res, error.statusCode, { error: error.message })
+        return
+      }
+      if (error instanceof SyncConflictError) {
+        sendJson(res, 409, { conflict: true, error: error.message, ...error.details })
         return
       }
       if (error instanceof SyntaxError) {
@@ -181,8 +190,120 @@ export function createAccountGate(options) {
       await authenticate(req, res, true)
       return
     }
+    if (req.method === "POST" && url.pathname === "/auth/anonymous") {
+      await anonymous(req, res)
+      return
+    }
+    if (req.method === "POST" && url.pathname === "/auth/auto-login") {
+      await autoLogin(req, res)
+      return
+    }
+    if (req.method === "POST" && url.pathname === "/auth/password") {
+      await changePassword(req, res)
+      return
+    }
     if (req.method === "POST" && url.pathname === "/rpc") {
       await rpc(req, res)
+      return
+    }
+    if (url.pathname.startsWith("/sync/")) {
+      await sync(req, res, url)
+      return
+    }
+    sendJson(res, 404, { error: "not found" })
+  }
+
+  async function requireSession(req) {
+    const token = bearer(req)
+    if (token.length === 0 || token === options.serviceToken) throw new AccountInputError("请先登录", 401)
+    const session = await store.sessionForToken(token)
+    if (session === undefined) throw new AccountInputError("登录已失效，请重新登录", 401)
+    return { token, session }
+  }
+
+  async function anonymous(req, res) {
+    const ip = clientIp(req)
+    if (tooManyFailures(ip)) throw new AccountInputError("尝试过于频繁，请稍后再试", 429)
+    let result
+    try {
+      result = await store.createAnonymous({ booksRoot: options.booksRoot })
+    } catch (error) {
+      if (error instanceof AccountInputError) noteFailure(ip)
+      throw error
+    }
+    await mkdir(result.booksRoot, { recursive: true })
+    sendJson(res, 200, result)
+  }
+
+  async function autoLogin(req, res) {
+    const ip = clientIp(req)
+    if (tooManyFailures(ip)) throw new AccountInputError("尝试过于频繁，请稍后再试", 429)
+    const body = JSON.parse((await readBody(req, LOGIN_BODY_LIMIT)).toString("utf8"))
+    try {
+      const result = await store.autoLogin({
+        account: body?.account,
+        password: body?.password,
+        booksRoot: options.booksRoot,
+      })
+      sendJson(res, 200, result)
+    } catch (error) {
+      if (error instanceof AccountInputError) noteFailure(ip)
+      throw error
+    }
+  }
+
+  async function changePassword(req, res) {
+    const { session } = await requireSession(req)
+    const body = JSON.parse((await readBody(req, LOGIN_BODY_LIMIT)).toString("utf8"))
+    const result = await store.changePassword(session.accountId, {
+      oldPassword: body?.oldPassword,
+      newPassword: body?.newPassword,
+      booksRoot: options.booksRoot,
+    })
+    await mkdir(result.booksRoot, { recursive: true })
+    sendJson(res, 200, result)
+  }
+
+  async function sync(req, res, url) {
+    const { session } = await requireSession(req)
+    const accountId = session.accountId
+    const path = url.pathname
+    if (req.method === "GET" && path === "/sync/head") {
+      sendJson(res, 200, await store.syncHead(accountId))
+      return
+    }
+    if (req.method === "GET" && path === "/sync/pull") {
+      sendJson(res, 200, await store.syncPull(accountId, url.searchParams.get("since") ?? undefined))
+      return
+    }
+    if (req.method === "POST" && path === "/sync/push") {
+      const body = JSON.parse((await readBody(req, SYNC_BODY_LIMIT)).toString("utf8"))
+      const result = await store.syncPush(accountId, body ?? {})
+      sendJson(res, 200, result)
+      return
+    }
+    if (req.method === "GET" && path === "/sync/diff") {
+      sendJson(res, 200, await store.syncDiff(
+        accountId,
+        url.searchParams.get("from") ?? undefined,
+        url.searchParams.get("to") ?? undefined,
+      ))
+      return
+    }
+    if (req.method === "GET" && path === "/sync/key-context") {
+      sendJson(res, 200, await store.keyContext(accountId))
+      return
+    }
+    if (req.method === "POST" && path === "/sync/api-keys") {
+      const body = JSON.parse((await readBody(req, SYNC_BODY_LIMIT)).toString("utf8"))
+      sendJson(res, 200, await store.saveEncryptedApiKeys(accountId, body?.encryptedApiKeys))
+      return
+    }
+    const sessionMatch = /^\/sync\/session\/([A-Za-z0-9_-]{1,64})$/u.exec(path)
+    if (req.method === "GET" && sessionMatch !== null) {
+      const content = await store.readSessionPayload(accountId, sessionMatch[1])
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" })
+      res.end(content)
       return
     }
     sendJson(res, 404, { error: "not found" })
@@ -264,12 +385,14 @@ export function createAccountGate(options) {
       sendJson(res, 200, rpcFail(request.requestId, "请求缺少账户范围"))
       return
     }
+    const decryptedKeys = await store.decryptApiKeys(session.accountId)
+    const hydrated = hydrateModelApiKeys(request, decryptedKeys)
     const upstreamResult = await callUpstream({
       upstream: options.upstream,
       serviceToken: options.serviceToken,
       method: "POST",
       path: urlPath(req),
-      body: Buffer.from(JSON.stringify(request)),
+      body: Buffer.from(JSON.stringify(hydrated)),
     })
     if (upstreamResult.status === 200) {
       try {
@@ -309,6 +432,29 @@ export function createAccountGate(options) {
   return { server, captchas, store }
 }
 
+function hydrateModelApiKeys(value, decryptedKeys) {
+  if (Array.isArray(value)) return value.map((item) => hydrateModelApiKeys(item, decryptedKeys))
+  if (value === null || typeof value !== "object") return value
+  const copy = { ...value }
+  if (typeof copy.credentialRef === "string" && (typeof copy.apiKey !== "string" || copy.apiKey.length === 0)) {
+    const serverKey = decryptedKeys[copy.credentialRef]
+    if (typeof serverKey === "string" && serverKey.length > 0) copy.apiKey = serverKey
+  }
+  if (copy.model !== null && typeof copy.model === "object" && !Array.isArray(copy.model)) {
+    const model = { ...copy.model }
+    const provided = typeof model.apiKey === "string" ? model.apiKey.trim() : ""
+    if (provided.length === 0 && typeof model.credentialRef === "string") {
+      const serverKey = decryptedKeys[model.credentialRef]
+      if (typeof serverKey === "string" && serverKey.length > 0) model.apiKey = serverKey
+    }
+    copy.model = model
+  }
+  for (const [key, child] of Object.entries(copy)) {
+    if (key !== "model") copy[key] = hydrateModelApiKeys(child, decryptedKeys)
+  }
+  return copy
+}
+
 function urlPath(req) {
   const url = new URL(req.url ?? "/", "http://127.0.0.1")
   return `${url.pathname}${url.search}`
@@ -341,6 +487,7 @@ if (runningAsCli()) {
   const { server } = createAccountGate({
     accountsFile: process.env.ACCOUNT_GATE_FILE ?? "/var/lib/worldseed/data/web-accounts.json",
     booksRoot: process.env.ACCOUNT_GATE_BOOKS_ROOT ?? "/var/lib/worldseed/books",
+    syncRoot: process.env.ACCOUNT_GATE_SYNC_ROOT ?? resolve(dirname(process.env.ACCOUNT_GATE_FILE ?? "/var/lib/worldseed/data/web-accounts.json"), "sync"),
     upstream: process.env.ACCOUNT_GATE_UPSTREAM ?? "http://127.0.0.1:8787",
     serviceToken,
   })

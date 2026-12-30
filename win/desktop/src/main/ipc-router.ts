@@ -29,6 +29,7 @@ import {
 import type { BackendProcess } from "./backend-process.js"
 import type { DesktopModelProfiles } from "../preload/worldseed-bridge.js"
 import type { FileCredentialVault } from "./credential-vault.js"
+import type { DesktopAccountService } from "./account-service.js"
 import { resolveModelCredential } from "./model-credential-resolution.js"
 import { errorDetails, runtimeLog } from "@starseafolio/backend"
 import {
@@ -77,6 +78,7 @@ export function registerIpcRouter(
   window: BrowserWindow,
   vault: FileCredentialVault,
   applicationDataRoot: string,
+  accounts?: DesktopAccountService,
 ): void {
   ipcMain.handle("worldseed:request", async (event, request: unknown, options: unknown) => {
     const parsed = clientRequestSchema.parse(request)
@@ -312,9 +314,29 @@ export function registerIpcRouter(
     const payload = parseBookCoverSetPayload(input)
     return setBookCoverFromDataUrl(payload.workspaceRootRef, payload.dataUrl)
   })
+
+  if (accounts !== undefined) {
+    accountUpdateUnsubscribe = accounts.onUpdate((state) => {
+      if (!window.isDestroyed()) window.webContents.send("worldseed:account-update", state)
+    })
+    ipcMain.handle("worldseed:account:state", () => accounts.getState())
+    ipcMain.handle("worldseed:account:captcha", () => accounts.captcha())
+    ipcMain.handle("worldseed:account:login", (_event, input: unknown) => accounts.login(input as never))
+    ipcMain.handle("worldseed:account:register", (_event, input: unknown) => accounts.register(input as never))
+    ipcMain.handle("worldseed:account:local", () => accounts.selectLocal())
+    ipcMain.handle("worldseed:account:logout", () => accounts.logout())
+    ipcMain.handle("worldseed:account:password", (_event, input: unknown) => accounts.changePassword(input as never))
+    ipcMain.handle("worldseed:account:sync", () => accounts.triggerSync())
+    ipcMain.handle("worldseed:account:resolve-conflict", (_event, choice: unknown) => accounts.resolveConflict(choice === "remote" ? "remote" : "local"))
+    ipcMain.handle("worldseed:account:session", (_event, sessionId: unknown) => accounts.downloadSession(typeof sessionId === "string" ? sessionId : ""))
+  }
 }
 
+let accountUpdateUnsubscribe: (() => void) | undefined
+
 export function unregisterIpcRouter(): void {
+  accountUpdateUnsubscribe?.()
+  accountUpdateUnsubscribe = undefined
   ipcMain.removeHandler("worldseed:request")
   ipcMain.removeHandler("worldseed:copy-file-path")
   ipcMain.removeHandler("worldseed:backend-continue-wait")
@@ -342,6 +364,16 @@ export function unregisterIpcRouter(): void {
   ipcMain.removeHandler("worldseed:image-file:read")
   ipcMain.removeHandler("worldseed:book-cover:get")
   ipcMain.removeHandler("worldseed:book-cover:set")
+  ipcMain.removeHandler("worldseed:account:state")
+  ipcMain.removeHandler("worldseed:account:captcha")
+  ipcMain.removeHandler("worldseed:account:login")
+  ipcMain.removeHandler("worldseed:account:register")
+  ipcMain.removeHandler("worldseed:account:local")
+  ipcMain.removeHandler("worldseed:account:logout")
+  ipcMain.removeHandler("worldseed:account:password")
+  ipcMain.removeHandler("worldseed:account:sync")
+  ipcMain.removeHandler("worldseed:account:resolve-conflict")
+  ipcMain.removeHandler("worldseed:account:session")
 }
 
 function parseUpdatePrefsPayload(input: unknown): AppUpdatePrefs {
@@ -463,7 +495,7 @@ function parseBookCoverSetPayload(input: unknown): Readonly<{ workspaceRootRef: 
   return { workspaceRootRef, dataUrl }
 }
 
-async function readModelProfiles(backend: BackendProcess, vault: FileCredentialVault): Promise<DesktopModelProfiles> {
+export async function readModelProfiles(backend: BackendProcess, vault: FileCredentialVault): Promise<DesktopModelProfiles> {
   modelProfilesReadPayloadSchema.parse({})
   const stored = await invokeData<ModelProfilesReadResult>(backend, "model.profiles.read", {})
   return withModelCredentialStatus(stored, vault)

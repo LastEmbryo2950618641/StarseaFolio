@@ -106,4 +106,16 @@ describe("HTTP model credentials", () => {
     expect((await installHttpWorldseedBridge(second).readModelProfiles()).profiles[0]?.hasApiKey).toBe(false)
     expect((await installHttpWorldseedBridge(first).readModelProfiles()).profiles[0]?.hasApiKey).toBe(true)
   })
+
+  it("lets the server hydrate a sealed key when no local credential exists", async () => {
+    const managed = {
+      ...session,
+      publicKey: "server-managed-public-key",
+      encryptedApiKeys: { [profile.credentialRef]: "v1.ephemeral.iv.ciphertext" },
+    }
+    const bridge = installHttpWorldseedBridge(managed)
+    expect((await bridge.readModelProfiles()).profiles[0]).toMatchObject({ hasApiKey: true, apiKey: "" })
+    await bridge.invoke({ protocolVersion: PROTOCOL_VERSION, requestId: crypto.randomUUID(), method: "synopsis.conversation.send", payload: { model: profile } })
+    expect(requests.at(-1)?.payload).toEqual({ model: profile })
+  })
 })

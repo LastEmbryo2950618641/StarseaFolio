@@ -115,7 +115,7 @@ function coverStorageKey(session: WebSession, workspace: string): string {
 async function asDesktopProfiles(raw: Readonly<{
   profiles: readonly Record<string, unknown>[]
   activeProfileId: string
-}>, credentials: ReturnType<typeof browserModelCredentials>): Promise<DesktopModelProfiles> {
+}>, credentials: ReturnType<typeof browserModelCredentials>, session: WebSession): Promise<DesktopModelProfiles> {
   const profiles = await Promise.all(raw.profiles.map(async (profile) => {
     const id = typeof profile.id === "string" ? profile.id : "deepseek"
     const credentialRef = typeof profile.credentialRef === "string" ? profile.credentialRef : `model-profile:${id}`
@@ -134,7 +134,7 @@ async function asDesktopProfiles(raw: Readonly<{
       contextWindowTokens: typeof profile.contextWindowTokens === "number" ? profile.contextWindowTokens : 1_000_000,
       maxOutputTokens: typeof profile.maxOutputTokens === "number" ? profile.maxOutputTokens : 16_384,
       apiKey: "",
-      hasApiKey: Boolean((await credentials.get(credentialRef))?.trim()),
+      hasApiKey: Boolean((await credentials.get(credentialRef))?.trim()) || session.encryptedApiKeys?.[credentialRef] !== undefined,
       thinkingModeEnabled: profile.thinkingModeEnabled !== false,
       reasoningEffort: (typeof profile.reasoningEffort === "string" ? profile.reasoningEffort : "high") as DesktopModelProfile["reasoningEffort"],
       jsonModeEnabled: profile.jsonModeEnabled !== false,
@@ -161,13 +161,17 @@ async function resolveClientModel(session: WebSession, request: ClientRequest): 
   const model = (payload as Record<string, unknown>).model
   if (model === null || typeof model !== "object" || !("credentialRef" in model) || typeof model.credentialRef !== "string") return request
   const apiKey = await resolveApiKey(session, model.credentialRef, "apiKey" in model && typeof model.apiKey === "string" ? model.apiKey : undefined)
-  return { ...request, payload: { ...payload, model: { ...model, apiKey } } }
+  return apiKey === undefined
+    ? request
+    : { ...request, payload: { ...payload, model: { ...model, apiKey } } }
 }
 
-async function resolveApiKey(session: WebSession, reference: string, supplied?: string): Promise<string> {
+/** Prefer a local key; when only a sealed server-held key exists, let the server hydrate it. */
+async function resolveApiKey(session: WebSession, reference: string, supplied?: string): Promise<string | undefined> {
   const apiKey = supplied?.trim() || (await browserModelCredentials(modelCredentialScope(session)).get(reference))?.trim()
-  if (!apiKey) throw new Error("当前模型的 API Key 未保存在本机，请打开“模型配置”，填写 API Key 并保存后重试。")
-  return apiKey
+  if (apiKey) return apiKey
+  if (session.publicKey !== undefined && session.encryptedApiKeys?.[reference] !== undefined) return undefined
+  throw new Error("当前模型的 API Key 未保存在本机，请打开“模型配置”，填写 API Key 并保存后重试。")
 }
 
 async function postRpc(session: WebSession, request: ClientRequest): Promise<ClientResponse> {
@@ -245,7 +249,7 @@ export function installHttpWorldseedBridge(session: WebSession): WorldseedBridge
         profiles: readonly Record<string, unknown>[]
         activeProfileId: string
       }>(session, "model.profiles.read", {})
-      return asDesktopProfiles(result, credentials)
+      return asDesktopProfiles(result, credentials, session)
     },
     saveModelProfiles: async (input) => {
       const drafts = modelProfilesDraftSavePayloadSchema.parse(input)
@@ -258,7 +262,23 @@ export function installHttpWorldseedBridge(session: WebSession): WorldseedBridge
         if (profile.apiKey.trim().length > 0) await credentials.set(profile.credentialRef, profile.apiKey.trim())
         else if (!profile.hasApiKey) await credentials.remove(profile.credentialRef)
       }
-      return asDesktopProfiles(result, credentials)
+      const withKeys = drafts.profiles.filter((profile) => profile.apiKey.trim().length > 0)
+      if (withKeys.length > 0 && session.publicKey !== undefined && session.apiToken.length > 0) {
+        const { sealSecret } = await import("../../server/crypto.mjs")
+        const sealed = { ...(session.encryptedApiKeys ?? {}) } as Record<string, string>
+        for (const profile of withKeys) {
+          sealed[profile.credentialRef] = await sealSecret(profile.apiKey.trim(), session.publicKey)
+        }
+        await fetch(`${session.apiBaseUrl.replace(/\/+$/u, "")}/sync/api-keys`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: `Bearer ${session.apiToken}`,
+          },
+          body: JSON.stringify({ encryptedApiKeys: sealed }),
+        }).catch(() => undefined)
+      }
+      return asDesktopProfiles(result, credentials, session)
     },
     getModelCredential: async (credentialRef) => {
       const value = await credentials.get(credentialRef)

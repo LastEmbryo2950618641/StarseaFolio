@@ -8,6 +8,7 @@ import type {
   UpdateDownloadProgress,
   AppUpdateInfoResult,
   BackendWaitTimeoutInfo,
+  DesktopAccountState,
   WorldseedBridge,
 } from "@starseafolio/contracts"
 import {
@@ -99,6 +100,8 @@ export type {
   AppUpdateInfoResult,
   AppSettings,
   BackendWaitTimeoutInfo,
+  DesktopAccountState,
+  DesktopSyncConflict,
   WorldseedBridge,
 } from "@starseafolio/contracts"
 
@@ -177,5 +180,20 @@ export const worldseedBridge: WorldseedBridge = {
   },
   nativeMenu: async (action) => {
     await ipcRenderer.invoke("worldseed:native-menu", action)
+  },
+  desktopAccountState: async () => ipcRenderer.invoke("worldseed:account:state") as Promise<DesktopAccountState>,
+  desktopAccountCaptcha: async () => ipcRenderer.invoke("worldseed:account:captcha") as Promise<Readonly<{ id: string, image: string }>>,
+  desktopAccountLogin: async (input) => ipcRenderer.invoke("worldseed:account:login", input) as Promise<DesktopAccountState>,
+  desktopAccountRegister: async (input) => ipcRenderer.invoke("worldseed:account:register", input) as Promise<DesktopAccountState>,
+  desktopAccountSelectLocal: async () => ipcRenderer.invoke("worldseed:account:local") as Promise<DesktopAccountState>,
+  desktopAccountLogout: async () => ipcRenderer.invoke("worldseed:account:logout") as Promise<DesktopAccountState>,
+  desktopAccountChangePassword: async (input) => ipcRenderer.invoke("worldseed:account:password", input) as Promise<DesktopAccountState>,
+  desktopSyncTrigger: async () => ipcRenderer.invoke("worldseed:account:sync") as Promise<DesktopAccountState>,
+  desktopResolveSyncConflict: async (choice) => ipcRenderer.invoke("worldseed:account:resolve-conflict", choice) as Promise<DesktopAccountState>,
+  desktopAccountSession: async (sessionId) => ipcRenderer.invoke("worldseed:account:session", sessionId) as Promise<string | undefined>,
+  onDesktopAccountUpdate: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: DesktopAccountState): void => { listener(state) }
+    ipcRenderer.on("worldseed:account-update", handler)
+    return () => ipcRenderer.removeListener("worldseed:account-update", handler)
   },
 }

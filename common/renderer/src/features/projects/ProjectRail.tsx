@@ -13,6 +13,7 @@ import { isUnderWorkDirectories } from "./book-path.js"
 import { BrowseAllBooksDialog } from "./BrowseAllBooksDialog.js"
 import { defaultBookCoverSrc } from "./default-book-cover.js"
 import { useWorkDirectory } from "./use-work-directory.js"
+import { DesktopAccountDock } from "../account/DesktopAccountDock.js"
 
 export type ProjectRailItem = Readonly<{
   projectId: string
@@ -197,6 +198,7 @@ export function ProjectRail(props: Props): React.JSX.Element {
             </span>
           </button>
         </UiTooltip>
+        <DesktopAccountDock />
       </div>
 
       {error === undefined ? null : <div className="project-rail-error" role="alert">{error}</div>}

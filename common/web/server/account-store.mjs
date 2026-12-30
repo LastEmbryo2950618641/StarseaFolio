@@ -1,9 +1,36 @@
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto"
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
-import { dirname, resolve, sep } from "node:path"
+import { dirname, join, resolve, sep } from "node:path"
+
+import {
+  deriveKeyPairFromPassword,
+  deriveMasterKey,
+  generateSalt,
+  openSecret,
+  privateKeyJwkFromSeed,
+  sealSecret,
+  unwrapPrivateSeed,
+  wrapPrivateSeed,
+} from "./crypto.mjs"
+import {
+  buildTreeFromFlatFiles,
+  diffFlatTrees,
+  initBare,
+  isAncestor,
+  readCommit,
+  readCommitRaw,
+  readFlatTree,
+  readRef,
+  writeCommit,
+  writeRef,
+} from "./git-object-store.mjs"
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const MAX_SESSIONS = 20
+const MAX_SEALED_KEYS = 200
+const MAX_SYNC_FILES = 20_000
+const MAX_SYNC_PAYLOAD_BYTES = 64 * 1024 * 1024
+const ANONYMOUS_AVATAR = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
 export const DEFAULT_MODEL_PROFILES = Object.freeze({
   profiles: Object.freeze([{
@@ -160,6 +187,59 @@ function publicProfiles(input) {
   return { profiles, activeProfileId: input.activeProfileId }
 }
 
+function assertEncryptedApiKeys(value) {
+  if (value === undefined) return {}
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new AccountInputError("API Key 密文格式无效")
+  }
+  const entries = Object.entries(value)
+  if (entries.length > MAX_SEALED_KEYS) throw new AccountInputError("API Key 数量过多", 413)
+  const clean = {}
+  for (const [reference, sealed] of entries) {
+    if (!/^[\w.:-]{1,128}$/u.test(reference) || typeof sealed !== "string"
+      || !/^v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u.test(sealed)) {
+      throw new AccountInputError("API Key 密文格式无效")
+    }
+    clean[reference] = sealed
+  }
+  return clean
+}
+
+async function ensureKeyMaterial(account, password, masterKey) {
+  if (typeof account.keySalt === "string" && typeof account.publicKey === "string"
+    && typeof account.privateKeyEncrypted === "string") {
+    return
+  }
+  const salt = generateSalt()
+  const pair = await deriveKeyPairFromPassword(password, salt)
+  account.keySalt = Buffer.from(salt).toString("base64url")
+  account.publicKey = pair.publicKeyBase64
+  account.privateKeyEncrypted = await wrapPrivateSeed(pair.seed, masterKey)
+  account.keyVersion = 1
+  account.encryptedApiKeys = {}
+}
+
+async function privateKeyJwkFor(account, password, masterKey) {
+  await ensureKeyMaterial(account, password, masterKey)
+  const seed = await unwrapPrivateSeed(account.privateKeyEncrypted, masterKey)
+  return privateKeyJwkFromSeed(seed)
+}
+
+async function sessionPayload(accountId, account, apiToken, booksRoot) {
+  return {
+    created: account.created === true,
+    apiToken,
+    accountId,
+    accountName: account.name,
+    avatarDataUrl: account.avatarDataUrl,
+    booksRoot: booksRootFor(booksRoot, accountId),
+    keySalt: account.keySalt,
+    publicKey: account.publicKey,
+    keyVersion: account.keyVersion ?? 1,
+    encryptedApiKeys: structuredClone(account.encryptedApiKeys ?? {}),
+  }
+}
+
 async function readState(filePath) {
   try {
     const parsed = JSON.parse(await readFile(filePath, "utf8"))
@@ -185,62 +265,201 @@ async function writeState(filePath, data) {
   }
 }
 
-export function createAccountStore(filePath) {
+export class SyncConflictError extends Error {
+  constructor(message, details) {
+    super(message)
+    this.name = "SyncConflictError"
+    this.statusCode = 409
+    this.details = details
+  }
+}
+
+export function createAccountStore(filePath, options = {}) {
+  let cachedMasterKey
+  const resolveMasterKey = async () => {
+    if (cachedMasterKey !== undefined) return cachedMasterKey
+    const supplied = typeof options.masterKey === "function" ? await options.masterKey() : await options.masterKey
+    cachedMasterKey = supplied ?? await deriveMasterKey(
+      process.env.ACCOUNT_GATE_MASTER_KEY || "starseafolio-local-dev-master-key",
+    )
+    return cachedMasterKey
+  }
+  const syncRoot = options.syncRoot ?? resolve(dirname(filePath), "sync")
   let queue = Promise.resolve()
   const enqueue = (task) => {
     const run = queue.then(task, task)
     queue = run.then(() => undefined, () => undefined)
     return run
   }
+  const gitdirFor = (accountId) => join(syncRoot, accountId, "repo.git")
+  const sessionsDirFor = (accountId) => join(syncRoot, accountId, "sessions")
+  async function requireAccount(state, accountId) {
+    const account = state.accounts[accountId]
+    if (account === undefined) throw new AccountInputError("账户不存在")
+    return account
+  }
+
+  async function issueSession(state, account, accountId, booksRoot, created = false) {
+    const apiToken = randomBytes(32).toString("base64url")
+    account.sessions = rememberSession(account.sessions, apiToken)
+    await writeState(filePath, state)
+    return sessionPayload(accountId, { ...account, created }, apiToken, booksRoot)
+  }
 
   return {
-    register(input) {
+    async register(input) {
       return enqueue(async () => {
         const name = normalizeAccountName(input.account)
         assertPassword(input.password)
         assertAvatar(input.avatarDataUrl)
         const accountId = accountIdFor(name)
         const state = await readState(filePath)
-        const existing = state.accounts[accountId]
-        if (existing !== undefined) throw new AccountInputError("账户名已注册")
-        const apiToken = randomBytes(32).toString("base64url")
+        if (state.accounts[accountId] !== undefined) throw new AccountInputError("账户名已注册")
+        const salt = generateSalt()
+        const pair = await deriveKeyPairFromPassword(input.password, salt)
         state.accounts[accountId] = {
           name,
           passwordHash: hashPassword(input.password),
           avatarDataUrl: input.avatarDataUrl,
           profiles: structuredClone(DEFAULT_MODEL_PROFILES),
-          sessions: rememberSession(undefined, apiToken),
+          keySalt: Buffer.from(salt).toString("base64url"),
+          publicKey: pair.publicKeyBase64,
+          privateKeyEncrypted: await wrapPrivateSeed(pair.seed, await resolveMasterKey()),
+          keyVersion: 1,
+          encryptedApiKeys: {},
+          sessions: {},
         }
-        await writeState(filePath, state)
-        return {
-          created: true,
-          apiToken,
-          accountId,
-          accountName: name,
-          avatarDataUrl: input.avatarDataUrl,
-          booksRoot: booksRootFor(input.booksRoot, accountId),
-        }
+        const result = await issueSession(state, state.accounts[accountId], accountId, input.booksRoot, true)
+        result.password = input.password
+        return result
       })
     },
-    login(input) {
+    async createAnonymous(input) {
+      const suffix = randomBytes(8).toString("hex")
+      const name = `anon-${suffix}`
+      const password = randomBytes(24).toString("base64url")
+      return enqueue(async () => {
+        const accountId = accountIdFor(name)
+        const state = await readState(filePath)
+        if (state.accounts[accountId] !== undefined) throw new AccountInputError("临时账户冲突，请重试")
+        const salt = generateSalt()
+        const pair = await deriveKeyPairFromPassword(password, salt)
+        state.accounts[accountId] = {
+          name,
+          passwordHash: hashPassword(password),
+          avatarDataUrl: ANONYMOUS_AVATAR,
+          profiles: structuredClone(DEFAULT_MODEL_PROFILES),
+          keySalt: Buffer.from(salt).toString("base64url"),
+          publicKey: pair.publicKeyBase64,
+          privateKeyEncrypted: await wrapPrivateSeed(pair.seed, await resolveMasterKey()),
+          keyVersion: 1,
+          encryptedApiKeys: {},
+          sessions: {},
+          anonymous: true,
+        }
+        const result = await issueSession(state, state.accounts[accountId], accountId, input.booksRoot, true)
+        result.password = password
+        result.anonymous = true
+        return result
+      })
+    },
+    async login(input) {
       return enqueue(async () => {
         const name = normalizeAccountName(input.account)
         assertPassword(input.password)
         const accountId = accountIdFor(name)
         const state = await readState(filePath)
-        const existing = state.accounts[accountId]
-        if (existing === undefined) throw new AccountInputError("账户不存在")
+        const existing = await requireAccount(state, accountId)
         if (!verifyPassword(input.password, existing.passwordHash)) throw new AccountInputError("密码不正确")
-        const apiToken = randomBytes(32).toString("base64url")
-        existing.sessions = rememberSession(existing.sessions, apiToken)
+        await ensureKeyMaterial(existing, input.password, await resolveMasterKey())
+        return issueSession(state, existing, accountId, input.booksRoot, false)
+      })
+    },
+    async autoLogin(input) {
+      return enqueue(async () => {
+        const name = normalizeAccountName(input.account)
+        assertPassword(input.password)
+        const accountId = accountIdFor(name)
+        const state = await readState(filePath)
+        const existing = await requireAccount(state, accountId)
+        if (!verifyPassword(input.password, existing.passwordHash)) throw new AccountInputError("缓存的密码已失效，请重新登录")
+        await ensureKeyMaterial(existing, input.password, await resolveMasterKey())
+        return issueSession(state, existing, accountId, input.booksRoot, false)
+      })
+    },
+    async changePassword(accountId, input) {
+      return enqueue(async () => {
+        const state = await readState(filePath)
+        const account = await requireAccount(state, accountId)
+        assertPassword(input.oldPassword)
+        assertPassword(input.newPassword)
+        if (!verifyPassword(input.oldPassword, account.passwordHash)) throw new AccountInputError("原密码不正确")
+        await ensureKeyMaterial(account, input.oldPassword, await resolveMasterKey())
+        const oldJwk = await privateKeyJwkFor(account, input.oldPassword, await resolveMasterKey())
+        const oldKeys = assertEncryptedApiKeys(account.encryptedApiKeys)
+        const plaintexts = {}
+        for (const [reference, sealed] of Object.entries(oldKeys)) {
+          try {
+            plaintexts[reference] = await openSecret(sealed, oldJwk)
+          } catch {
+            throw new AccountInputError(`无法解封密钥 ${reference}，密码轮换已取消`)
+          }
+        }
+        const newSalt = generateSalt()
+        const nextPair = await deriveKeyPairFromPassword(input.newPassword, newSalt)
+        const nextKeys = {}
+        for (const [reference, plaintext] of Object.entries(plaintexts)) {
+          nextKeys[reference] = await sealSecret(plaintext, nextPair.publicKeyBase64)
+        }
+        account.passwordHash = hashPassword(input.newPassword)
+        account.keySalt = Buffer.from(newSalt).toString("base64url")
+        account.publicKey = nextPair.publicKeyBase64
+        account.privateKeyEncrypted = await wrapPrivateSeed(nextPair.seed, await resolveMasterKey())
+        account.keyVersion = (account.keyVersion ?? 1) + 1
+        account.encryptedApiKeys = nextKeys
+        account.sessions = {}
+        return issueSession(state, account, accountId, input.booksRoot, false)
+      })
+    },
+    async saveEncryptedApiKeys(accountId, sealedMap) {
+      return enqueue(async () => {
+        const state = await readState(filePath)
+        const account = await requireAccount(state, accountId)
+        account.encryptedApiKeys = assertEncryptedApiKeys(sealedMap)
         await writeState(filePath, state)
         return {
-          created: false,
-          apiToken,
-          accountId,
-          accountName: name,
-          avatarDataUrl: existing.avatarDataUrl,
-          booksRoot: booksRootFor(input.booksRoot, accountId),
+          keyVersion: account.keyVersion ?? 1,
+          encryptedApiKeys: structuredClone(account.encryptedApiKeys),
+        }
+      })
+    },
+    async decryptApiKeys(accountId) {
+      return enqueue(async () => {
+        const state = await readState(filePath)
+        const account = await requireAccount(state, accountId)
+        if (typeof account.privateKeyEncrypted !== "string") return {}
+        const seed = await unwrapPrivateSeed(account.privateKeyEncrypted, await resolveMasterKey())
+        const jwk = privateKeyJwkFromSeed(seed)
+        const result = {}
+        for (const [reference, sealed] of Object.entries(assertEncryptedApiKeys(account.encryptedApiKeys))) {
+          try {
+            result[reference] = await openSecret(sealed, jwk)
+          } catch {
+            // Keep working with the other keys if one ciphertext is corrupt.
+          }
+        }
+        return result
+      })
+    },
+    async keyContext(accountId) {
+      return enqueue(async () => {
+        const state = await readState(filePath)
+        const account = await requireAccount(state, accountId)
+        return {
+          keySalt: account.keySalt,
+          publicKey: account.publicKey,
+          keyVersion: account.keyVersion ?? 1,
+          encryptedApiKeys: structuredClone(account.encryptedApiKeys ?? {}),
         }
       })
     },
@@ -277,8 +496,7 @@ export function createAccountStore(filePath) {
     readProfiles(accountId) {
       return enqueue(async () => {
         const state = await readState(filePath)
-        const account = state.accounts[accountId]
-        if (account === undefined) throw new Error("账户不存在")
+        const account = await requireAccount(state, accountId)
         if (account.profiles === undefined) {
           account.profiles = structuredClone(DEFAULT_MODEL_PROFILES)
           await writeState(filePath, state)
@@ -289,12 +507,97 @@ export function createAccountStore(filePath) {
     saveProfiles(accountId, profiles) {
       return enqueue(async () => {
         const state = await readState(filePath)
-        const account = state.accounts[accountId]
-        if (account === undefined) throw new Error("账户不存在")
+        const account = await requireAccount(state, accountId)
         account.profiles = publicProfiles(profiles)
         await writeState(filePath, state)
         return structuredClone(account.profiles)
       })
+    },
+    async syncHead(accountId) {
+      return enqueue(async () => {
+        await initBare(gitdirFor(accountId))
+        return { head: await readRef(gitdirFor(accountId)) }
+      })
+    },
+    async syncPull(accountId, since) {
+      return enqueue(async () => {
+        const gitdir = gitdirFor(accountId)
+        await initBare(gitdir)
+        const head = await readRef(gitdir)
+        if (head === undefined) return { head: undefined, commit: undefined, files: {}, sinceIsAncestor: true }
+        const commit = await readCommit(gitdir, head)
+        const files = await readFlatTree(gitdir, commit.tree)
+        const sinceIsAncestor = typeof since === "string" && /^[0-9a-f]{40}$/u.test(since)
+          ? await isAncestor(gitdir, since, head)
+          : since === undefined
+        return {
+          head,
+          commit,
+          commitRaw: (await readCommitRaw(gitdir, head)).toString("base64"),
+          files,
+          sinceIsAncestor,
+        }
+      })
+    },
+    async syncPush(accountId, input) {
+      return enqueue(async () => {
+        const gitdir = gitdirFor(accountId)
+        await initBare(gitdir)
+        const head = await readRef(gitdir)
+        const parent = typeof input.parent === "string" && /^[0-9a-f]{40}$/u.test(input.parent) ? input.parent : undefined
+        if (parent !== head) {
+          throw new SyncConflictError("远端已有新的同步提交，本地与远端不在同一条提交线上", {
+            parent,
+            head,
+          })
+        }
+        const files = input.files
+        if (files === null || typeof files !== "object" || Array.isArray(files)) {
+          throw new AccountInputError("同步文件内容无效")
+        }
+        const entries = Object.entries(files)
+        if (entries.length > MAX_SYNC_FILES) throw new AccountInputError("同步文件数量过多", 413)
+        let total = 0
+        for (const [path, content] of entries) {
+          if (typeof content !== "string") throw new AccountInputError("同步文件内容无效")
+          total += Buffer.byteLength(content, "utf8")
+          if (total > MAX_SYNC_PAYLOAD_BYTES) throw new AccountInputError("同步内容过大", 413)
+        }
+        const tree = await buildTreeFromFlatFiles(gitdir, files)
+        const next = await writeCommit(gitdir, {
+          tree,
+          parents: parent === undefined ? [] : [parent],
+          message: typeof input.message === "string" ? input.message : "sync\n",
+        })
+        await writeRef(gitdir, "refs/heads/starsea-sync", next)
+        if (input.sessionPayloads !== undefined && typeof input.sessionPayloads === "object" && !Array.isArray(input.sessionPayloads)) {
+          const dir = sessionsDirFor(accountId)
+          await mkdir(dir, { recursive: true })
+          for (const [id, content] of Object.entries(input.sessionPayloads)) {
+            if (!/^[A-Za-z0-9_-]{1,64}$/u.test(id) || typeof content !== "string") continue
+            await writeFile(join(dir, `${id}.json`), content, "utf8")
+          }
+        }
+        return { head: next, parent }
+      })
+    },
+    async syncDiff(accountId, from, to) {
+      return enqueue(async () => {
+        const gitdir = gitdirFor(accountId)
+        await initBare(gitdir)
+        const fromCommit = from === undefined ? undefined : await readCommit(gitdir, from)
+        const toCommit = to === undefined ? undefined : await readCommit(gitdir, to)
+        return diffFlatTrees(gitdir, fromCommit?.tree, toCommit?.tree)
+      })
+    },
+    async readSessionPayload(accountId, id) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/u.test(id)) throw new AccountInputError("会话标识无效")
+      try {
+        return await readFile(join(sessionsDirFor(accountId), `${id}.json`), "utf8")
+      } catch (error) {
+        if (error?.code === "ENOENT") throw new AccountInputError("远端会话不存在", 404)
+        throw error
+      }
     },
   }
 }
