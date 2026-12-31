@@ -79,6 +79,16 @@ export type BackendWaitTimeoutInfo = Readonly<{
 
 export type DesktopAccountMode = "local" | "account"
 export type DesktopSyncStatus = "idle" | "syncing" | "synced" | "offline" | "conflict" | "error"
+export type DesktopSyncProgress = Readonly<{
+  percent: number
+  label: string
+  upload?: Readonly<{
+    uploadedBytes: number
+    totalBytes: number
+    bytesPerSecond: number | null
+    verifying: boolean
+  }>
+}>
 export type DesktopSyncConflict = Readonly<{
   path: string
   kind: "added" | "changed" | "removed"
@@ -86,7 +96,9 @@ export type DesktopSyncConflict = Readonly<{
   remoteValue?: string
 }>
 
+export type SavedDesktopAccount = Readonly<{ accountId: string, accountName: string, avatarDataUrl: string, needsLogin: boolean }>
 export type DesktopAccountState = Readonly<{
+  savedAccounts?: readonly SavedDesktopAccount[]
   mode: DesktopAccountMode
   hasChosenMode: boolean
   accountId?: string
@@ -95,6 +107,12 @@ export type DesktopAccountState = Readonly<{
   keyVersion?: number
   autoLoginOk: boolean
   syncStatus: DesktopSyncStatus
+  writerState?: "active" | "waiting" | "released" | "preparing"
+  handoffRequested?: boolean
+  takeoverPending?: boolean
+  cloudRoot?: string
+  syncProgress?: DesktopSyncProgress
+  syncStartedAtMs?: number
   syncMessage?: string
   lastSyncAtMs?: number
   conflicts?: readonly DesktopSyncConflict[]
@@ -144,6 +162,7 @@ export type WorldseedBridge = Readonly<{
   nativeMenu(action: NativeMenuAction): Promise<void>
   desktopAccountState?(): Promise<DesktopAccountState>
   desktopAccountCaptcha?(): Promise<Readonly<{ id: string, image: string }>>
+  desktopAccountEmailCode?(email: string): Promise<void>
   desktopAccountLogin?(input: Readonly<{
     account: string
     password: string
@@ -155,8 +174,12 @@ export type WorldseedBridge = Readonly<{
     password: string
     captchaId: string
     captchaCode: string
+    email?: string
+    emailCode?: string
     avatarDataUrl?: string
   }>): Promise<DesktopAccountState>
+  desktopAccountResume?(id: string): Promise<DesktopAccountState>
+  desktopAccountForget?(id: string): Promise<DesktopAccountState>
   desktopAccountSelectLocal?(): Promise<DesktopAccountState>
   desktopAccountLogout?(): Promise<DesktopAccountState>
   desktopAccountChangePassword?(input: Readonly<{
@@ -164,6 +187,7 @@ export type WorldseedBridge = Readonly<{
     newPassword: string
   }>): Promise<DesktopAccountState>
   desktopSyncTrigger?(): Promise<DesktopAccountState>
+  desktopWriter?(action: "request" | "release"): Promise<DesktopAccountState>
   desktopResolveSyncConflict?(choice: "local" | "remote"): Promise<DesktopAccountState>
   /** Fetch a pointerized history session body from the remote server on demand. */
   desktopAccountSession?(sessionId: string): Promise<string | undefined>

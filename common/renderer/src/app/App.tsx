@@ -939,7 +939,7 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
         if (recoverable.status === "awaiting_user_decision") {
           setPostCommitNotice("已恢复最近一次暂停的推演任务；请在弹出的检查点面板中决定重试、继续或回退本轮。")
         } else if (recoverable.status === "waiting_for_review") {
-          setPostCommitNotice("正文已生成，请在弹出的检查点面板中确认设定抽取提案后再继续图治理。")
+          setPostCommitNotice("正文已生成，请在弹出的检查点面板中确认设定抽取提案后再继续入库。")
         }
       } else {
         const latest = await invokeBackend<TaskSnapshot | null>("turn.latest.get", {
@@ -3648,6 +3648,18 @@ export function App({ mobileLayout = false, androidApp = false, localManualDraft
     })
     return () => { cancelled = true }
   }, [browseChapters, mobileLayout, mobilePane, projectId, railRevisionId, railRevisionUpdatedAt, rightPanelOpen, workspaceRootRef])
+
+  useEffect(() => {
+    const guard = (event: Event) => {
+      if (project !== undefined && (content !== savedContent || openedDocumentsRef.current.some(doc => doc.content !== doc.savedContent))) event.preventDefault()
+    }
+    window.addEventListener("worldseed:before-handoff", guard)
+    window.addEventListener("beforeunload", guard)
+    return () => {
+      window.removeEventListener("worldseed:before-handoff", guard)
+      window.removeEventListener("beforeunload", guard)
+    }
+  }, [content, savedContent, project])
 
   if (project === undefined) {
     return <>

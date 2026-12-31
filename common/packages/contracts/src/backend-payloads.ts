@@ -916,6 +916,8 @@ export const backendPayloadSchemas = {
   "project.importZip": projectImportZipPayloadSchema,
   "project.open": projectWorkspacePayloadSchema,
   "project.list": projectListPayloadSchema,
+  "project.syncBarrier": projectListPayloadSchema,
+  "project.replica": z.record(z.string(), z.unknown()),
   "project.rename": projectRenamePayloadSchema,
   "project.metadata.read": projectSettingsReadPayloadSchema,
   "project.delete": projectDeletePayloadSchema,

@@ -12,7 +12,7 @@
 
 ## 2. 正文通道与发布
 
-- 通用构思按宿主本轮提供的写入工具交稿。草稿按当轮规则审核，由作者确认发布对应版本。宿主负责设定抽取、图治理和正文落盘。`graph_sync_pending` 表示正文已提交、图仍在同步。只有 `batchAutomation=true` 的章节面板入口由宿主编排发布。
+- 通用构思按宿主本轮提供的写入工具交稿。草稿按当轮规则审核，由作者确认发布对应版本。宿主负责设定抽取、事件记录和正文落盘。`graph_sync_pending` 是兼容旧版的入库中状态，不能当作发布成功。只有 `batchAutomation=true` 的章节面板入口由宿主编排发布。
 - 仅在仍提供旧版提案协议的入口中使用 `chapterDraftProposal`（焦点章）或 `chapterDraftProposals`（多章，逐项带 `chapterSequence`），每份含 `heading`、`body` 和 `base: "draft" | "body"`。`chapter_workflow` 仅在设置启用且对应入口提供时可用，只生成草稿。明确整卷规划时，使用宿主提供的卷规划字段 `volumeChapterPlans`，每项含章序、梗概和细纲。
 
 ## 3. 草稿落点

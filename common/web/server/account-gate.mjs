@@ -7,6 +7,10 @@ import { pathToFileURL } from "node:url"
 import { AccountInputError, booksRootFor, createAccountStore, filterAccountProjects, pathOutsideAccount, SyncConflictError } from "./account-store.mjs"
 import { createCaptchaStore } from "./captcha.mjs"
 import { deriveMasterKey } from "./crypto.mjs"
+import { createEmailCodeStore, createSmtpMailer, normalizeEmail } from "./email-code.mjs"
+import { createSyncMaterializer } from "./sync-materialize.mjs"
+import { createAccountWriter } from "./account-writer.mjs"
+import { accountCover, importChunk } from "./account-library.mjs"
 
 const PROTOCOL_VERSION = "worldseed.v1"
 const FAILURE_WINDOW_MS = 10 * 60 * 1000
@@ -112,10 +116,33 @@ function writeUpstream(res, result) {
 
 export function createAccountGate(options) {
   const captchas = options.captchas ?? createCaptchaStore()
+  const emailCodes = options.emailCodes ?? createEmailCodeStore()
+  const mailer = options.mailer ?? createSmtpMailer({
+    host: options.smtpHost ?? process.env.WORLDSEED_SMTP_HOST ?? "smtp.qq.com",
+    port: Number(options.smtpPort ?? process.env.WORLDSEED_SMTP_PORT ?? 465),
+    user: options.smtpUser ?? process.env.WORLDSEED_SMTP_USER,
+    password: options.smtpPassword ?? process.env.WORLDSEED_SMTP_PASSWORD,
+  })
   const store = options.store ?? createAccountStore(options.accountsFile, {
     masterKey: options.masterKey ?? (() => deriveMasterKey(process.env.ACCOUNT_GATE_MASTER_KEY || "starseafolio-local-dev-master-key")),
     syncRoot: options.syncRoot,
   })
+  const materializer = options.materializer === null
+    ? undefined
+    : options.materializer ?? createSyncMaterializer({
+      booksRoot: options.booksRoot,
+      upstream: options.upstream,
+      serviceToken: options.serviceToken,
+    })
+  async function internal(path, input) {
+    const response = await callUpstream({ upstream: options.upstream, serviceToken: options.serviceToken,
+      method: "POST", path: `/internal/${path}`, body: Buffer.from(JSON.stringify(input)) })
+    const payload = JSON.parse(response.body.toString("utf8"))
+    if (response.status !== 200 || payload.ok !== true) throw new AccountInputError(typeof payload.error === "string" ? payload.error : "服务器未确认写入，请检查后端版本", 409)
+    return payload.data
+  }
+  const dataRoot = dirname(resolve(options.accountsFile))
+  const writer = options.legacySync === true ? undefined : createAccountWriter(dataRoot, accountId => internal("account-barrier", { accountId }))
   const failures = new Map()
   const projectsByAccount = new Map()
   const tasksByAccount = new Map()
@@ -153,17 +180,22 @@ export function createAccountGate(options) {
       sendJson(res, 500, { error: "服务暂时不可用" })
     })
   })
+  server.once("close", () => writer?.close())
   server.requestTimeout = 0
   server.headersTimeout = 60_000
 
   async function handle(req, res) {
     const url = new URL(req.url ?? "/", "http://127.0.0.1")
     if (req.method === "GET" && url.pathname === "/auth/health") {
-      sendJson(res, 200, { ok: true })
+      sendJson(res, 200, { ok: true, writerProtocol: writer ? 2 : 1, replicaProtocol: writer ? 3 : 0 })
       return
     }
     if (req.method === "GET" && url.pathname === "/auth/captcha") {
       sendJson(res, 200, captchas.issue())
+      return
+    }
+    if (req.method === "POST" && url.pathname === "/auth/email-code") {
+      await issueEmailCode(req, res)
       return
     }
     if (req.method === "GET" && url.pathname === "/health") {
@@ -176,7 +208,76 @@ export function createAccountGate(options) {
       }))
       return
     }
+    if (writer && req.method === "POST" && url.pathname.startsWith("/writer/")) {
+      const {session,token} = await requireSession(req)
+      const account = session.accountId
+      const action = url.pathname.slice(8)
+      if (action === "replica") {
+        const result = await writer.run(account, token, req.headers, async () => {
+          const request = JSON.parse((await readBody(req, 4 * 1024 ** 2)).toString("utf8"))
+          const reply = await internal("replica", { request, account, root: booksRootFor(options.booksRoot, account) })
+          if (request.op === "install" || request.op === "archive") {
+            projectsByAccount.delete(account)
+            tasksByAccount.delete(account)
+          }
+          return reply
+        })
+        sendJson(res, 200, result)
+      } else if (action === "inventory") {
+        const data = await writer.run(account,token,req.headers,async () => {
+          const result = await callUpstream({upstream:options.upstream,serviceToken:options.serviceToken,method:"POST",path:"/rpc",
+            body:Buffer.from(JSON.stringify({protocolVersion:PROTOCOL_VERSION,requestId:randomUUID(),method:"project.list",payload:{}}))})
+          const listed = JSON.parse(result.body.toString("utf8"))
+          if (!listed.ok || !Array.isArray(listed.data?.projects)) throw new AccountInputError("服务器书架读取失败",503)
+          const projects = filterAccountProjects(options.booksRoot,account,listed.data).projects
+          const snapshot = await store.syncPull(account)
+          const legacy = JSON.parse(snapshot.files["account/project-books.json"] ?? '{"books":[]}').books
+          return {projects,legacy,head:snapshot.head}
+        },true)
+        sendJson(res,200,data)
+      } else if (action === "checkpoint" || action === "release" || action === "handoff") {
+        sendJson(res,200,await writer.checkpoint(account,token,req.headers,action !== "checkpoint",action === "handoff"))
+      } else if (action === "chunk" || action === "commit") {
+        const result = await writer.run(account,token,req.headers,async row => importChunk({
+          root:dataRoot,account,writer,row,headers:req.headers,data:await readBody(req,5*1024**2),commit:action === "commit",
+          restore: async input => {
+            if (input.replaceId !== undefined) {
+              const snapshot = await store.syncPull(account)
+              const legacy = JSON.parse(snapshot.files["account/project-books.json"] ?? '{"books":[]}').books
+              if (!legacy.some(item=>item.bookId===input.bookId)) throw new AccountInputError("仅允许升级旧版同步创建的空项目",409)
+            }
+            const result = await internal("account-import",{...input,booksRoot:options.booksRoot})
+            projectsByAccount.delete(account)
+            tasksByAccount.delete(account)
+            return result
+          },
+        }),true)
+        sendJson(res,200,result)
+      } else {
+        sendJson(res,200,writer.claim(account,token,req.headers,action,req.headers["x-writer-client"]))
+      }
+      return
+    }
+    if (writer && req.method === "POST" && ["/rpc","/sync/api-keys","/cover","/auth/password","/sync/push"].includes(url.pathname)) {
+      const {session,token} = await requireSession(req)
+      const execute = async () => {
+        if (url.pathname === "/sync/push") throw new AccountInputError("旧版快照不能覆盖服务器书库，请升级客户端",409)
+        if (url.pathname === "/cover") {
+          const body = JSON.parse((await readBody(req,9*1024**2)).toString("utf8"))
+          sendJson(res,200,await accountCover(options.booksRoot,session.accountId,body.workspaceRootRef,body.dataUrl))
+        } else if (url.pathname === "/rpc") await rpc(req,res)
+        else if (url.pathname === "/auth/password") await changePassword(req,res)
+        else await sync(req,res,url)
+      }
+      if (session.anonymous) await execute()
+      else await writer.run(session.accountId,token,req.headers,execute)
+      return
+    }
     if (req.method === "POST" && url.pathname === "/auth/logout") {
+      if (writer) {
+        const {session,token} = await requireSession(req)
+        if (writer.isOwner(session.accountId,token)) throw new AccountInputError("请先同步并释放当前设备的编辑权",423)
+      }
       await store.dropSession(bearer(req))
       res.writeHead(204, { "cache-control": "no-store" })
       res.end()
@@ -207,6 +308,9 @@ export function createAccountGate(options) {
       return
     }
     if (url.pathname.startsWith("/sync/")) {
+      if (writer && ["/sync/head", "/sync/pull", "/sync/diff"].includes(url.pathname)) {
+        throw new AccountInputError("请更新客户端后使用服务器书库，旧版快照已停用", 409)
+      }
       await sync(req, res, url)
       return
     }
@@ -260,6 +364,7 @@ export function createAccountGate(options) {
       newPassword: body?.newPassword,
       booksRoot: options.booksRoot,
     })
+    writer?.rotate(session.accountId,bearer(req),result.apiToken)
     await mkdir(result.booksRoot, { recursive: true })
     sendJson(res, 200, result)
   }
@@ -279,6 +384,9 @@ export function createAccountGate(options) {
     if (req.method === "POST" && path === "/sync/push") {
       const body = JSON.parse((await readBody(req, SYNC_BODY_LIMIT)).toString("utf8"))
       const result = await store.syncPush(accountId, body ?? {})
+      if (materializer !== undefined) {
+        await materializer.materialize(accountId, body?.files ?? {})
+      }
       sendJson(res, 200, result)
       return
     }
@@ -309,11 +417,40 @@ export function createAccountGate(options) {
     sendJson(res, 404, { error: "not found" })
   }
 
+  async function issueEmailCode(req, res) {
+    const ip = clientIp(req)
+    if (tooManyFailures(ip)) throw new AccountInputError("尝试过于频繁，请稍后再试", 429)
+    if (mailer === undefined) throw new AccountInputError("邮件服务未配置", 503)
+    const body = JSON.parse((await readBody(req, LOGIN_BODY_LIMIT)).toString("utf8"))
+    const email = normalizeEmail(body?.email)
+    if (email === undefined) throw new AccountInputError("请输入有效的邮箱地址")
+    let code
+    try {
+      code = emailCodes.issue(email)
+    } catch (error) {
+      throw new AccountInputError(error instanceof Error ? error.message : "验证码发送过于频繁", 429)
+    }
+    try {
+      await mailer.send(email, "星海余页账户验证码", `您的星海余页验证码是 ${code}，5 分钟内有效。如非本人操作请忽略。`)
+    } catch (error) {
+      console.error("account-gate email", error instanceof Error ? error.message : "send failed")
+      throw new AccountInputError("邮件发送失败，请稍后重试", 502)
+    }
+    sendJson(res, 200, { ok: true })
+  }
+
   async function authenticate(req, res, registering) {
     const ip = clientIp(req)
     if (tooManyFailures(ip)) throw new AccountInputError("尝试过于频繁，请稍后再试", 429)
     const body = JSON.parse((await readBody(req, LOGIN_BODY_LIMIT)).toString("utf8"))
-    if (!captchas.take(body?.captchaId, body?.captchaCode)) {
+    const email = registering ? normalizeEmail(body?.email) : undefined
+    const emailCode = registering ? body?.emailCode : undefined
+    if (email !== undefined && typeof emailCode === "string") {
+      if (!emailCodes.take(email, emailCode)) {
+        noteFailure(ip)
+        throw new AccountInputError("邮箱验证码不正确或已过期")
+      }
+    } else if (!captchas.take(body?.captchaId, body?.captchaCode)) {
       noteFailure(ip)
       throw new AccountInputError("验证码不正确")
     }
@@ -352,6 +489,7 @@ export function createAccountGate(options) {
     if (request === null || typeof request !== "object" || typeof request.method !== "string" || typeof request.requestId !== "string") {
       throw new AccountInputError("请求无效")
     }
+    if (request.method === "project.replica") throw new AccountInputError("仅允许本机同步服务调用", 403)
     // Device-local ZIP tickets are not multi-tenant upload capabilities.
     if (request.method === "project.importZip" || request.method === "project.exportZip" || request.method === "project.exportLightZip") {
       sendJson(res, 200, rpcFail(request.requestId, "整书 ZIP 迁移请使用安卓或电脑本机客户端"))
@@ -429,7 +567,7 @@ export function createAccountGate(options) {
     writeUpstream(res, upstreamResult)
   }
 
-  return { server, captchas, store }
+  return { server, captchas, emailCodes, mailer, store }
 }
 
 function hydrateModelApiKeys(value, decryptedKeys) {

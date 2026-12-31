@@ -264,7 +264,7 @@ export function TaskCheckpointDialog({ task, project, onClose, onResume, onRollb
       <footer className="checkpoint-dialog-footer">
         <button className="checkpoint-rollback-command" type="button" disabled={pendingAction !== undefined} data-testid="checkpoint-rollback" onClick={() => { void runRollback(); }}><ArrowLeftToLine size={13} />回退本轮</button>
         <button type="button" disabled={!settingsReadyToContinue || pendingAction !== undefined} data-testid="checkpoint-retry" onClick={() => { void runResume("retry_phase"); }}><RotateCcw size={13} />{finalizationActive ? "重试收尾步骤" : isSettingsReview ? "重试设定抽取" : "重试"}</button>
-        <button className="checkpoint-continue-command" type="button" disabled={!settingsReadyToContinue || pendingAction !== undefined} data-testid="checkpoint-continue" onClick={() => { void runResume("continue"); }}><Play size={13} />{isSettingsReview ? "继续图治理" : "继续"}</button>
+        <button className="checkpoint-continue-command" type="button" disabled={!settingsReadyToContinue || pendingAction !== undefined} data-testid="checkpoint-continue" onClick={() => { void runResume("continue"); }}><Play size={13} />{isSettingsReview ? "继续入库" : "继续"}</button>
       </footer>
     </section>
   </div>
@@ -290,7 +290,7 @@ function SettingsExtractionReviewPanel({ proposals, busy, error, onApprove, onRe
       </> : null}
     </header>
     {error === undefined ? null : <p className="checkpoint-decision-result" role="alert"><AlertTriangle size={14} />{error}</p>}
-    {proposals.length === 0 ? <p className="phase-empty">没有待确认的设定提案，可以继续图治理。</p> : proposals.map((proposal) => (
+    {proposals.length === 0 ? <p className="phase-empty">没有待确认的设定提案，可以继续入库。</p> : proposals.map((proposal) => (
       <article className="checkpoint-settings-proposal" data-testid="checkpoint-settings-proposal" key={proposal.proposalId}>
         <header>
           <strong>{settingsProposalKindLabel(proposal.kind)}</strong>

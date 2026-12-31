@@ -479,7 +479,7 @@ export function ChapterBrowseDetailRail(props: ChapterBrowseDetailRailProps): Re
                   : workflowGate.blockedReasons.join("；")}
               </p>
               <ChapterWorkflowStageList workflowGate={workflowGate} />
-              <p className="chapter-browse-muted">剧情梗概 → 剧情细纲/人物准备 → 草稿 → 审核 → 图治理 → 正文</p>
+              <p className="chapter-browse-muted">剧情梗概 → 剧情细纲/人物准备 → 草稿 → 连续性审核 → 设定与事件 → 正文</p>
             </section>}
         <section className="chapter-browse-section" data-testid="chapter-browse-hooks">
           <h4><Link2 size={13} aria-hidden="true" />本章剧情钩子</h4>

@@ -207,6 +207,12 @@ body.web-accounts .project-rail-footer {
   gap: 10px;
 }
 
+.web-account-send-code {
+  white-space: nowrap;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
 .web-account-choices {
   display: flex;
   flex-wrap: wrap;
@@ -262,6 +268,12 @@ body.web-accounts .project-rail-footer {
 
 .web-account-captcha-row .web-account-field {
   flex: 1;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.web-account-captcha-row .web-account-send-code {
+  align-self: flex-end;
 }
 
 .web-account-captcha {

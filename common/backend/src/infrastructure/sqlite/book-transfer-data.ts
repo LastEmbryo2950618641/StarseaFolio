@@ -35,7 +35,7 @@ const activeTaskStatuses = [
   "needs_revision", "paused", "awaiting_user_decision", "waiting_for_review",
 ]
 const rows = (db: SqliteDatabase, query: string, args: readonly unknown[] = []) => db.prepare(query).all(args) as Record<string, unknown>[]
-function catalog(db: SqliteDatabase) {
+export function catalog(db: SqliteDatabase) {
   // Only local, trusted schema names enter SQL. Skip FTS shadow tables and migration metadata.
   const names = rows(db, "SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations' ORDER BY name")
   return names.map(({ name }) => ({ name: String(name), columns: rows(db, "SELECT name FROM pragma_table_info(?) ORDER BY cid", [name]).map(c => String(c.name)) }))

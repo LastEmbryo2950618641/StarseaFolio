@@ -32,6 +32,7 @@ const batch = (...calls: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMess
 const roots: string[] = []
 const facades = new Set<BackendFacade>()
 afterEach(async () => {
+  vi.unstubAllEnvs()
   for (const facade of facades) await facade.close()
   facades.clear()
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true })
@@ -197,7 +198,8 @@ it("previews a newly created file or a working draft without treating preview as
   expect(await rpc(h.facade, h, "chapter.list")).toEqual([])
 })
 
-it("gives Pi committed graph revisions and bounded relation walks without publishing or writing", async () => {
+it("legacy mode gives Pi committed graph revisions and bounded relation walks without publishing or writing", async () => {
+  vi.stubEnv("WORLDSEED_LEGACY_GRAPH", "1")
   const from = randomUUID(), to = randomUUID(), link = randomUUID()
   const old = randomUUID(), current = randomUUID(), destination = randomUUID(), relation = randomUUID(), pending = randomUUID()
   const oldContent = { name: "夜渡旧站", fact: "修伞人保管铜钥匙" }
@@ -208,7 +210,7 @@ it("gives Pi committed graph revisions and bounded relation walks without publis
     switch (++round) {
       case 1:
         expect(context.messages.some(message => message.role === "system" && message.toolsAdded?.some(tool => tool.name === "graph_search"))).toBe(true)
-        expect(providerSystemText(context)).toContain("查证已入库世界实体、关系或历史状态时")
+        expect(providerSystemText(context)).toContain("查证人物、关系或历史状态时")
         return piCall("graph_search", { query: "保管铜钥匙" })
       case 2:
         expect(receipt).toMatchObject({ status: "graph_search_completed", result: { results: expect.arrayContaining([
@@ -1075,8 +1077,8 @@ it.each(["continue", "rerun", "author-moved-focus"] as const)("hands off only af
       }
     }
   }, async phase => {
-    if (phase !== "graph_governance") return
-    if (++graphCalls === 1) throw new Error("fixture: graph governance temporarily unavailable")
+    if (phase !== "settings_extraction") return
+    if (++graphCalls === 1) throw new Error("fixture: settings extraction temporarily unavailable")
     if (graphCalls === 2) {
       enteredRecovery = true
       await holdRecovery

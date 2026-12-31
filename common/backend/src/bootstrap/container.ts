@@ -1,4 +1,10 @@
 import { join, resolve } from "node:path"
+import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
+import { createHash } from "node:crypto"
+import { idSchema } from "@starseafolio/contracts"
+import { handleReplica, recoverReplica } from "../infrastructure/filesystem/book-replica.js"
+import { restoreAccountBook } from "../infrastructure/filesystem/account-book.js"
+import { openNativeDatabase } from "../infrastructure/sqlite/sqlite-database.js"
 import { randomUUID } from "node:crypto"
 
 import {
@@ -123,6 +129,7 @@ export class BackendContainer {
     const registryDatabase = await openRegistryDatabase(join(applicationDataRoot, "registry.sqlite"))
     try {
       const container = new BackendContainer(options, registryDatabase)
+      await recoverReplica(applicationDataRoot, registryDatabase)
       await container.bookTransfer.cleanExpired()
       await container.sharedPresentation.initialize()
       const projects = await registryDatabase.selectFrom("registered_projects")
@@ -198,6 +205,80 @@ export class BackendContainer {
       throw new Error("Project runtime failed to open")
     }
     return this.currentRuntime
+  }
+
+  /** Private gate endpoint. Stage into fresh directories, then switch only the registry in one transaction. */
+  public async replica(raw: unknown, server: boolean) {
+    return handleReplica(this.applicationDataRoot, this.registryDatabase, raw, server, async id => {
+      if (this.currentRuntime?.projectId === id) {
+        await this.currentRuntime.close()
+        this.currentRuntime = undefined
+      }
+    })
+  }
+
+  public async importAccountBook(raw: unknown) {
+    const input = raw as { accountId: string; ticket: string; projectId: string; bookId: string; booksRoot: string; replaceId?: string }
+    const {accountId, bookId} = input
+    const projectId = idSchema.parse(input.projectId), ticket = idSchema.parse(input.ticket)
+    if (!/^[0-9a-f]{16}$/u.test(accountId) || !/^[a-zA-Z0-9_-]{1,120}$/u.test(bookId)) throw new Error("书籍标识无效")
+    const root = await realpath(join(input.booksRoot,"accounts",accountId))
+    const archive = join(this.applicationDataRoot,"account-incoming",accountId,ticket)
+    const prior = await this.registryDatabase.selectFrom("registered_projects").selectAll().where("project_id","=",projectId).executeTakeFirst()
+    if (prior) {
+      if (resolve(prior.workspace_root_ref,"..") !== root) throw new Error("项目 ID 已被使用，不能覆盖")
+      return {projectId,existing:true}
+    }
+    const old = await this.registryDatabase.selectFrom("registered_projects").selectAll().where("workspace_root_ref","=",join(root,bookId)).executeTakeFirst()
+    if (old?.project_id !== input.replaceId) throw new Error("服务器书架已变动，请重新核对")
+    if (old) {
+      if (this.currentRuntime?.projectId === old.project_id) {
+        await this.currentRuntime.close()
+        this.currentRuntime = undefined
+      }
+      const db = openNativeDatabase(join(old.internal_store_ref,"project.sqlite"))
+      try {
+        for (const table of ["document_versions","chapter_index","nodes","history_entries","synopsis_conversation_messages","revision_draft_versions","tasks","creative_setup_states"]) {
+          if (db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).all([]).length) throw new Error("服务器已有创作记录，拒绝用本地副本覆盖")
+        }
+      } finally { db.close() }
+    }
+    const workspace = join(root,projectId), storeRoot = join(this.applicationDataRoot,"projects",projectId)
+    await mkdir(join(this.applicationDataRoot,"projects"),{recursive:true})
+    await mkdir(storeRoot,{mode:0o700})
+    let createdWorkspace = false
+    try {
+      await mkdir(workspace,{mode:0o700})
+      createdWorkspace = true
+      const {files,counts,project} = await restoreAccountBook(archive,workspace,projectId,this.internalStore)
+      if (old) {
+        for (const [name,hash] of files) {
+          if (!name.startsWith("workspace/") || name.startsWith("workspace/.folio/")) continue
+          const existing = await readFile(join(old.workspace_root_ref,name.slice(10))).catch((e: NodeJS.ErrnoException) => {
+            if (e.code !== "ENOENT") throw e
+            return undefined
+          })
+          // These are regenerated from the installed backend's own prompt resources on open.
+          // Preserve the old directory intact; never apply this exception to author files.
+          const platformDocument = name === "workspace/世界推演规则/人物设定.md" || name === "workspace/世界推演规则/总览.md"
+            || /^workspace\/世界推演规则\/基础规则\/(?:content-handling|webnovel-prose-logic|plot-synopsis-guide|settings-query-guide|settings-revision-guide|discuss-creation-desk-workflow|batch-volume-deduction-plan)\.md$/u.test(name)
+          if (!platformDocument && existing && createHash("sha256").update(existing).digest("hex") !== hash) throw new Error(`服务器存在不同版本：${name}，未覆盖`)
+        }
+        await writeFile(join(old.internal_store_ref,`registry-before-${ticket}.json`),JSON.stringify(old),{flag:"wx",mode:0o600})
+      }
+      await this.registryDatabase.transaction().execute(async tx => {
+        if (old) {
+          const removed = await tx.deleteFrom("registered_projects").where("project_id","=",old.project_id).where("workspace_root_ref","=",old.workspace_root_ref).executeTakeFirst()
+          if (removed.numDeletedRows !== 1n) throw new Error("书架已变动")
+        }
+        await tx.insertInto("registered_projects").values({project_id:projectId,workspace_root_ref:workspace,internal_store_ref:storeRoot,created_at:project.created_at,last_opened_at:this.now()}).execute()
+      })
+      return {projectId,counts,files:files.size}
+    } catch (error) {
+      if (createdWorkspace) await rm(workspace,{recursive:true,force:true})
+      await rm(storeRoot,{recursive:true,force:true})
+      throw error
+    }
   }
 
   public async validateProject(workspaceRootRef: string): Promise<Awaited<ReturnType<WorkspacePort["validate"]>>> {

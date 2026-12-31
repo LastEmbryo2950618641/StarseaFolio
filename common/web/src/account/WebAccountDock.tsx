@@ -1,26 +1,32 @@
-import { useEffect, useRef, useState, type FormEvent, type PointerEvent } from "react"
+import { useEffect, useRef, useState, type SyntheticEvent, type PointerEvent } from "react"
 import { createPortal } from "react-dom"
 import { User, X } from "lucide-react"
 
+import { releaseWebWriter } from "../bridge/account-writer.js"
 import { loadWebSession } from "../bridge/session.js"
 import { defaultAvatars } from "./default-avatars.js"
-import { changeWebPassword, fetchCaptcha, loginWebAccount, logoutWebAccount, registerWebAccount, type CaptchaChallenge } from "./web-auth.js"
+import { changeWebPassword, fetchCaptcha, loginWebAccount, logoutWebAccount, registerWebAccount, sendEmailCode, type CaptchaChallenge } from "./web-auth.js"
 
 const firstAvatar = defaultAvatars[0]?.dataUrl ?? ""
 
 export function WebAccountDock(): React.JSX.Element {
   const saved = loadWebSession()
   const signedIn = saved.accountId !== undefined && saved.apiToken.length > 0
+  const canRegister = !signedIn || saved.anonymous === true
   const [open, setOpen] = useState(false)
   const [showForm, setShowForm] = useState(false)
   const [mode, setMode] = useState<"login" | "register">("login")
-  const [avatar, setAvatar] = useState(saved.avatarDataUrl ?? firstAvatar)
-  const [account, setAccount] = useState(saved.accountName ?? "")
+  const [avatar, setAvatar] = useState(canRegister ? firstAvatar : saved.avatarDataUrl ?? firstAvatar)
+  const [account, setAccount] = useState(canRegister ? "" : saved.accountName ?? "")
   const [password, setPassword] = useState("")
   const [confirmPassword, setConfirmPassword] = useState("")
   const [captchaCode, setCaptchaCode] = useState("")
   const [captcha, setCaptcha] = useState<CaptchaChallenge | undefined>()
   const [captchaNonce, setCaptchaNonce] = useState(0)
+  const [email, setEmail] = useState("")
+  const [emailCode, setEmailCode] = useState("")
+  const [emailSending, setEmailSending] = useState(false)
+  const [emailCooldown, setEmailCooldown] = useState(0)
   const [cropFile, setCropFile] = useState<File | undefined>()
   const [showAvatarChoices, setShowAvatarChoices] = useState(false)
   const [error, setError] = useState("")
@@ -40,7 +46,7 @@ export function WebAccountDock(): React.JSX.Element {
   }, [open])
 
   useEffect(() => {
-    if (!open || !showForm) return undefined
+    if (!open || !showForm || mode !== "login") return undefined
     let cancelled = false
     setCaptcha(undefined)
     void fetchCaptcha(saved.apiBaseUrl).then((next) => {
@@ -49,7 +55,32 @@ export function WebAccountDock(): React.JSX.Element {
       if (!cancelled) setError(cause instanceof Error ? cause.message : "验证码获取失败")
     })
     return () => { cancelled = true }
-  }, [open, showForm, captchaNonce, saved.apiBaseUrl])
+  }, [open, showForm, mode, captchaNonce, saved.apiBaseUrl])
+
+  useEffect(() => {
+    if (emailCooldown <= 0) return
+    const timer = setTimeout(() => { setEmailCooldown((value) => Math.max(0, value - 1)) }, 1000)
+    return () => { clearTimeout(timer) }
+  }, [emailCooldown])
+
+  async function onSendEmailCode(): Promise<void> {
+    if (emailSending || emailCooldown > 0) return
+    const trimmed = email.trim()
+    if (trimmed.length === 0) {
+      setError("请输入邮箱地址")
+      return
+    }
+    setEmailSending(true)
+    setError("")
+    try {
+      await sendEmailCode(saved.apiBaseUrl, trimmed)
+      setEmailCooldown(60)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "验证码发送失败")
+    } finally {
+      setEmailSending(false)
+    }
+  }
 
   function openDock(): void {
     setShowPasswordChange(false)
@@ -75,14 +106,19 @@ export function WebAccountDock(): React.JSX.Element {
     setCaptchaNonce((value) => value + 1)
   }
 
-  async function onSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
+  async function onSubmit(event: SyntheticEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
-    if (pending || captcha === undefined) {
-      if (captcha === undefined) setError("请等待验证码")
+    if (pending) return
+    if (mode === "login" && captcha === undefined) {
+      setError("请等待验证码")
       return
     }
     if (mode === "register" && password !== confirmPassword) {
       setError("两次输入的密码不一致")
+      return
+    }
+    if (mode === "register" && (email.trim().length === 0 || emailCode.trim().length === 0)) {
+      setError("请输入邮箱和邮件验证码")
       return
     }
     setPending(true)
@@ -90,24 +126,26 @@ export function WebAccountDock(): React.JSX.Element {
     try {
       const avatarDataUrl = mode === "register" ? await imageAsDataUrl(avatar) : avatar
       const authenticate = mode === "register" ? registerWebAccount : loginWebAccount
+      if (signedIn && !saved.anonymous) await releaseWebWriter()
       await authenticate({
         apiBaseUrl: saved.apiBaseUrl,
         account,
         password,
-        captchaId: captcha.id,
-        captchaCode,
+        captchaId: captcha?.id ?? "",
+        captchaCode: mode === "login" ? captchaCode : "",
+        ...(mode === "register" ? { email: email.trim(), emailCode: emailCode.trim() } : {}),
         avatarDataUrl,
       })
       window.location.reload()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : mode === "register" ? "注册失败" : "登录失败")
       setCaptchaCode("")
-      setCaptchaNonce((value) => value + 1)
+      if (mode === "login") setCaptchaNonce((value) => value + 1)
       setPending(false)
     }
   }
 
-  async function onSubmitPassword(event: FormEvent<HTMLFormElement>): Promise<void> {
+  async function onSubmitPassword(event: SyntheticEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
     if (pending) return
     setPending(true)
@@ -164,7 +202,7 @@ export function WebAccountDock(): React.JSX.Element {
       <div className="web-account-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) setOpen(false) }}>
         <div className="web-account-panel" role="dialog" aria-modal="true" aria-labelledby="web-account-title" onMouseDown={(event) => { event.stopPropagation() }}>
           <div className="web-account-heading">
-            <h2 id="web-account-title">{signedIn ? "切换账户" : mode === "register" ? "注册账户" : "登录"}</h2>
+            <h2 id="web-account-title">{mode === "register" ? "注册账户" : canRegister ? "登录" : "切换账户"}</h2>
             <button type="button" className="web-account-icon-button" aria-label="关闭" onClick={() => { setOpen(false) }}><X size={16} /></button>
           </div>
           {cropFile !== undefined
@@ -229,7 +267,21 @@ export function WebAccountDock(): React.JSX.Element {
                   <input id="web-account-password" name="password" type="password" autoComplete={mode === "register" ? "new-password" : "current-password"} maxLength={72} value={password} onChange={(event) => { setPassword(event.target.value) }} />
                 </label>
                 {mode === "register" ? <label className="web-account-field"><span>确认密码</span><input name="confirm-password" type="password" autoComplete="new-password" maxLength={72} value={confirmPassword} onChange={(event) => { setConfirmPassword(event.target.value) }} /></label> : null}
-                <div className="web-account-captcha-row">
+                {mode === "register" ? <>
+                  <label className="web-account-field">
+                    <span>邮箱</span>
+                    <input id="web-account-email" name="email" type="email" autoComplete="email" value={email} onChange={(event) => { setEmail(event.target.value) }} />
+                  </label>
+                  <div className="web-account-captcha-row">
+                    <label className="web-account-field">
+                      <span>邮件验证码</span>
+                      <input id="web-account-email-code" name="email-code" autoComplete="one-time-code" maxLength={6} value={emailCode} onChange={(event) => { setEmailCode(event.target.value) }} />
+                    </label>
+                    <button type="button" className="web-account-secondary web-account-send-code" disabled={emailSending || emailCooldown > 0} onClick={() => { void onSendEmailCode() }}>
+                      {emailSending ? "发送中…" : emailCooldown > 0 ? `${String(emailCooldown)}s 后重发` : "发送验证码"}
+                    </button>
+                  </div>
+                </> : <div className="web-account-captcha-row">
                   <label className="web-account-field">
                     <span>验证码</span>
                     <input id="web-account-captcha" name="captcha" autoComplete="off" maxLength={6} value={captchaCode} onChange={(event) => { setCaptchaCode(event.target.value) }} />
@@ -237,10 +289,17 @@ export function WebAccountDock(): React.JSX.Element {
                   <button type="button" className="web-account-captcha" aria-label="换一张验证码" onClick={() => { setCaptchaNonce((value) => value + 1) }}>
                     {captcha === undefined ? <span>…</span> : <img alt="验证码" src={captcha.image} />}
                   </button>
-                </div>
+                </div>}
                 {error.length > 0 ? <p className="web-account-error" role="alert">{error}</p> : null}
                 <button type="submit" className="web-account-submit" data-testid="web-account-submit" disabled={pending}>{pending ? "处理中…" : mode === "register" ? "注册并登录" : "登录"}</button>
-                {!signedIn ? <button type="button" className="web-account-secondary" onClick={() => { setMode((current) => current === "login" ? "register" : "login"); setError(""); setCaptchaCode(""); setConfirmPassword(""); setCaptchaNonce((value) => value + 1) }}>{mode === "register" ? "已有账户？登录" : "没有账户？注册"}</button> : null}
+                {canRegister ? <button type="button" className="web-account-secondary" onClick={() => {
+                  setMode((current) => current === "login" ? "register" : "login")
+                  setError("")
+                  setCaptchaCode("")
+                  setCaptcha(undefined)
+                  setEmailCode("")
+                  setConfirmPassword("")
+                }}>{mode === "register" ? "已有账户？登录" : "没有账户？注册"}</button> : null}
               </form>
             )}
         </div>
@@ -259,7 +318,9 @@ export function WebAccountDock(): React.JSX.Element {
           <div className="web-account-actions">
             <button type="button" className="web-account-secondary" onClick={openForm}>{saved.anonymous === true ? "登录 / 注册正式账户" : "切换账户"}</button>
             {saved.anonymous !== true ? <button type="button" className="web-account-secondary" onClick={() => { setShowPasswordChange(true); setError(""); setOldPassword(""); setNewPassword("") }}>修改密码</button> : null}
-            <button type="button" className="web-account-secondary" data-testid="web-account-logout" disabled={pending} onClick={() => { setPending(true); void logoutWebAccount(saved) }}>退出登录</button>
+            {saved.anonymous !== true ? <button type="button" className="web-account-secondary" disabled={pending} onClick={() => { void releaseWebWriter().catch((cause:unknown)=>setError(cause instanceof Error ? cause.message : "交接失败")) }}>同步并释放编辑权</button> : null}
+            {error ? <p role="alert" className="web-account-error">{error}</p> : null}
+            <button type="button" className="web-account-secondary" data-testid="web-account-logout" disabled={pending} onClick={() => { setPending(true); void releaseWebWriter().then(()=>logoutWebAccount(saved)).catch((cause:unknown)=>{setPending(false);setError(cause instanceof Error?cause.message:"交接失败")}) }}>退出登录</button>
           </div>
         </div>
       </div>

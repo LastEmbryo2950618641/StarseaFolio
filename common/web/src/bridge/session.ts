@@ -19,9 +19,17 @@ export type WebSession = Readonly<{
 
 const STORAGE_KEY = "worldseed.web.session.v1"
 
+const legacyApiBase = "https://nikoniko.cn/worldseed"
+
+// Production serves the SPA and the account gate on the same HTTPS origin.
+// Local HTTP dev servers without a reverse proxy still use the public API.
+const publicApiBase = typeof window !== "undefined" && window.location.protocol === "https:"
+  ? `${window.location.origin}/worldseed`
+  : legacyApiBase
+
 /** Logged-out web never falls back to the shared service token. */
 export const DEFAULT_WEB_SESSION: WebSession = {
-  apiBaseUrl: "https://nikoniko.cn/worldseed",
+  apiBaseUrl: publicApiBase,
   apiToken: "",
 }
 
@@ -72,7 +80,10 @@ export function loadWebSession(): WebSession {
     const apiBaseUrl = typeof parsed.apiBaseUrl === "string" && parsed.apiBaseUrl.trim().length > 0
       ? parsed.apiBaseUrl.trim().replace(/\/+$/u, "")
       : DEFAULT_WEB_SESSION.apiBaseUrl
-    return accountSession(parsed, apiBaseUrl)
+    // Only migrate the old default on the existing deployment's alternate origin.
+    // A different host must never inherit credentials meant for the public API.
+    const legacyOnIp = apiBaseUrl === legacyApiBase && publicApiBase === "https://111.229.32.85/worldseed"
+    return accountSession(parsed, legacyOnIp ? publicApiBase : apiBaseUrl)
   } catch {
     return DEFAULT_WEB_SESSION
   }
@@ -149,7 +160,7 @@ function accountSession(parsed: Partial<WebSession>, apiBaseUrl: string): WebSes
     ...(typeof parsed.publicKey === "string" ? { publicKey: parsed.publicKey } : {}),
     ...(typeof parsed.keyVersion === "number" ? { keyVersion: parsed.keyVersion } : {}),
     ...(parsed.encryptedApiKeys !== undefined && typeof parsed.encryptedApiKeys === "object"
-      ? { encryptedApiKeys: parsed.encryptedApiKeys as Record<string, string> } : {}),
+      ? { encryptedApiKeys: parsed.encryptedApiKeys } : {}),
     ...(parsed.anonymous === true ? { anonymous: true } : {}),
   }
 }

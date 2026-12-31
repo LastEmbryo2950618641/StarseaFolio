@@ -3,7 +3,7 @@ import Database from "better-sqlite3"
 import { readFileSync, unlinkSync, writeFileSync } from "node:fs"
 import { rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { PROTOCOL_VERSION, type BackendMethod, type GraphRevisionTask, type ProjectSettings } from "@starseafolio/contracts"
 import { graphRevisionProgress } from "../src/application/chapters/graph-revision-progress.js"
 import { FakeAiModelAdapter } from "../src/infrastructure/models/fake-ai-model-adapter.js"
@@ -63,6 +63,10 @@ describe("graph revision progress", () => {
 })
 
 describe("graph revision task operations", () => {
+  beforeEach(() => {
+    vi.stubEnv("WORLDSEED_LEGACY_GRAPH", "1")
+    return () => { vi.unstubAllEnvs() }
+  })
   it("pages 32 revisions with tied timestamps and only tracks the watched final update", async () => {
     const harness = await openChapterHarness("Revision pages", { model: new FakeAiModelAdapter() })
     try {

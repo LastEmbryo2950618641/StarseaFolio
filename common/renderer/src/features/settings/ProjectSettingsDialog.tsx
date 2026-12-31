@@ -63,7 +63,6 @@ type SectionDefinition = Readonly<{
 const sections: readonly SectionDefinition[] = [
   { id: "execution", label: "推演执行", group: "项目", keywords: "模型调用 token 耗时 预算 检索轮次 发散 设定 世界观 剧情目标 采纳 伏笔 高潮", icon: Gauge },
   { id: "retrieval", label: "资料检索", group: "项目", keywords: "读取 请求 候选 深度 证据 token 联网 网页 搜索", icon: Database },
-  { id: "graph", label: "世界图", group: "项目", keywords: "出度 入度 合并 预警 展开 节点 连接 入口 布局", icon: Network },
   { id: "history", label: "推演历史", group: "项目", keywords: "保存 历史 世界线 保留 上限 删除", icon: History },
   { id: "model", label: "模型服务", group: "应用", keywords: "base url api key deepseek 模型", icon: Bot },
   { id: "network", label: "网络", group: "应用", keywords: "超时 重试 请求 timeout retry http 网络", icon: Globe },

@@ -336,7 +336,8 @@ function isAdaptiveRevisionMode(value: boolean | "compact" | undefined): value i
 export type TurnOrchestratorInput = Readonly<{
   workflow?: WorldWorkflow
   outputMode?: "draft"
-      adaptiveGraphGovernance?: boolean | "compact"
+  adaptiveGraphGovernance?: boolean | "compact"
+  lightweightRevision?: boolean
   projectId: ProjectId
   workspaceRootRef: string
   internalStore: InternalProjectStore
@@ -1026,6 +1027,20 @@ export class TurnOrchestrator {
       if (state.startPhaseIndex <= adaptiveRevisionExecutionPhases.indexOf(phase)) await this.runSettingsExtraction(input, state)
       phase = "work_style_revision"
       if (state.startPhaseIndex <= adaptiveRevisionExecutionPhases.indexOf(phase)) await this.runWorkStyleRevision(input, state)
+      if (input.lightweightRevision) {
+        state.signal?.throwIfAborted()
+        // Only retire the unused graph scope. The chapter service commits the body separately.
+        await this.dependencies.commit.retire(state.scopeId, this.dependencies.now())
+        await this.dependencies.persistence.updateTask(state.taskId, "completed", phase, this.dependencies.now())
+        return {
+          kind: "evolution", taskId: state.taskId, turnId: state.turnId, scopeId: state.scopeId,
+          contextId: state.contextId, graphAnchorIds: [], graphMutationCount: 0,
+          modelCalls: state.totalUsage.modelCalls, inputTokens: state.totalUsage.inputTokens,
+          outputTokens: state.totalUsage.outputTokens,
+          modelProvider: this.dependencies.model.info?.provider ?? "unknown",
+          modelName: this.dependencies.model.info?.model ?? "unknown", ...cacheRateResult(state.totalUsage),
+        }
+      }
     } catch (error) {
       if (!(error instanceof IngestContextPause)) {
         await this.dependencies.commit.resetPending(state.scopeId).catch(() => undefined)
@@ -3776,7 +3791,9 @@ export class TurnOrchestrator {
       }
       const readResult = await this.executeReads(
         currentContext,
-        requestedReads.filter((read) => read.query.conversationArchive === undefined),
+        requestedReads.filter((read) => read.query.conversationArchive === undefined).map(read => input.input.lightweightRevision ? {
+          ...read, query: { ...read.query, anchorIds: [], sourceKinds: read.query.sourceKinds.filter(kind => kind !== "graph" && kind !== "revision") },
+        } : read),
         input.input.projectId,
         input.inputScopeId,
         input.input.projectSettings?.retrieval,

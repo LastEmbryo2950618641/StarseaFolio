@@ -40,6 +40,7 @@ describe("account sync and password-derived key rotation", () => {
     })
     await listen(upstreamServer)
     const gate = createAccountGate({
+      legacySync: true, // Isolated compatibility suite for the retired Git protocol.
       accountsFile: join(directory, "web-accounts.json"),
       booksRoot: join(directory, "books"),
       syncRoot: join(directory, "sync"),

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { AlertCircle, BookOpen, Check, ChevronDown, Circle, GitBranch, Loader2, Network, Orbit, RefreshCw, X } from "lucide-react"
+import { AlertCircle, BookOpen, Check, ChevronDown, Circle, GitBranch, Loader2, Orbit, RefreshCw, X } from "lucide-react"
 import {
   aiPhaseValues,
   type ChapterReviewRevisionPayload,
@@ -181,7 +181,6 @@ export function RightRail({
       : null}
     <div className="right-tabs" role="tablist" aria-label="右侧面板">
       <Tab id="chapters" tab={visibleTab} onChange={setTab} icon={<BookOpen size={15} />} label="正文章节" />
-      <Tab id="graph" tab={visibleTab} onChange={setTab} icon={<Network size={15} />} label="世界图" />
       <Tab id="evolution" tab={visibleTab} onChange={setTab} icon={<Orbit size={15} />} label="自洽演化" />
       <Tab id="graph-revisions" tab={visibleTab} onChange={setTab} icon={<GitBranch size={15} />} label="章节入库" />
     </div>

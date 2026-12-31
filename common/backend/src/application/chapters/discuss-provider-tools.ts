@@ -46,7 +46,7 @@ const TOOL_SUMMARIES: Readonly<Record<DiscussProviderToolName, string>> = {
   read_file: "读取目录中授权的章节材料或单书文件，返回正文与版本摘要",
   write_file: "写入授权的章节材料；create 在公布的单书目录新建，不覆盖；chunk 仅限草稿",
   edit_file: "用精确替换编辑目录中的文件，单书文件必须提交读取时的 baseDigest",
-  chapter_workflow: "正文推演工具：读取、梗概/细纲/草稿与图治理",
+  chapter_workflow: "正文推演工具：读取、梗概/细纲/草稿与发布",
   publish_draft: "请求作者确认将指定草稿版本审核并入库。",
   restage_chapter: "回退章节到指定阶段",
   bash: "工作区只读/受限 Bash",
@@ -263,7 +263,7 @@ function schemaForTool(name: DiscussProviderToolName): Record<string, unknown> {
                     type: "array",
                     items: {
                       type: "string",
-                      enum: ["graph", "revision", "source", "rule", "reference", "web"],
+                      enum: ["source", "rule", "reference", "web"],
                     },
                   },
                   conversationArchive: { type: "object", additionalProperties: true },

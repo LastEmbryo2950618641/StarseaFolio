@@ -30,6 +30,7 @@ import type { BackendProcess } from "./backend-process.js"
 import type { DesktopModelProfiles } from "../preload/worldseed-bridge.js"
 import type { FileCredentialVault } from "./credential-vault.js"
 import type { DesktopAccountService } from "./account-service.js"
+import type { DesktopBookEntry } from "./sync-service.js"
 import { resolveModelCredential } from "./model-credential-resolution.js"
 import { errorDetails, runtimeLog } from "@starseafolio/backend"
 import {
@@ -91,7 +92,8 @@ export function registerIpcRouter(
       waitTimeoutMs,
     })
     try {
-      const response = await backend.invoke(await resolveRequest(parsed, vault), {
+      if (parsed.method === "project.replica") throw new Error("同步接口只允许桌面主进程调用")
+      const invokeLocal = async () => backend.invoke(await resolveRequest(parsed, vault), {
         waitTimeoutMs,
         onWaitTimeout: (info) => {
           if (!event.sender.isDestroyed()) {
@@ -99,6 +101,8 @@ export function registerIpcRouter(
           }
         },
       })
+      const response = accounts?.cloud ? await accounts.cloud.run(invokeLocal) : await invokeLocal()
+      if (response.ok && !["project.list","workspace.list","workspace.read","chapter.list","chapter.draft.list","turn.status","history.list","project.metadata.read"].includes(parsed.method)) accounts?.markLocalChange()
       runtimeLog(response.ok ? logLevel : "error", "ipc-router", "request.completed", {
         requestId: parsed.requestId,
         method: parsed.method,
@@ -136,7 +140,12 @@ export function registerIpcRouter(
     return backend.abandon(requestId)
   })
   ipcMain.handle("worldseed:model-profiles:read", () => readModelProfiles(backend, vault))
-  ipcMain.handle("worldseed:model-profiles:save", (_event, input: unknown) => saveModelProfiles(backend, vault, input))
+  ipcMain.handle("worldseed:model-profiles:save", async (_event, input: unknown) => {
+    const save = () => saveModelProfiles(backend, vault, input)
+    const saved = accounts?.cloud ? await accounts.cloud.run(save) : await save()
+    accounts?.markLocalChange()
+    return saved
+  })
   ipcMain.handle("worldseed:model-credential:get", async (_event, input: unknown) => {
     const credentialRef = typeof input === "string"
       ? input.trim()
@@ -312,7 +321,10 @@ export function registerIpcRouter(
   })
   ipcMain.handle("worldseed:book-cover:set", async (_event, input: unknown) => {
     const payload = parseBookCoverSetPayload(input)
-    return setBookCoverFromDataUrl(payload.workspaceRootRef, payload.dataUrl)
+    const task = () => setBookCoverFromDataUrl(payload.workspaceRootRef, payload.dataUrl)
+    const saved = accounts?.cloud ? await accounts.cloud.run(task) : await task()
+    accounts?.markLocalChange()
+    return saved
   })
 
   if (accounts !== undefined) {
@@ -321,12 +333,38 @@ export function registerIpcRouter(
     })
     ipcMain.handle("worldseed:account:state", () => accounts.getState())
     ipcMain.handle("worldseed:account:captcha", () => accounts.captcha())
-    ipcMain.handle("worldseed:account:login", (_event, input: unknown) => accounts.login(input as never))
-    ipcMain.handle("worldseed:account:register", (_event, input: unknown) => accounts.register(input as never))
-    ipcMain.handle("worldseed:account:local", () => accounts.selectLocal())
-    ipcMain.handle("worldseed:account:logout", () => accounts.logout())
+    ipcMain.handle("worldseed:account:email-code", (_event, email: unknown) => accounts.emailCode(email))
+    let switching = false
+    const guarded = async <T>(task:()=>Promise<T>) => {
+      if (switching) throw new Error("正在切换账号，请稍后再试")
+      switching = true
+      try {
+        const safe = await window.webContents.executeJavaScript('window.dispatchEvent(new Event("worldseed:before-handoff",{cancelable:true}))') as unknown
+        if (safe !== true) throw new Error("请先保存所有文档，再切换设备或账户")
+        window.setEnabled(false)
+        return await task()
+      } finally {
+        switching = false
+        if (!window.isDestroyed()) window.setEnabled(true)
+      }
+    }
+    accounts.setHandoffGuard(async release => {
+      if (window.isDestroyed() || window.webContents.isLoadingMainFrame() || switching) return
+      await guarded(async () => {
+        const clean = await window.webContents.executeJavaScript('window.dispatchEvent(new Event("worldseed:before-handoff",{cancelable:true}))') as unknown
+        if (clean !== true) throw new Error("仍有文档未保存")
+        await release()
+      })
+    })
+    ipcMain.handle("worldseed:account:login", (_event, input: unknown) => guarded(()=>accounts.login(input as never)))
+    ipcMain.handle("worldseed:account:register", (_event, input: unknown) => guarded(()=>accounts.register(input as never)))
+    ipcMain.handle("worldseed:account:resume", (_event, id: string) => guarded(() => accounts.resume(id)))
+    ipcMain.handle("worldseed:account:forget", (_event, id: string) => guarded(() => accounts.forget(id)))
+    ipcMain.handle("worldseed:account:local", () => guarded(()=>accounts.selectLocal()))
+    ipcMain.handle("worldseed:account:logout", () => guarded(()=>accounts.logout()))
     ipcMain.handle("worldseed:account:password", (_event, input: unknown) => accounts.changePassword(input as never))
-    ipcMain.handle("worldseed:account:sync", () => accounts.triggerSync())
+    ipcMain.handle("worldseed:account:sync", () => guarded(()=>accounts.triggerSync()))
+    ipcMain.handle("worldseed:account:writer", (_event, action:unknown) => action === "release" ? guarded(()=>accounts.writer("release")) : accounts.writer("request"))
     ipcMain.handle("worldseed:account:resolve-conflict", (_event, choice: unknown) => accounts.resolveConflict(choice === "remote" ? "remote" : "local"))
     ipcMain.handle("worldseed:account:session", (_event, sessionId: unknown) => accounts.downloadSession(typeof sessionId === "string" ? sessionId : ""))
   }
@@ -366,12 +404,16 @@ export function unregisterIpcRouter(): void {
   ipcMain.removeHandler("worldseed:book-cover:set")
   ipcMain.removeHandler("worldseed:account:state")
   ipcMain.removeHandler("worldseed:account:captcha")
+  ipcMain.removeHandler("worldseed:account:email-code")
   ipcMain.removeHandler("worldseed:account:login")
   ipcMain.removeHandler("worldseed:account:register")
+  ipcMain.removeHandler("worldseed:account:resume")
+  ipcMain.removeHandler("worldseed:account:forget")
   ipcMain.removeHandler("worldseed:account:local")
   ipcMain.removeHandler("worldseed:account:logout")
   ipcMain.removeHandler("worldseed:account:password")
   ipcMain.removeHandler("worldseed:account:sync")
+  ipcMain.removeHandler("worldseed:account:writer")
   ipcMain.removeHandler("worldseed:account:resolve-conflict")
   ipcMain.removeHandler("worldseed:account:session")
 }
@@ -501,6 +543,36 @@ export async function readModelProfiles(backend: BackendProcess, vault: FileCred
   return withModelCredentialStatus(stored, vault)
 }
 
+/** Resolve the registered projects (not every folder in the work directory) for sync. */
+export async function readDesktopBookList(
+  backend: BackendProcess,
+  applicationDataRoot: string,
+): Promise<readonly DesktopBookEntry[]> {
+  const settings = await readAppSettings(applicationDataRoot)
+  const roots = (settings?.workDirectories ?? []).map((root) =>
+    root.replace(/\\/gu, "/").replace(/\/+$/u, "").toLowerCase(),
+  )
+  const listed = await invokeData<{
+    projects?: readonly { projectId: string, displayName?: unknown, workspaceRootRef?: unknown }[]
+  }>(backend, "project.list", {})
+  const books: DesktopBookEntry[] = []
+  for (const project of listed.projects ?? []) {
+    if (typeof project.workspaceRootRef !== "string" || typeof project.displayName !== "string") continue
+    const displayName = project.displayName.trim()
+    if (displayName.length === 0) continue
+    const normalized = project.workspaceRootRef.replace(/\\/gu, "/").replace(/\/+$/u, "").toLowerCase()
+    for (const root of roots) {
+      const prefix = `${root}/`
+      if (!normalized.startsWith(prefix)) continue
+      const bookId = normalized.slice(prefix.length).split("/")[0]
+      if (bookId === undefined || bookId.length === 0 || bookId.includes("..")) continue
+      books.push({ bookId, displayName, projectId: project.projectId, workspaceRootRef: project.workspaceRootRef })
+      break
+    }
+  }
+  return books
+}
+
 async function withModelCredentialStatus(stored: ModelProfilesReadResult, vault: FileCredentialVault): Promise<DesktopModelProfiles> {
   return {
     profiles: await Promise.all(stored.profiles.map(async (profile) => ({
@@ -527,6 +599,7 @@ async function saveModelProfiles(backend: BackendProcess, vault: FileCredentialV
       credentialRef: profile.credentialRef,
       apiProtocol: profile.apiProtocol,
       contextWindowTokens: profile.contextWindowTokens,
+      maxOutputTokens: profile.maxOutputTokens,
       thinkingModeEnabled: profile.thinkingModeEnabled,
       reasoningEffort: profile.reasoningEffort,
       jsonModeEnabled: profile.jsonModeEnabled,

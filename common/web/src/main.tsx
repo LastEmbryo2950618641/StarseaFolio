@@ -3,6 +3,7 @@ import { StrictMode, useSyncExternalStore } from "react"
 import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 
+import { startWebWriter } from "./bridge/account-writer.js"
 import { WebAccountDock } from "./account/WebAccountDock.js"
 import { installHttpWorldseedBridge } from "./bridge/http-worldseed.js"
 import { ensureAnonymousSession, webAccountsEnabled } from "./bridge/session.js"
@@ -16,6 +17,7 @@ const subscribeViewport = (notify: () => void): (() => void) => {
 
 async function boot(): Promise<void> {
   const session = webAccountsEnabled ? await ensureAnonymousSession() : await import("./bridge/session.js").then(({ loadWebSession }) => loadWebSession())
+  if (webAccountsEnabled && !(await startWebWriter(session))) return
   if (webAccountsEnabled) scopeWebAccountStorage()
   // Must install before any renderer modules evaluate (they snapshot window.worldseed).
   installHttpWorldseedBridge(session)

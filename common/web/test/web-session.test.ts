@@ -5,7 +5,37 @@ import { installHttpWorldseedBridge } from "../src/bridge/http-worldseed.js"
 import { clearWebSession, DEFAULT_BOOKS_ROOT, loadWebSession, saveWebSession } from "../src/bridge/session.js"
 
 describe("web account session", () => {
-  afterEach(() => { vi.unstubAllGlobals() })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.resetModules()
+  })
+
+  it.each(["https://111.229.32.85", "https://nikoniko.cn"])("keeps public account requests on %s", async (origin) => {
+    vi.resetModules()
+    vi.stubGlobal("window", { location: new URL(`${origin}/StarseaFolio/`) })
+    const session = await import("../src/bridge/session.js")
+    let stored: string | null = null
+    vi.stubGlobal("localStorage", {
+      getItem: () => stored,
+      setItem: (_key: string, value: string) => { stored = value },
+    })
+    const account = {
+      apiToken: "account-session-token-value",
+      accountId: "0123456789abcdef",
+      booksRoot: "/var/lib/worldseed/books/accounts/0123456789abcdef",
+      password: "test-password",
+    }
+    const request = vi.fn().mockResolvedValue(Response.json(account))
+    vi.stubGlobal("fetch", request)
+    const base = `${origin}/worldseed`
+    expect((await session.ensureAnonymousSession()).apiBaseUrl).toBe(base)
+    expect(request).toHaveBeenCalledWith(`${base}/auth/anonymous`, { method: "POST" })
+    expect(session.loadWebSession()).toMatchObject({ apiBaseUrl: base, anonymous: true })
+    session.saveWebSession({ ...account, apiBaseUrl: "https://nikoniko.cn/worldseed/" })
+    expect(session.loadWebSession()).toMatchObject({ apiBaseUrl: base, accountId: account.accountId })
+    session.saveWebSession({ ...account, apiBaseUrl: "https://custom.example/api/" })
+    expect(session.loadWebSession().apiBaseUrl).toBe("https://custom.example/api")
+  })
 
   it("ignores a stored service token that is not tied to an account", () => {
     const memory = new Map<string, string>()

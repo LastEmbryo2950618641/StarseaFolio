@@ -659,7 +659,7 @@ export function synopsisToolCatalog(callbacks: SynopsisWorkflowToolCallbacks, ar
       }]),
       ...(callbacks.publishDraft === undefined ? [] : [{
         name: "publish_draft",
-        displayName: "图治理工具",
+        displayName: "发布正文",
         definition: renderRuntimePrompt("discuss-tools", "publish-draft-definition"),
         scenario: renderRuntimePrompt("discuss-tools", "publish-draft-scenario"),
       }]),

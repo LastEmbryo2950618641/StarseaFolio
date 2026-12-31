@@ -14,7 +14,7 @@ import {
   writeRef,
 } from "../../../../common/web/server/git-object-store.mjs"
 import { deriveKeyPairFromPassword, openSecret, sealSecret } from "../../../../common/web/server/crypto.mjs"
-import type { DesktopModelProfiles, DesktopSyncConflict, DesktopSyncStatus } from "@starseafolio/contracts"
+import type { DesktopModelProfiles, DesktopSyncConflict, DesktopSyncProgress, DesktopSyncStatus } from "@starseafolio/contracts"
 import { readAppSettings } from "./app-settings.js"
 import type { FileCredentialVault } from "./credential-vault.js"
 
@@ -36,6 +36,13 @@ export type DesktopAccountRuntime = Readonly<{
   encryptedApiKeys: Readonly<Record<string, string>>
 }>
 
+export type DesktopBookEntry = Readonly<{
+  projectId?: string
+  workspaceRootRef?: string
+  bookId: string
+  displayName: string
+}>
+
 type RemotePull = Readonly<{
   head?: string
   commit?: Readonly<{ oid: string, tree: string, parents: readonly string[], message: string }>
@@ -54,6 +61,7 @@ const SESSION_ID = /^[A-Za-z0-9_-]{1,64}$/u
 export class DesktopSyncService {
   private readonly gitdir: string
   private running = false
+  private scannedFiles = 0
 
   public constructor(
     private readonly applicationDataRoot: string,
@@ -61,8 +69,14 @@ export class DesktopSyncService {
     private readonly getAccount: () => DesktopAccountRuntime | undefined,
     private readonly readModelProfiles: () => Promise<DesktopModelProfiles>,
     private readonly onRemoteKeys?: (encryptedApiKeys: Record<string, string>) => void,
+    private readonly onProgress?: (progress: DesktopSyncProgress) => void,
+    private readonly readBookList?: () => Promise<readonly DesktopBookEntry[]>,
   ) {
     this.gitdir = join(applicationDataRoot, "sync", "repo.git")
+  }
+
+  private report(percent: number, label: string): void {
+    this.onProgress?.({ percent, label })
   }
 
   public async run(): Promise<DesktopSyncOutcome> {
@@ -73,11 +87,13 @@ export class DesktopSyncService {
     if (this.running) return { status: "syncing" }
     this.running = true
     try {
+      this.report(5, "准备同步")
       await initBare(this.gitdir)
       const base = account.apiBaseUrl.replace(/\/+$/u, "")
       const localHead = await readRef(this.gitdir, SYNC_REF)
       let remote: RemotePull
       try {
+        this.report(18, "拉取远端数据")
         const response = await fetch(`${base}/sync/pull${localHead === undefined ? "" : `?since=${localHead}`}`, {
           headers: { Authorization: `Bearer ${account.apiToken}` },
         })
@@ -87,11 +103,13 @@ export class DesktopSyncService {
         return { status: "offline", message: "无法连接远端同步服务，本地使用不受影响" }
       }
 
+      this.report(36, "收集本机书籍")
       const workDirectories = (await readAppSettings(this.applicationDataRoot))?.workDirectories ?? []
       const localFiles = await this.collectLocalFiles(account, workDirectories)
       const remoteFiles = remote.files ?? {}
       const remoteHead = remote.head
 
+      this.report(54, "核对同步历史")
       const commitRaw = remote.commitRaw
       if (remoteHead !== undefined && commitRaw !== undefined) {
         await writeObject(this.gitdir, "commit", Buffer.from(commitRaw, "base64"))
@@ -113,6 +131,7 @@ export class DesktopSyncService {
           await writeRef(this.gitdir, SYNC_REF, effectiveLocalHead)
         }
       }
+      this.report(64, "比对提交记录")
 
       if (localHead === undefined && remoteHead === undefined) {
         return this.pushSnapshot(account, localFiles, undefined, "initial")
@@ -148,6 +167,7 @@ export class DesktopSyncService {
   public async resolveConflict(choice: "local" | "remote"): Promise<DesktopSyncOutcome> {
     const account = this.getAccount()
     if (account === undefined) return { status: "idle" }
+    this.report(10, "读取远端同步状态")
     const base = account.apiBaseUrl.replace(/\/+$/u, "")
     const localHead = await readRef(this.gitdir, SYNC_REF)
     const pullResponse = await fetch(`${base}/sync/pull`, {
@@ -160,6 +180,7 @@ export class DesktopSyncService {
     if (choice === "remote") {
       return this.applyRemote(account, remote.head, remote.files ?? {}, workDirectories)
     }
+    this.report(36, "收集本机书籍")
     const localFiles = await this.collectLocalFiles(account, workDirectories)
     return this.pushSnapshot(account, localFiles, remote.head, "resolve-local", localHead)
   }
@@ -172,15 +193,35 @@ export class DesktopSyncService {
     fallbackParent?: string,
   ): Promise<DesktopSyncOutcome> {
     const base = account.apiBaseUrl.replace(/\/+$/u, "")
+    this.report(72, "整理历史会话")
     const sessionPayloads = await this.collectSessionPayloads(files)
+    const payload = Buffer.from(JSON.stringify({ parent: parent ?? null, files, message, sessionPayloads }), "utf8")
+    this.report(82, "上传本机变更")
+    const report = (percent: number, label: string): void => { this.report(percent, label) }
+    let uploaded = 0
+    const chunkSize = 128 * 1024
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (uploaded >= payload.length) {
+          controller.close()
+          return
+        }
+        const end = Math.min(uploaded + chunkSize, payload.length)
+        controller.enqueue(payload.subarray(uploaded, end))
+        uploaded = end
+        report(82 + Math.round(uploaded / payload.length * 10), "上传本机变更")
+      },
+    })
     const response = await fetch(`${base}/sync/push`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
+        "content-length": String(payload.length),
         Authorization: `Bearer ${account.apiToken}`,
       },
-      body: JSON.stringify({ parent: parent ?? null, files, message, sessionPayloads }),
-    })
+      body,
+      duplex: "half",
+    } as RequestInit & { duplex: "half" })
     if (response.status === 409) {
       const pull = await fetch(`${base}/sync/pull`, {
         headers: { Authorization: `Bearer ${account.apiToken}` },
@@ -206,6 +247,7 @@ export class DesktopSyncService {
       return { status: "offline", message: "远端写入失败，本地数据保持不变" }
     }
     const result = await response.json() as { head: string }
+    this.report(92, "确认远端提交")
     const refreshed = await fetch(`${base}/sync/pull`, {
       headers: { Authorization: `Bearer ${account.apiToken}` },
     })
@@ -228,6 +270,7 @@ export class DesktopSyncService {
     remoteFiles: Record<string, string>,
     workDirectories: readonly string[],
   ): Promise<DesktopSyncOutcome> {
+    this.report(72, "整理远端文件")
     const localFiles = await this.collectLocalFiles(account, workDirectories)
     for (const path of Object.keys(localFiles)) {
       // Session bodies are pointerized: they live on demand at /sync/session/:id,
@@ -238,14 +281,19 @@ export class DesktopSyncService {
         if (target !== undefined) await rm(target, { force: true })
       }
     }
-    for (const [path, value] of Object.entries(remoteFiles)) {
+    const remoteEntries = Object.entries(remoteFiles)
+    this.report(76, "写入远端变更")
+    for (let index = 0; index < remoteEntries.length; index += 1) {
+      const [path, value] = remoteEntries[index]!
       if (localFiles[path] === value) continue
       const target = this.resolveWorkPath(path, workDirectories)
       if (target !== undefined) {
         await mkdir(dirname(target), { recursive: true })
         await writeFile(target, decodeContent(value))
       }
+      this.report(76 + Math.round((index + 1) / remoteEntries.length * 16), "写入远端变更")
     }
+    this.report(94, "完成同步校验")
     const pointers = remoteFiles["history/pointers.json"]
     if (pointers !== undefined) {
       await mkdir(join(this.applicationDataRoot, "sync"), { recursive: true })
@@ -318,6 +366,7 @@ export class DesktopSyncService {
     localFiles: Record<string, string>,
     remoteFiles: Record<string, string>,
   ): Promise<DesktopSyncOutcome> {
+    this.report(74, "检测同步冲突")
     const baseOid = await this.findCommonAncestor(localHead, remoteHead)
     const baseFiles = baseOid === undefined ? {} : await readFlatTree(
       this.gitdir,
@@ -389,6 +438,7 @@ export class DesktopSyncService {
     workDirectories: readonly string[],
   ): Promise<Record<string, string>> {
     const files: Record<string, string> = {}
+    this.scannedFiles = 0
     // Device-local workspace paths are intentionally excluded from the shared Git tree.
     for (let index = 0; index < workDirectories.length; index += 1) {
       const root = workDirectories[index]
@@ -427,6 +477,16 @@ export class DesktopSyncService {
     if (existsSync(pointersPath)) {
       files["history/pointers.json"] = await readFile(pointersPath, "utf8")
     }
+    // A work directory may contain folders that are not registered projects.
+    // Publish the authoritative book list so the web materializer only registers real books.
+    if (this.readBookList !== undefined) {
+      try {
+        const books = await this.readBookList()
+        files["account/project-books.json"] = JSON.stringify({ books: books.map(({bookId,displayName}) => ({bookId,displayName})) }, null, 2)
+      } catch {
+        // Without a trustworthy manifest the web materializer will not register folders as books.
+      }
+    }
     return files
   }
 
@@ -455,6 +515,8 @@ export class DesktopSyncService {
         files[path] = TEXT_EXTENSIONS.has(ext)
           ? buffer.toString("utf8")
           : `b64:${buffer.toString("base64")}`
+        this.scannedFiles += 1
+        this.report(36 + Math.min(16, Math.round(this.scannedFiles / 150 * 16)), "收集本机书籍")
       } catch {
         // Skip unreadable files.
       }

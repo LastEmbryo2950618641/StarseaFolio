@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { PROTOCOL_VERSION, clientRequestSchema } from "@starseafolio/contracts"
+import { startWebWriter } from "../src/bridge/account-writer.js"
 import { installHttpWorldseedBridge } from "../src/bridge/http-worldseed.js"
 
 const secrets = new Map<string, string>()
@@ -101,9 +102,19 @@ describe("HTTP model credentials", () => {
 
   it("isolates saved model keys by web account", async () => {
     const first = { ...session, accountId: "aaaaaaaaaaaaaaaa" }
-    const second = { ...session, accountId: "bbbbbbbbbbbbbbbb" }
+    const second = { ...session, accountId: "bbbbbbbbbbbbbbbb", apiToken: "second-test-session" }
+    vi.stubGlobal("localStorage", {getItem:()=>null,setItem:vi.fn()})
+    vi.stubGlobal("window", {clearInterval:vi.fn(),setInterval:vi.fn(),addEventListener:vi.fn()})
+    const claim = async (given: typeof first) => {
+      vi.mocked(fetch).mockResolvedValueOnce(Response.json({owned:true,generation:crypto.randomUUID()}))
+      await startWebWriter(given)
+    }
+    await claim(first)
     await installHttpWorldseedBridge(first).saveModelProfiles({ profiles: [{ ...profile, apiKey: " secret-a ", hasApiKey: true }], activeProfileId: profile.id })
+    await claim(second)
     expect((await installHttpWorldseedBridge(second).readModelProfiles()).profiles[0]?.hasApiKey).toBe(false)
+    await expect(installHttpWorldseedBridge(first).readModelProfiles()).rejects.toThrow("编辑权")
+    await claim(first)
     expect((await installHttpWorldseedBridge(first).readModelProfiles()).profiles[0]?.hasApiKey).toBe(true)
   })
 

@@ -668,7 +668,7 @@ export class DeepSeekAiModelAdapter implements AIModelPort {
         ...thinking,
         ...(options?.onPartial === undefined ? {} : { onPartial: options.onPartial }),
         ...(textOutput ? { tools: options?.discussToolNames === undefined
-          ? DISCUSS_PROVIDER_TOOLS.filter(({ function: tool }) => !["read_file", "write_file", "edit_file"].includes(tool.name))
+          ? DISCUSS_PROVIDER_TOOLS.filter(({ function: tool }) => !["read_file", "write_file", "edit_file", "graph_search"].includes(tool.name))
           : DISCUSS_PROVIDER_TOOLS.filter(({ function: tool }) => options.discussToolNames!.includes(tool.name)) } : {}),
         ...(repairingJson ? { tools: [phaseJsonEditTool] } : canOfferSkill ? { tools: [tool] } : hasNativeSkillResult ? { tools: [tool], toolChoice: "none" as const } : {}),
       }

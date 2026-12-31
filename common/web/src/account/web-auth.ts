@@ -1,3 +1,4 @@
+import { writerHeaders } from "../bridge/account-writer.js"
 import { clearWebSession, saveWebSession, type WebSession } from "../bridge/session.js"
 
 export type CaptchaChallenge = Readonly<{ id: string, image: string }>
@@ -8,6 +9,8 @@ export type LoginInput = Readonly<{
   password: string
   captchaId: string
   captchaCode: string
+  email?: string
+  emailCode?: string
   avatarDataUrl: string
 }>
 
@@ -16,6 +19,15 @@ export async function fetchCaptcha(apiBaseUrl: string): Promise<CaptchaChallenge
   const body = await readBody(response)
   if (!response.ok || !isCaptcha(body)) throw new Error(messageFrom(body, "验证码获取失败"))
   return body
+}
+
+export async function sendEmailCode(apiBaseUrl: string, email: string): Promise<void> {
+  const response = await request(`${trimBase(apiBaseUrl)}/auth/email-code`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email }),
+  })
+  if (!response.ok) throw new Error(messageFrom(await readBody(response), "验证码发送失败"))
 }
 
 export async function loginWebAccount(input: LoginInput): Promise<WebSession> {
@@ -35,6 +47,8 @@ async function authenticateWebAccount(mode: "login" | "register", input: LoginIn
       password: input.password,
       captchaId: input.captchaId,
       captchaCode: input.captchaCode,
+      ...(input.email === undefined ? {} : { email: input.email }),
+      ...(input.emailCode === undefined ? {} : { emailCode: input.emailCode }),
       avatarDataUrl: input.avatarDataUrl,
     }),
   })
@@ -63,6 +77,7 @@ export async function changeWebPassword(session: WebSession, oldPassword: string
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${session.apiToken}`,
+      ...writerHeaders(session),
     },
     body: JSON.stringify({ oldPassword, newPassword }),
   })

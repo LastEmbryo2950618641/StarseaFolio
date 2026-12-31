@@ -8,6 +8,8 @@ export const backendMethodValues = [
   "project.importZip",
   "project.open",
   "project.list",
+  "project.syncBarrier",
+  "project.replica",
   "project.rename",
   "project.metadata.read",
   "project.delete",

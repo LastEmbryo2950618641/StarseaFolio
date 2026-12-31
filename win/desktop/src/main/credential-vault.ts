@@ -1,5 +1,5 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
-import { dirname } from "node:path"
+import { dirname, join } from "node:path"
 
 export type SecretCipher = Readonly<{
   encrypt(value: string): string
@@ -18,6 +18,11 @@ export class FileCredentialVault {
     private readonly filePath: string,
     private readonly cipher: SecretCipher,
   ) {}
+
+  public accountSessions(): FileCredentialVault {
+    // Keep login sessions outside the model credential namespace.
+    return new FileCredentialVault(join(dirname(this.filePath), "account-sessions.json"), this.cipher)
+  }
 
   public async get(reference: string): Promise<string | undefined> {
     return this.runExclusive(async () => {

@@ -29,6 +29,7 @@ GROUP_NAME="$(id -gn liuqi)"
 install -d -o liuqi -g "$GROUP_NAME" -m 755 "$DEST"
 install -o liuqi -g "$GROUP_NAME" -m 644 \
   "$SRC/account-gate.mjs" "$SRC/account-store.mjs" "$SRC/captcha.mjs" \
+  "$SRC/email-code.mjs" "$SRC/sync-materialize.mjs" "$SRC/account-writer.mjs" "$SRC/account-library.mjs" \
   "$SRC/crypto.mjs" "$SRC/x25519.mjs" "$SRC/git-object-store.mjs" "$DEST/"
 mkdir -p /var/lib/worldseed/data
 chown liuqi:"$GROUP_NAME" /var/lib/worldseed/data
@@ -149,6 +150,11 @@ if end is None:
 
 block = text[start:end]
 updated = block.replace("127.0.0.1:8787", "127.0.0.1:8791")
+if "client_max_body_size" not in updated:
+    brace_index = updated.find("{")
+    line_end = updated.find("\n", brace_index) if brace_index >= 0 else -1
+    if line_end >= 0:
+        updated = updated[:line_end + 1] + "        client_max_body_size 64m;\n" + updated[line_end + 1:]
 if "X-Real-Ip" not in updated and "proxy_pass" in updated:
     updated = updated.replace(
         "proxy_pass",

@@ -185,6 +185,20 @@ export class BackendFacade {
     private readonly options: BackendFacadeOptions = {},
   ) {}
 
+  private activeRequests = 0
+  private installingReplica = false
+
+  public async replica(raw: unknown, server = false) {
+    if (this.installingReplica) throw new Error("正在切换书籍版本")
+    const op = (raw as {request?: {op?:string}})?.request?.op
+    if (op !== "install" && op !== "archive" && op !== "fork") return this.container.replica(raw,server)
+    this.installingReplica = true
+    try {
+      await this.accountBarrier(true)
+      return await this.container.replica(raw,server)
+    } finally { this.installingReplica = false }
+  }
+
   public async handle(raw: unknown): Promise<ClientResponse> {
     const rawProtocolVersion = readStringProperty(raw, "protocolVersion")
     const rawRequestId = readStringProperty(raw, "requestId")
@@ -206,6 +220,9 @@ export class BackendFacade {
       requestId: request.requestId,
       method: request.method,
     })
+    if (this.installingReplica) return this.failure(request.requestId,this.createError("storage_failure","正在切换书籍版本，请稍后再试",true))
+    const tracked = request.method !== "project.syncBarrier" && request.method !== "project.replica"
+    if (tracked) this.activeRequests++
     try {
       const execution = this.dispatch(request)
       const data = await (workCommands.has(request.method) ? this.container.activity.track(execution) : execution)
@@ -223,7 +240,25 @@ export class BackendFacade {
         error: errorDetails(error),
       })
       return { protocolVersion: PROTOCOL_VERSION, requestId: request.requestId, ok: false, error: this.errorFrom(error) }
+    } finally {
+      if (tracked) this.activeRequests--
     }
+  }
+
+  public async accountBarrier(installing = false): Promise<void> {
+    const busy = () => (this.installingReplica && !installing) || this.activeRequests > 0 || this.container.activity.hasTasks || this.activeAutomaticEvolutionByProject.size > 0
+      || this.pendingAutomaticEvolutionByProject.size > 0
+    const current = this.container.getCurrentRuntime()
+    if (busy() || (current && !current.isClosed() && !(await current.waitForActiveRevisionJobs({ timeoutMs: 0 })))) {
+      throw new Error("创作或入库任务尚未完成，请在原设备处理完后再交接")
+    }
+    await current?.confirmHistoryWrites()
+    if (busy()) throw new Error("尚有后台写入，暂不能交接")
+  }
+
+  public async importAccountBook(input: unknown) {
+    await this.accountBarrier()
+    return this.container.importAccountBook(input)
   }
 
   public async close(): Promise<void> {
@@ -269,6 +304,10 @@ export class BackendFacade {
           workspaceRootRef: project.manifest.workspaceRootRef,
         }
       }
+      case "project.replica": return this.replica(request.payload)
+      case "project.syncBarrier":
+        await this.accountBarrier()
+        return { ready: true }
       case "project.list": {
         projectListPayloadSchema.parse(request.payload ?? {})
         const registered = await this.container.listProjects()

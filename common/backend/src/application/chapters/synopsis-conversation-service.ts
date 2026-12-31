@@ -347,6 +347,7 @@ const VOLUME_BOUNDARY_LABEL: Record<VolumeBoundaryAction, string> = { start: "�
 const volumeBoundaryMarker = (action: VolumeBoundaryAction): string => `<volume-${action}/>`
 
 export type SynopsisConversationServiceDependencies = SynopsisWorkflowToolCallbacks & Readonly<{
+  continuityEvidence?: (sequence: number) => Promise<string>
   activity?: import("../work-activity.js").WorkActivity
   chapters: ChapterResolveService
   chapterFileTools: ChapterFileToolsPort
@@ -2956,7 +2957,7 @@ export class SynopsisConversationService {
         // Complete composition already reports the saved version. Keep the optional
         // publish action without asking the author to start a second workflow.
         if (!fullCompose && !assistantContent.includes(DRAFT_PUBLISH_CONFIRMATION)) {
-          assistantContent += "\n\n草稿已经写好。请确认「草稿可以，发布正文」；确认后会自动完成设定抽取、图治理并落入正文，中间不再询问。"
+          assistantContent += "\n\n草稿已经写好。请确认「草稿可以，发布正文」；确认后会自动完成设定抽取、事件记录并落入正文，中间不再询问。"
         }
         // Stay on draft_discuss until the user starts 章节入库 (publish confirm).
         emitProceedProgress("draft_discuss", "waiting")
@@ -4420,7 +4421,6 @@ export class SynopsisConversationService {
     let compositionReviewRecorded: RecordedCompositionReview | undefined
     let pendingCompositionReview: CompositionReviewCandidate | undefined
     const rejectedMaterials = new Map<string, string>()
-    let graphChecked = false
     let reviewRulesDelivered = false
     const materialKey = (review: CompositionReviewCandidate) => JSON.stringify([review.synopsisDigest, review.outlineDigest, review.draftDigest])
     let draftToolFailure: string | undefined
@@ -4641,7 +4641,7 @@ export class SynopsisConversationService {
         notices: ["已修订本轮临时稿，尚未保存为草稿版本。"] }
     }
     const workflowCallbacks: SynopsisWorkflowToolCallbacks = {
-          ...(this.dependencies.searchGraph === undefined ? {} : { searchGraph: this.dependencies.searchGraph }),
+          ...(process.env.WORLDSEED_LEGACY_GRAPH === "1" && this.dependencies.searchGraph ? { searchGraph: this.dependencies.searchGraph } : {}),
           ...(this.dependencies.updateCharacter === undefined ? {} : { updateCharacter: this.dependencies.updateCharacter }),
           renameChapter: (request) => this.executeRenameChapterTool(request),
           ...(this.dependencies.revisions === undefined ? {} : { editDraft }),
@@ -4891,9 +4891,6 @@ export class SynopsisConversationService {
         const candidate = { synopsisDigest, outlineDigest, draftSnapshotId, draftDigest, settingLogic, deslop, verdict }
         await validateCompositionMaterials(candidate, signal)
         if (!reviewRulesDelivered) throw new SynopsisInvalidStateError("请先 describe 构思审核，取得两项审核规则。")
-        if (chapterSequence > 1 && this.dependencies.searchGraph && !graphChecked) {
-          throw new SynopsisInvalidStateError("请先用 graph_search 核对本章人物、事件或关系，再提交设定审核。")
-        }
         const key = materialKey(candidate)
         const previous = rejectedMaterials.get(key)
         if (previous) throw new SynopsisInvalidStateError(`材料未修改，不能重复送审。${previous}`)
@@ -5377,7 +5374,7 @@ export class SynopsisConversationService {
                 purpose: "publish_confirmation",
                 question: `将第${chapterSequence}章《${draft.heading}》的草稿 ${draft.draftLabel} 发布为正式正文？`,
                 options: [
-                  { label: "发布正文", description: "审核此版本，审核通过后进入设定抽取、图治理和正文入库。" },
+                  { label: "发布正文", description: "审核此版本，审核通过后进入设定抽取、事件记录和正文入库。" },
                   { label: "仅讨论", description: "保留草稿，继续讨论这一版。" },
                 ],
               }, signal)
@@ -5414,10 +5411,9 @@ export class SynopsisConversationService {
               }))
               signal.throwIfAborted()
               reviewRulesDelivered = true
-              return { ...result, reviewRules: rules }
+              const continuityEvidence = await this.dependencies.continuityEvidence?.(chapterSequence)
+              return { ...result, reviewRules: rules, ...(continuityEvidence ? { continuityEvidence } : {}) }
             }
-            if (result.status === "graph_search_completed") graphChecked = true
-            if (["synopsis_written", "outline_written", "draft_written", "draft_edited", "draft_created"].includes(String(result.status))) graphChecked = false
           }
           acceptToolDraft(result)
           const targetsDraft = name === "write_draft" || name === "edit_draft"
@@ -7522,6 +7518,12 @@ export class SynopsisConversationService {
 
     // A read is one host tool operation, not a model turn. Both entry points use the same executor.
     async function performReads(this: SynopsisConversationService, requestedReads: readonly import("@starseafolio/contracts").ReadRequest[], searchRound: number) {
+      if (process.env.WORLDSEED_LEGACY_GRAPH !== "1") {
+        requestedReads = requestedReads.map(read => ({ ...read, query: { ...read.query,
+          sourceKinds: read.query.sourceKinds.filter(kind => kind !== "graph" && kind !== "revision"),
+          anchorIds: [],
+        } })).filter(read => read.query.sourceKinds.length > 0)
+      }
       for (const read of requestedReads) {
         const label = synopsisSearchLabel(read)
         synopsisConversationStreamHub.upsertSearch(input.projectId, {

@@ -60,7 +60,8 @@ export class HttpWsTransport {
       port: this.options.port,
       authRequired: this.options.auth.requireToken || this.options.auth.tokens.length > 0,
     })
-    return { host: this.options.host, port: this.options.port }
+    const address = server.address()
+    return { host: this.options.host, port: address && typeof address !== "string" ? address.port : this.options.port }
   }
 
   /** Broadcast a JSON event to all authenticated WS clients (optional push). */
@@ -160,12 +161,30 @@ export class HttpWsTransport {
         })
         return
       }
+      if (req.method === "POST" && ["/internal/account-barrier", "/internal/account-import", "/internal/replica"].includes(url.pathname)) {
+        if (this.options.localWorkbench || !this.options.auth.tokens.length || !isAuthorized(this.options.auth, extractBearerToken(headerValue(req.headers.authorization)))) {
+          this.json(res, 403, { ok: false })
+          return
+        }
+        try {
+          const data = url.pathname === "/internal/replica" ? await this.facade.replica(await readJsonBody(req), true) : url.pathname === "/internal/account-import"
+            ? await this.facade.importAccountBook(await readJsonBody(req))
+            : await this.facade.accountBarrier()
+          this.json(res, 200, { ok: true, data })
+        } catch (cause) {
+          this.json(res, 409, { ok: false, error: cause instanceof Error ? cause.message : "交接失败" })
+        }
+        return
+      }
       if (req.method === "POST" && url.pathname === "/rpc") {
         if (!isAuthorized(this.options.auth, extractBearerToken(headerValue(req.headers.authorization)))) {
           this.json(res, 401, { ok: false, error: { code: "unauthorized", message: "Missing or invalid Bearer token" } })
           return
         }
         const body = await readJsonBody(req)
+        if (body && typeof body === "object" && "method" in body && body.method === "project.replica") {
+          this.json(res,403,{ok:false});return
+        }
         if (!this.options.localWorkbench && body && typeof body === "object" && "method" in body
           && (body.method === "project.exportZip" || body.method === "project.exportLightZip" || body.method === "project.importZip")) {
           this.json(res, 403, { ok: false, error: { code: "forbidden", message: "整书迁移仅限本机客户端" } })

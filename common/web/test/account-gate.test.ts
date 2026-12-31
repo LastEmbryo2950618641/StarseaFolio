@@ -88,10 +88,16 @@ describe("web account gate", () => {
     expect((await authenticate("register", "星海", "secret12", await issued())).status).toBe(400)
     expect(await (await authenticate("login", "星海", "nope123", await issued())).json()).toMatchObject({ error: "密码不正确" })
 
+    const lock = async (token: string) => {
+      const headers = { authorization: `Bearer ${token}`, "x-writer-device": crypto.randomUUID(), "content-type": "application/json" }
+      const result = await (await fetch(`${base}/writer/claim`, { method: "POST", headers })).json() as { generation: string }
+      return { ...headers, "x-writer-generation": result.generation }
+    }
+    const active = await lock(created.apiToken)
     const callsBeforeList = upstreamCalls
     const listed = await (await fetch(`${base}/rpc`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${created.apiToken}` },
+      headers: active,
       body: JSON.stringify({ protocolVersion: "worldseed.v1", requestId: crypto.randomUUID(), method: "project.list", payload: {} }),
     })).json() as { ok: boolean, data: { projects: { displayName: string }[] } }
     expect(lastAuthorization).toBe(`Bearer ${serviceToken}`)
@@ -100,7 +106,7 @@ describe("web account gate", () => {
 
     const workspaceListing = await (await fetch(`${base}/rpc`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${created.apiToken}` },
+      headers: active,
       body: JSON.stringify({
         protocolVersion: "worldseed.v1",
         requestId: crypto.randomUUID(),
@@ -113,7 +119,7 @@ describe("web account gate", () => {
     const callsBeforeProjectReject = upstreamCalls
     const foreignProject = await (await fetch(`${base}/rpc`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${created.apiToken}` },
+      headers: active,
       body: JSON.stringify({
         protocolVersion: "worldseed.v1",
         requestId: crypto.randomUUID(),
@@ -128,7 +134,7 @@ describe("web account gate", () => {
     const callsBeforeReject = upstreamCalls
     const forbidden = await (await fetch(`${base}/rpc`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${created.apiToken}` },
+      headers: active,
       body: JSON.stringify({
         protocolVersion: "worldseed.v1",
         requestId: crypto.randomUUID(),
@@ -150,7 +156,7 @@ describe("web account gate", () => {
 
     const saved = await (await fetch(`${base}/rpc`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${created.apiToken}` },
+      headers: active,
       body: JSON.stringify({
         protocolVersion: "worldseed.v1",
         requestId: crypto.randomUUID(),
@@ -167,7 +173,7 @@ describe("web account gate", () => {
     const other = await (await authenticate("register", "海星", "secret12", await issued())).json() as { apiToken: string }
     const otherProfiles = await (await fetch(`${base}/rpc`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${other.apiToken}` },
+      headers: await lock(other.apiToken),
       body: JSON.stringify({ protocolVersion: "worldseed.v1", requestId: crypto.randomUUID(), method: "model.profiles.read", payload: {} }),
     })).json() as { data: { profiles: { name: string }[] } }
     expect(otherProfiles.data.profiles[0]?.name).toBe("DeepSeek")

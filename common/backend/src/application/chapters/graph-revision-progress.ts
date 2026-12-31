@@ -3,6 +3,7 @@ import { CHAPTER_INGESTION_STAGES, type GraphRevisionTask } from "@starseafolio/
 export function graphRevisionProgress(
   runs: readonly { phase: string; status: string; attempt: number; awaitingReads?: boolean | number }[],
   completed: boolean,
+  lightweight = false,
 ): GraphRevisionTask["progress"] {
   const latest = new Map<string, { phase: string; status: string; attempt: number }>()
   for (const run of runs) {
@@ -27,7 +28,7 @@ export function graphRevisionProgress(
     }]
   })
   const routing = latest.size === 1 && latest.has("graph_governance")
-  const total = completed ? phases.length : routing ? null : CHAPTER_INGESTION_STAGES.length
+  const total = completed ? phases.length : routing ? null : lightweight ? 2 : CHAPTER_INGESTION_STAGES.length
   const active = phases.find((run) => run.status === "running") ?? phases.at(-1)
   return {
     completed: phases.filter((run) => run.status === "completed").length,

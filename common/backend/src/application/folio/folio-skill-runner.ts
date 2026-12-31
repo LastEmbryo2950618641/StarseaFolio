@@ -73,7 +73,7 @@ export class FolioSkillRunner {
     await this.runScript("apply-action.mjs", ["--action", donePath])
     if (action.name === "publish.confirm") {
       await this.runScript("settings-write.mjs")
-      await this.runScript("graph-sync.mjs")
+      if (process.env.WORLDSEED_LEGACY_GRAPH === "1") await this.runScript("graph-sync.mjs")
       await this.runScript("chapter-publish.mjs")
     }
     return this.folio.readUiState()

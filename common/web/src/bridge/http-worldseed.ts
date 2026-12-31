@@ -11,6 +11,7 @@ import {
 
 import type { WorldseedBridge } from "@starseafolio/contracts"
 import { chooseBrowserImage, readBrowserCover, saveBrowserCover } from "./browser-book-covers.js"
+import { writerFetch } from "./account-writer.js"
 import { browserModelCredentials } from "./browser-model-credentials.js"
 import {
   allocateBookWorkspaceRef,
@@ -107,6 +108,13 @@ function requireOwnedBooksRoot(session: WebSession): string {
   throw new Error("请先登录")
 }
 
+async function remoteCover(session: WebSession, workspaceRootRef:string, dataUrl?:string) {
+  const response=await writerFetch(session,"/cover",{method:"POST",headers:{Authorization:`Bearer ${session.apiToken}`,"content-type":"application/json"},body:JSON.stringify({workspaceRootRef,dataUrl})})
+  const result=await response.json() as {dataUrl?:string;error?:string}
+  if (!response.ok) throw new Error(result.error ?? "封面读取失败")
+  return result.dataUrl
+}
+
 function coverStorageKey(session: WebSession, workspace: string): string {
   if (session.accountId !== undefined) return `${session.apiBaseUrl}\u0000${session.accountId}\u0000${workspace}`
   return `${session.apiBaseUrl}\u0000${workspace}`
@@ -182,7 +190,7 @@ async function postRpc(session: WebSession, request: ClientRequest): Promise<Cli
     throw new Error("请先登录")
   }
   const parsed = clientRequestSchema.parse(await resolveClientModel(session, request))
-  const response = await fetch(`${session.apiBaseUrl}/rpc`, {
+  const response = await writerFetch(session,"/rpc", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -269,14 +277,15 @@ export function installHttpWorldseedBridge(session: WebSession): WorldseedBridge
         for (const profile of withKeys) {
           sealed[profile.credentialRef] = await sealSecret(profile.apiKey.trim(), session.publicKey)
         }
-        await fetch(`${session.apiBaseUrl.replace(/\/+$/u, "")}/sync/api-keys`, {
+        const synced = await writerFetch(session,"/sync/api-keys", {
           method: "POST",
           headers: {
             "content-type": "application/json",
             Authorization: `Bearer ${session.apiToken}`,
           },
           body: JSON.stringify({ encryptedApiKeys: sealed }),
-        }).catch(() => undefined)
+        })
+        if (!synced.ok) throw new Error("服务器未确认密钥同步")
       }
       return asDesktopProfiles(result, credentials, session)
     },
@@ -353,8 +362,20 @@ export function installHttpWorldseedBridge(session: WebSession): WorldseedBridge
       if (!source.startsWith("data:image/")) throw new Error("无效的图片来源，请重新选择图片")
       return source
     },
-    getBookCover: async (workspace) => readBrowserCover(coverStorageKey(session, workspace)),
-    setBookCover: async ({ workspaceRootRef, dataUrl }) => saveBrowserCover(coverStorageKey(session, workspaceRootRef), dataUrl),
+    getBookCover: async (workspace) => {
+      const key=coverStorageKey(session,workspace)
+      if (!session.accountId || session.localAndroid || session.offlinePreview) return readBrowserCover(key)
+      const cover=await remoteCover(session,workspace)
+      if (cover) return cover
+      const cached=await readBrowserCover(key)
+      return cached ? remoteCover(session,workspace,cached) : undefined
+    },
+    setBookCover: async ({ workspaceRootRef, dataUrl }) => {
+      if (!session.accountId || session.localAndroid || session.offlinePreview) return saveBrowserCover(coverStorageKey(session, workspaceRootRef), dataUrl)
+      const saved=await remoteCover(session,workspaceRootRef,dataUrl)
+      if (!saved) throw new Error("服务器没有确认封面保存")
+      return saved
+    },
     onCommand: () => () => undefined,
     windowControl: async () => undefined,
     onWindowMaximized: () => () => undefined,

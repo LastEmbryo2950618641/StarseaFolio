@@ -37,6 +37,7 @@ import type { SqliteRevisionDraftVersionRepository } from "../../infrastructure/
 import type { ChapterSynopsisService } from "./chapter-synopsis-service.js"
 
 export type ChapterRevisionServiceDependencies = Readonly<{
+  continuityEvidence?: (sequence: number) => Promise<string>
   workspaceRootRef?: string
   taskScopes: TaskScopeRepository
   documents: DocumentRepository
@@ -768,6 +769,7 @@ export class ChapterRevisionService {
     }
     const currentContent = current === undefined ? "" : await this.dependencies.internalStore.readDocument(current.contentRef)
     const proposedContent = await this.dependencies.internalStore.readDocument(revision.contentRef)
+    const priorEvidence = await this.dependencies.continuityEvidence?.(revision.chapterSequence ?? 0)
     const nowMs = this.dependencies.now()
     const { prompt: phasePrompt, skill } = await prepareIngestionPhase(this.dependencies.prompts, "revision_review")
     await this.dependencies.revisions.updateState({
@@ -797,7 +799,7 @@ export class ChapterRevisionService {
       remainingBudget: createReviewBudget(maxModelCalls, deadlineAtMs),
       input: {
         workflow: "revision",
-        userInput: renderRuntimePrompt("turn-context", "revision-review-user-input"),
+        userInput: [renderRuntimePrompt("turn-context", "revision-review-user-input"), priorEvidence].filter(Boolean).join("\n\n"),
         chapterSequence: revision.chapterSequence ?? 0,
         allowWorkspaceChapterReads: false,
         sourceUnitIds: [],
@@ -1257,7 +1259,7 @@ export class ChapterRevisionService {
     })
     if (!gate.readyForDraft) {
       throw new RevisionInvalidStateError(
-        `${gate.blockedReasons.join("；")}。流程必须按“剧情梗概 → 大纲/人物准备 → 草稿 → 审核 → 图治理 → 正文”执行`,
+        `${gate.blockedReasons.join("；")}。流程必须按“剧情梗概 → 大纲/人物准备 → 草稿 → 审核 → 设定与事件 → 正文”执行`,
       )
     }
   }

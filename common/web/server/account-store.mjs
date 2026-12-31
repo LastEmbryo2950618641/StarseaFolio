@@ -1,6 +1,6 @@
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto"
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
-import { dirname, join, resolve, sep } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 
 import {
   deriveKeyPairFromPassword,
@@ -76,10 +76,8 @@ export function booksRootFor(booksRoot, accountId) {
 
 export function isInsideRoot(root, target) {
   if (typeof target !== "string" || target.length === 0 || target.includes("\0")) return false
-  const base = resolve(root)
-  const resolved = resolve(target)
-  const prefix = base.endsWith(sep) ? base : `${base}${sep}`
-  return resolved === base || resolved.startsWith(prefix)
+  const local = relative(resolve(root), resolve(target))
+  return !isAbsolute(local) && local !== ".." && !local.startsWith(`..${sep}`)
 }
 
 const PATH_KEYS = new Set(["workspaceRootRef", "sourceFolder"])
@@ -472,7 +470,7 @@ export function createAccountStore(filePath, options = {}) {
         for (const [accountId, account] of Object.entries(state.accounts)) {
           const expiresAt = account.sessions?.[hash]
           if (typeof expiresAt === "number" && expiresAt > now) {
-            return { accountId, accountName: account.name, avatarDataUrl: account.avatarDataUrl }
+            return { accountId, accountName: account.name, avatarDataUrl: account.avatarDataUrl, anonymous: account.anonymous === true }
           }
         }
         return undefined

@@ -923,6 +923,11 @@ export const workStyleRevisionArtifactSchema = z.object({
 
 export const settingsExtractionArtifactSchema = z.object({
   summary: z.string().min(1),
+  events: z.array(z.object({
+    change: z.string().trim().min(1).max(180),
+    witnesses: z.array(z.string().trim().min(1).max(48)).max(12),
+    quote: z.string().trim().min(1).max(120),
+  })).max(6).optional(),
   proposals: z.array(settingsExtractionProposalInputSchema),
   /** @deprecated Prefer the dedicated `work_style_revision` phase; retained for legacy artifacts. */
   workStyleRevision: workStyleRevisionSchema.optional(),

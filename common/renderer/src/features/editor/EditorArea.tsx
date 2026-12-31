@@ -872,6 +872,17 @@ function ChapterRevisionEditor(props: {
   const editableDraft = canReviseLatestDraft || (pane === "draft" && revisionWritable
     && displayMode === "edit" && latestWorkingDraft === undefined)
   const canSaveSelectedDraft = editableDraft && !busy && draftDirty
+  useLayoutEffect(() => {
+    const guard = (event: Event) => {
+      if (autosaveInFlightRef.current || (editableDraft && (draft !== autosaveSnapshotRef.current.body || heading !== autosaveSnapshotRef.current.heading))) event.preventDefault()
+    }
+    window.addEventListener("worldseed:before-handoff", guard)
+    window.addEventListener("beforeunload", guard)
+    return () => {
+      window.removeEventListener("worldseed:before-handoff", guard)
+      window.removeEventListener("beforeunload", guard)
+    }
+  }, [draft, heading, editableDraft])
   const publishableVersion = props.persistedDraftVersions?.find((version) => version.isLatest
     && version.source !== "baseline" && version.versionId === selectedVersionId
     && version.revisionTaskId === revision?.revisionTaskId)
@@ -1451,7 +1462,7 @@ function ChapterReviewResults(props: {
         <strong>{rejected ? "审核驳回" : "审核完成"} · 发现 {String(props.issues.length)} 条问题</strong>
         <p>{rejected
           ? "当前草稿存在设定或逻辑冲突，不能提交正文。请更新剧情梗概、大纲和草稿后重新审核。"
-          : "当前草稿已通过审核，可按审核结果提交并进入图治理。"}</p>
+          : "当前草稿已通过审核，可提交入库。"}</p>
       </div>
     </div>
     {props.issues.length === 0
